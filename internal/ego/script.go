@@ -176,11 +176,39 @@ const scriptTemplate = `// Fixed EgoLite MCP adapter template. Arguments arrive 
             data = await page.evaluate(args.expression, { awaitPromise: !!args.await_promise });
             break;
           case 'cdp': {
-            const domains = Array.isArray(args.enable_domains) ? args.enable_domains : [];
-            if (domains.includes('DOM')) await page.cdp('DOM.enable');
-            if (domains.includes('CSS')) { await page.cdp('DOM.enable'); await page.cdp('CSS.enable'); }
-            if (domains.includes('Performance')) await page.cdp('Performance.enable');
-            data = await page.cdp(args.method, args.params || {});
+            if (Array.isArray(args.steps)) {
+              const results = [];
+              for (const step of args.steps) {
+                const method = String(step.method || '');
+                if (method.endsWith('.enable')) {
+                  await page.cdp(method, {});
+                  results.push({ ok: true, method });
+                  continue;
+                }
+                const p = {};
+                if (step.selector) p.selector = step.selector;
+                if (typeof step.depth === 'number') p.depth = step.depth;
+                if (step.selector) {
+                  // Re-resolve the selector to a node id inside this same call
+                  // (node ids are not reusable across CLI calls).
+                  try {
+                    const doc = await page.cdp('DOM.getDocument', { depth: step.depth || 10, pierce: false });
+                    const rootId = doc && doc.root ? doc.root.nodeId : 1;
+                    const found = await page.cdp('DOM.querySelector', { nodeId: rootId, selector: step.selector });
+                    if (found && found.nodeId) { p.nodeId = found.nodeId; delete p.selector; }
+                  } catch (err) { /* runtime may natively accept selector */ }
+                }
+                const out = await page.cdp(method, p);
+                results.push(Object.assign({ ok: true, method, selector: step.selector || null }, out || {}));
+              }
+              data = { steps: results };
+            } else {
+              const domains = Array.isArray(args.enable_domains) ? args.enable_domains : [];
+              if (domains.includes('DOM')) await page.cdp('DOM.enable');
+              if (domains.includes('CSS')) { await page.cdp('DOM.enable'); await page.cdp('CSS.enable'); }
+              if (domains.includes('Performance')) await page.cdp('Performance.enable');
+              data = await page.cdp(args.method, args.params || {});
+            }
             break;
           }
           case 'upload': {
@@ -197,6 +225,7 @@ const scriptTemplate = `// Fixed EgoLite MCP adapter template. Arguments arrive 
             const dlPromise = page.waitForEvent('download', { timeout: args.timeout_ms || 120000 });
             if (args.selector) await page.click(args.selector);
             const dl = await dlPromise;
+            if (args.save_to && typeof dl.saveAs === 'function') await dl.saveAs(args.save_to);
             data = {
               suggested_name: dl.suggestedFilename ? dl.suggestedFilename() : '',
               source_path: dl.path ? await dl.path() : '',

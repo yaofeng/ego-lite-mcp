@@ -60,6 +60,7 @@ type nodeReuseOutcome struct {
 	Op        string          `json:"op,omitempty"`
 	CallIndex int             `json:"call_index"`
 	Steps     []cdpStepResult `json:"steps,omitempty"`
+	Data      json.RawMessage `json:"data,omitempty"`
 	Error     *resultError    `json:"error,omitempty"`
 }
 
@@ -146,11 +147,16 @@ func scenarioNodeReuse(sc script) int {
 			_ = os.WriteFile(statePath, data, 0o600)
 		}
 	}
+	dataPayload, _ := json.Marshal(struct {
+		CallIndex int             `json:"call_index"`
+		Steps     []cdpStepResult `json:"steps"`
+	}{CallIndex: callIndex, Steps: results})
 	return emitNodeReuseResult(sc.Marker, nodeReuseOutcome{
 		OK:        firstErr == nil,
 		Op:        sc.Op,
 		CallIndex: callIndex,
 		Steps:     results,
+		Data:      dataPayload,
 		Error:     firstErr,
 	})
 }

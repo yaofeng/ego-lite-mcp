@@ -258,14 +258,14 @@ func (s *Store) QueryAudit(f AuditFilter) (AuditPage, error) {
 
 // AuditStats aggregates counts and duration for the filtered audit rows.
 type AuditStats struct {
-	Total             int            `json:"total"`
-	ByStatus          map[string]int `json:"by_status"`
-	ByDecision        map[string]int `json:"by_decision"`
-	ByTool            map[string]int `json:"by_tool"`
-	TotalDurationMs   int64          `json:"total_duration_ms"`
-	AvgDurationMs     float64        `json:"avg_duration_ms"`
-	ErrorCount        int            `json:"error_count"`
-	DeniedCount       int            `json:"denied_count"`
+	Total           int            `json:"total"`
+	ByStatus        map[string]int `json:"by_status"`
+	ByDecision      map[string]int `json:"by_decision"`
+	ByTool          map[string]int `json:"by_tool"`
+	TotalDurationMs int64          `json:"total_duration_ms"`
+	AvgDurationMs   float64        `json:"avg_duration_ms"`
+	ErrorCount      int            `json:"error_count"`
+	DeniedCount     int            `json:"denied_count"`
 }
 
 // AuditStats computes counts and duration stats for the filter.

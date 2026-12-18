@@ -285,7 +285,11 @@ func main() {
 	exitCode := 0
 	switch scenario {
 	case "ok":
-		emitResult(sc.Marker, resultEnvelope{OK: true, Op: sc.Op, Args: sc.Args, Data: extractFakeData(sc.Args)})
+		data := extractFakeData(sc.Args)
+		if data == nil && sc.Op == "ownership" {
+			data = json.RawMessage(`{"ownership":"agent"}`)
+		}
+		emitResult(sc.Marker, resultEnvelope{OK: true, Op: sc.Op, Args: sc.Args, Data: data})
 	case "ownership_user":
 		emitResult(sc.Marker, resultEnvelope{OK: true, Op: sc.Op, Args: sc.Args, Ownership: "agentDelegatedToUser"})
 	case "exit1":

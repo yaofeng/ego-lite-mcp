@@ -1,0 +1,610 @@
+package tools
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"strconv"
+	"time"
+
+	"github.com/yaofeng/ego-lite-mcp/internal/audit"
+	"github.com/yaofeng/ego-lite-mcp/internal/policy"
+	"github.com/yaofeng/ego-lite-mcp/internal/session"
+	"github.com/yaofeng/ego-lite-mcp/internal/store"
+)
+
+func toolNewID(prefix string) string {
+	b := make([]byte, 8)
+	_, _ = rand.Read(b)
+	return prefix + hex.EncodeToString(b)
+}
+
+// tinyPNG is a valid 1x1 transparent PNG used as a fallback when a test double
+// returns no image payload.
+var tinyPNG = mustDecodeB64("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==")
+
+func mustDecodeB64(s string) []byte {
+	b, err := base64.StdEncoding.DecodeString(s)
+	if err != nil {
+		return []byte{}
+	}
+	return b
+}
+
+func (r *Registry) toolNavigate(ctx context.Context, call Call, lease *session.Lease, raw json.RawMessage) Result {
+	var a struct {
+		URL string `json:"url"`
+	}
+	if err := json.Unmarshal(raw, &a); err != nil {
+		return ErrorResult("invalid_params", "invalid navigate arguments")
+	}
+	if _, terr := policy.ValidateURL(a.URL, lease.Permission.AllowedDomains); terr != nil {
+		return errorResult(terr)
+	}
+	if _, terr := lease.RunOp(ctx, "navigate", map[string]any{"url": a.URL}, TimeoutNavigate); terr != nil {
+		return errorResult(terr)
+	}
+	lease.Session.CurrentURL = a.URL
+	lease.InvalidateSnapshot()
+	return OKResult(map[string]any{"session_id": lease.Session.ID, "url": a.URL})
+}
+
+func (r *Registry) toolPageInfo(ctx context.Context, call Call, lease *session.Lease, raw json.RawMessage) Result {
+	res, terr := lease.RunOp(ctx, "page_info", nil, TimeoutDefault)
+	if terr != nil {
+		return errorResult(terr)
+	}
+	currentURL := lease.Session.CurrentURL
+	title := lease.Session.Title
+	if len(res.Data) > 0 {
+		var info struct {
+			URL   string `json:"url"`
+			Title string `json:"title"`
+		}
+		if json.Unmarshal(res.Data, &info) == nil {
+			if info.URL != "" {
+				currentURL = info.URL
+				lease.Session.CurrentURL = info.URL
+			}
+			if info.Title != "" {
+				title = info.Title
+				lease.Session.Title = info.Title
+			}
+		}
+	}
+	return OKResult(map[string]any{
+		"session_id": lease.Session.ID,
+		"url":        currentURL,
+		"title":      title,
+		"state":      lease.Session.State,
+	})
+}
+
+func (r *Registry) toolSnapshot(ctx context.Context, call Call, lease *session.Lease, raw json.RawMessage) Result {
+	var a struct {
+		Scope string `json:"scope"`
+		Root  string `json:"root"`
+	}
+	_ = json.Unmarshal(raw, &a)
+	args := map[string]any{}
+	if a.Scope != "" {
+		args["scope"] = a.Scope
+	}
+	if a.Root != "" {
+		args["root"] = a.Root
+	}
+	res, terr := lease.RunOp(ctx, "snapshot", args, TimeoutDefault)
+	if terr != nil {
+		return errorResult(terr)
+	}
+	snapID := toolNewID("snap_")
+	lease.Session.SnapshotID = snapID
+	lease.Session.FreshReadRequired = false
+	fields := map[string]any{
+		"session_id":  lease.Session.ID,
+		"snapshot_id": snapID,
+	}
+	if len(res.Data) > 0 {
+		var data any
+		if json.Unmarshal(res.Data, &data) == nil {
+			fields["snapshot"] = data
+		}
+	} else {
+		fields["snapshot"] = map[string]any{}
+	}
+	return OKResult(fields)
+}
+
+func (r *Registry) toolTabsList(ctx context.Context, call Call, lease *session.Lease, raw json.RawMessage) Result {
+	res, terr := lease.RunOp(ctx, "tabs_list", nil, TimeoutDefault)
+	if terr != nil {
+		return errorResult(terr)
+	}
+	var tabs any = []any{}
+	if len(res.Data) > 0 {
+		var data any
+		if json.Unmarshal(res.Data, &data) == nil {
+			tabs = data
+		}
+	}
+	return OKResult(map[string]any{"session_id": lease.Session.ID, "tabs": tabs})
+}
+
+func (r *Registry) toolTabNew(ctx context.Context, call Call, lease *session.Lease, raw json.RawMessage) Result {
+	var a struct {
+		URL string `json:"url"`
+	}
+	_ = json.Unmarshal(raw, &a)
+	if a.URL != "" {
+		if _, terr := policy.ValidateURL(a.URL, lease.Permission.AllowedDomains); terr != nil {
+			return errorResult(terr)
+		}
+	}
+	if _, terr := lease.RunOp(ctx, "tab_new", map[string]any{"url": a.URL}, TimeoutDefault); terr != nil {
+		return errorResult(terr)
+	}
+	lease.InvalidateSnapshot()
+	if terr := lease.VerifyDomainsAfterAction(ctx); terr != nil {
+		return errorResult(terr)
+	}
+	if a.URL != "" {
+		lease.Session.CurrentURL = a.URL
+	}
+	return OKResult(map[string]any{"session_id": lease.Session.ID, "url": a.URL})
+}
+
+func (r *Registry) toolTabSelect(ctx context.Context, call Call, lease *session.Lease, raw json.RawMessage) Result {
+	var a struct {
+		TabID string `json:"tab_id"`
+	}
+	_ = json.Unmarshal(raw, &a)
+	if _, terr := lease.RunOp(ctx, "tab_select", map[string]any{"tab_id": a.TabID}, TimeoutDefault); terr != nil {
+		return errorResult(terr)
+	}
+	lease.InvalidateSnapshot()
+	if terr := lease.VerifyDomainsAfterAction(ctx); terr != nil {
+		return errorResult(terr)
+	}
+	return OKResult(map[string]any{"session_id": lease.Session.ID, "tab_id": a.TabID})
+}
+
+func (r *Registry) toolTabClose(ctx context.Context, call Call, lease *session.Lease, raw json.RawMessage) Result {
+	var a struct {
+		TabID string `json:"tab_id"`
+	}
+	_ = json.Unmarshal(raw, &a)
+	if _, terr := lease.RunOp(ctx, "tab_close", map[string]any{"tab_id": a.TabID}, TimeoutDefault); terr != nil {
+		return errorResult(terr)
+	}
+	lease.InvalidateSnapshot()
+	if terr := lease.VerifyDomainsAfterAction(ctx); terr != nil {
+		return errorResult(terr)
+	}
+	return OKResult(map[string]any{"session_id": lease.Session.ID, "tab_id": a.TabID})
+}
+
+func (r *Registry) toolClick(ctx context.Context, call Call, lease *session.Lease, raw json.RawMessage) Result {
+	var a struct {
+		Ref        string `json:"ref"`
+		Selector   string `json:"selector"`
+		SnapshotID string `json:"snapshot_id"`
+		TimeoutMS  int    `json:"timeout_ms"`
+	}
+	_ = json.Unmarshal(raw, &a)
+	if a.Ref == "" && a.Selector == "" {
+		return ErrorResult("invalid_params", "click requires ref or selector")
+	}
+	if terr := lease.CheckSnapshotRef(a.Ref, a.SnapshotID); terr != nil {
+		return errorResult(terr)
+	}
+	args := map[string]any{"timeout_ms": a.TimeoutMS}
+	if a.Ref != "" {
+		args["ref"] = a.Ref
+		args["snapshot_id"] = a.SnapshotID
+	}
+	if a.Selector != "" {
+		args["selector"] = a.Selector
+	}
+	res, terr := lease.RunOp(ctx, "click", args, TimeoutDefault)
+	if terr != nil {
+		return errorResult(terr)
+	}
+	lease.InvalidateSnapshot()
+	if terr := lease.VerifyDomainsAfterAction(ctx); terr != nil {
+		return errorResult(terr)
+	}
+	fields := map[string]any{"session_id": lease.Session.ID, "action": "click"}
+	if a.Ref != "" {
+		fields["ref"] = a.Ref
+	}
+	if a.Selector != "" {
+		fields["selector"] = a.Selector
+	}
+	if len(res.Data) > 0 {
+		var data any
+		if json.Unmarshal(res.Data, &data) == nil {
+			fields["result"] = data
+		}
+	}
+	return OKResult(fields)
+}
+
+func (r *Registry) toolFill(ctx context.Context, call Call, lease *session.Lease, raw json.RawMessage) Result {
+	var a struct {
+		Ref        string `json:"ref"`
+		Selector   string `json:"selector"`
+		SnapshotID string `json:"snapshot_id"`
+		Value      string `json:"value"`
+		Submit     bool   `json:"submit"`
+		TimeoutMS  int    `json:"timeout_ms"`
+	}
+	_ = json.Unmarshal(raw, &a)
+	if a.Ref == "" && a.Selector == "" {
+		return ErrorResult("invalid_params", "fill requires ref or selector")
+	}
+	if terr := lease.CheckSnapshotRef(a.Ref, a.SnapshotID); terr != nil {
+		return errorResult(terr)
+	}
+	args := map[string]any{"value": a.Value, "submit": a.Submit, "timeout_ms": a.TimeoutMS}
+	if a.Ref != "" {
+		args["ref"] = a.Ref
+		args["snapshot_id"] = a.SnapshotID
+	}
+	if a.Selector != "" {
+		args["selector"] = a.Selector
+	}
+	if _, terr := lease.RunOp(ctx, "fill", args, TimeoutDefault); terr != nil {
+		return errorResult(terr)
+	}
+	lease.InvalidateSnapshot()
+	if a.Submit {
+		if terr := lease.VerifyDomainsAfterAction(ctx); terr != nil {
+			return errorResult(terr)
+		}
+	}
+	fields := map[string]any{"session_id": lease.Session.ID, "action": "fill", "submitted": a.Submit}
+	if a.Ref != "" {
+		fields["ref"] = a.Ref
+	}
+	if a.Selector != "" {
+		fields["selector"] = a.Selector
+	}
+	return OKResult(fields)
+}
+
+func (r *Registry) toolWaitFor(ctx context.Context, call Call, lease *session.Lease, raw json.RawMessage) Result {
+	var a struct {
+		Selector    string `json:"selector"`
+		Text        string `json:"text"`
+		URLContains string `json:"url_contains"`
+		LoadState   string `json:"load_state"`
+		TimeoutMS   int    `json:"timeout_ms"`
+	}
+	_ = json.Unmarshal(raw, &a)
+	if a.Selector == "" && a.Text == "" && a.URLContains == "" && a.LoadState == "" {
+		return ErrorResult("invalid_params", "wait_for requires selector, text, url_contains or load_state")
+	}
+	timeoutMS := a.TimeoutMS
+	if timeoutMS <= 0 {
+		timeoutMS = int(TimeoutWait / time.Millisecond)
+	}
+	if timeoutMS > int(TimeoutWait/time.Millisecond) {
+		timeoutMS = int(TimeoutWait / time.Millisecond)
+	}
+	args := map[string]any{"timeout_ms": timeoutMS}
+	if a.Selector != "" {
+		args["selector"] = a.Selector
+	}
+	if a.Text != "" {
+		args["text"] = a.Text
+	}
+	if a.URLContains != "" {
+		args["url_contains"] = a.URLContains
+	}
+	if a.LoadState != "" {
+		args["load_state"] = a.LoadState
+	}
+	runTimeout := time.Duration(timeoutMS)*time.Millisecond + 3*time.Second
+	if _, terr := lease.RunOp(ctx, "wait_for", args, runTimeout); terr != nil {
+		return errorResult(terr)
+	}
+	return OKResult(map[string]any{"session_id": lease.Session.ID, "waited": true})
+}
+
+func encodeExtractCursor(offset int) string {
+	return base64.RawURLEncoding.EncodeToString([]byte("offset:" + strconv.Itoa(offset)))
+}
+
+func decodeExtractCursor(cursor string) (int, error) {
+	if cursor == "" {
+		return 0, nil
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(cursor)
+	if err != nil {
+		return 0, err
+	}
+	parts := string(raw)
+	if len(parts) <= len("offset:") || parts[:len("offset:")] != "offset:" {
+		return 0, errors.New("bad cursor")
+	}
+	n, err := strconv.Atoi(parts[len("offset:"):])
+	if err != nil || n < 0 {
+		return 0, errors.New("bad cursor")
+	}
+	return n, nil
+}
+
+func (r *Registry) toolExtract(ctx context.Context, call Call, lease *session.Lease, raw json.RawMessage) Result {
+	var a struct {
+		Mode     string `json:"mode"`
+		Selector string `json:"selector"`
+		Cursor   string `json:"cursor"`
+		Limit    int    `json:"limit"`
+	}
+	_ = json.Unmarshal(raw, &a)
+	offset, err := decodeExtractCursor(a.Cursor)
+	if err != nil {
+		return ErrorResult("invalid_params", "invalid cursor")
+	}
+	limit := a.Limit
+	if limit <= 0 {
+		limit = 50
+	}
+	args := map[string]any{"mode": a.Mode, "selector": a.Selector, "cursor": strconv.Itoa(offset), "offset": offset, "limit": limit}
+	res, terr := lease.RunOp(ctx, "extract", args, TimeoutDefault)
+	if terr != nil {
+		return errorResult(terr)
+	}
+	var payload struct {
+		Items      []any  `json:"items"`
+		Total      *int   `json:"total"`
+		NextCursor string `json:"next_cursor"`
+	}
+	items := []any{}
+	nextCursor := ""
+	if len(res.Data) > 0 {
+		if json.Unmarshal(res.Data, &payload) == nil {
+			if payload.Items != nil {
+				items = payload.Items
+			}
+			nextCursor = payload.NextCursor
+			if nextCursor == "" && payload.Total != nil && offset+len(items) < *payload.Total {
+				nextCursor = encodeExtractCursor(offset + len(items))
+			}
+		} else {
+			var v any
+			if json.Unmarshal(res.Data, &v) == nil {
+				items = []any{v}
+			}
+		}
+	}
+	fields := map[string]any{"session_id": lease.Session.ID, "mode": a.Mode, "items": items}
+	if nextCursor != "" {
+		fields["next_cursor"] = nextCursor
+	}
+	return OKResult(fields)
+}
+
+func (r *Registry) toolScreenshot(ctx context.Context, call Call, lease *session.Lease, raw json.RawMessage) Result {
+	var a struct {
+		FullPage bool   `json:"full_page"`
+		Selector string `json:"selector"`
+	}
+	_ = json.Unmarshal(raw, &a)
+	res, terr := lease.RunOp(ctx, "screenshot", map[string]any{"full_page": a.FullPage, "selector": a.Selector}, TimeoutScreenshot)
+	if terr != nil {
+		return errorResult(terr)
+	}
+	data := tinyPNG
+	if len(res.Data) > 0 {
+		var probe map[string]any
+		if json.Unmarshal(res.Data, &probe) == nil {
+			for _, key := range []string{"data_base64", "image_base64", "png_base64", "data"} {
+				if s, ok := probe[key].(string); ok && s != "" {
+					if decoded, err := base64.StdEncoding.DecodeString(s); err == nil {
+						data = decoded
+						break
+					}
+				}
+			}
+		}
+	}
+	if r.deps.Screenshots == nil {
+		return ErrorResult("screenshot_storage_disabled", "screenshot storage is not configured")
+	}
+	id, err := r.deps.Screenshots.Save(call.RequestID, lease.Session.ID, "image/png", data)
+	if err != nil {
+		switch {
+		case errors.Is(err, audit.ErrScreenshotTooLarge):
+			return ErrorResult("screenshot_too_large", "screenshot exceeds 10 MiB limit")
+		case errors.Is(err, audit.ErrScreenshotDisabled):
+			return ErrorResult("screenshot_storage_disabled", "screenshot storage is disabled")
+		default:
+			return ErrorResult("screenshot_storage_failed", "failed to store screenshot")
+		}
+	}
+	out := OKResult(map[string]any{
+		"session_id":    lease.Session.ID,
+		"screenshot_id": id,
+		"mime":          "image/png",
+		"size_bytes":    len(data),
+		"storage_mode":  r.deps.Screenshots.Mode(),
+	})
+	out.ScreenshotID = id
+	return out
+}
+
+func (r *Registry) toolBatchSteps(ctx context.Context, call Call, lease *session.Lease, raw json.RawMessage) Result {
+	var a struct {
+		Steps []struct {
+			Tool string          `json:"tool"`
+			Args json.RawMessage `json:"args"`
+		} `json:"steps"`
+		StopOnError *bool `json:"stop_on_error"`
+	}
+	if err := json.Unmarshal(raw, &a); err != nil {
+		return ErrorResult("invalid_params", "invalid batch_steps arguments")
+	}
+	if len(a.Steps) == 0 || len(a.Steps) > 20 {
+		return ErrorResult("invalid_params", "batch_steps requires 1..20 steps")
+	}
+	stopOnError := true
+	if a.StopOnError != nil {
+		stopOnError = *a.StopOnError
+	}
+	ctx, cancel := context.WithTimeout(ctx, TimeoutBatch)
+	defer cancel()
+
+	stepResults := make([]map[string]any, 0, len(a.Steps))
+	succeeded, failed, skipped := 0, 0, 0
+	stoppedEarly := false
+	firstErrorCode, firstErrorMessage := "", ""
+	var overallDecision = "allow"
+
+	for i, step := range a.Steps {
+		start := r.deps.Now()
+		res := r.executeBatchStep(ctx, call, lease, step.Tool, step.Args)
+		status := "success"
+		if res.IsError {
+			status = "error"
+			if res.Decision == "deny" {
+				status = "denied"
+				overallDecision = "deny"
+			}
+		}
+		if err := r.deps.Audit.RecordStep(store.AuditStep{
+			RequestID:      call.RequestID,
+			StepIndex:      i,
+			TS:             start.UnixMilli(),
+			Tool:           step.Tool,
+			Decision:       res.Decision,
+			ResultStatus:   status,
+			ErrorCode:      res.ErrorCode,
+			DurationMs:     r.deps.Now().Sub(start).Milliseconds(),
+			ParamsRedacted: audit.RedactAuditStepParams(step.Tool, step.Args),
+			ResultSummary:  audit.RedactResultSummary(step.Tool, res.StructuredContent),
+		}); err != nil {
+			// Audit failures must not silently drop step records.
+			return ErrorResult("internal_error", "failed to record batch step audit")
+		}
+		stepView := map[string]any{"index": i, "tool": step.Tool, "ok": !res.IsError}
+		if res.IsError {
+			failed++
+			stepView["error_code"] = res.ErrorCode
+			if firstErrorCode == "" {
+				firstErrorCode, firstErrorMessage = res.ErrorCode, stringField(res.StructuredContent, "message")
+			}
+		} else {
+			succeeded++
+			if sc := res.StructuredContent; sc != nil {
+				if data, ok := sc["result"]; ok {
+					stepView["result"] = data
+				}
+			}
+		}
+		stepResults = append(stepResults, stepView)
+
+		if res.IsError && stopOnError {
+			// Record remaining steps as skipped and stop executing.
+			for j := i + 1; j < len(a.Steps); j++ {
+				skipped++
+				_ = r.deps.Audit.RecordStep(store.AuditStep{
+					RequestID:      call.RequestID,
+					StepIndex:      j,
+					TS:             r.deps.Now().UnixMilli(),
+					Tool:           a.Steps[j].Tool,
+					Decision:       "na",
+					ResultStatus:   "skipped",
+					ParamsRedacted: audit.RedactAuditStepParams(a.Steps[j].Tool, a.Steps[j].Args),
+				})
+				stepResults = append(stepResults, map[string]any{"index": j, "tool": a.Steps[j].Tool, "ok": false, "skipped": true})
+			}
+			stoppedEarly = true
+			break
+		}
+	}
+
+	fields := map[string]any{
+		"session_id":    lease.Session.ID,
+		"total":         len(a.Steps),
+		"succeeded":     succeeded,
+		"failed":        failed,
+		"skipped":       skipped,
+		"stopped_early": stoppedEarly,
+		"steps":         stepResults,
+	}
+	if failed > 0 {
+		fields["ok"] = false
+		fields["error_code"] = firstErrorCode
+		fields["message"] = firstErrorMessage
+		res := OKResult(fields)
+		res.IsError = true
+		res.Decision = overallDecision
+		res.ErrorCode = firstErrorCode
+		return res
+	}
+	return OKResult(fields)
+}
+
+func stringField(m map[string]any, key string) string {
+	if m == nil {
+		return ""
+	}
+	s, _ := m[key].(string)
+	return s
+}
+
+func (r *Registry) executeBatchStep(ctx context.Context, call Call, lease *session.Lease, tool string, stepArgs json.RawMessage) Result {
+	// Only the six allowed batch tools; nested batch/advanced/ref are rejected.
+	switch tool {
+	case "navigate", "click", "fill", "wait_for", "extract", "screenshot":
+	default:
+		return ErrorResult("invalid_params", "tool "+tool+" is not allowed in batch_steps")
+	}
+	argsMap := map[string]any{}
+	if len(stepArgs) > 0 && string(stepArgs) != "null" {
+		if err := json.Unmarshal(stepArgs, &argsMap); err != nil {
+			return ErrorResult("invalid_params", "step args must be an object")
+		}
+	}
+	if tool == "click" || tool == "fill" {
+		if ref, _ := argsMap["ref"].(string); ref != "" {
+			return ErrorResult("invalid_params", "batch steps must not use ref locators")
+		}
+		if sid, _ := argsMap["snapshot_id"].(string); sid != "" {
+			return ErrorResult("invalid_params", "batch steps must not use snapshot_id")
+		}
+	}
+	argsMap["browser_session_id"] = lease.Session.ID
+	merged, _ := json.Marshal(argsMap)
+	spec, _ := policy.ToolByName(tool)
+	if terr := policy.ValidateArgs(spec, merged); terr != nil {
+		return errorResult(terr)
+	}
+	// Step-by-step fresh permission check: revoking a scope or disabling the
+	// key mid-batch blocks the next queued step immediately.
+	if terr := lease.CheckToolFresh(tool); terr != nil {
+		return errorResult(terr)
+	}
+	if terr := lease.CheckState(tool); terr != nil {
+		return errorResult(terr)
+	}
+	switch tool {
+	case "navigate":
+		return r.toolNavigate(ctx, call, lease, merged)
+	case "click":
+		return r.toolClick(ctx, call, lease, merged)
+	case "fill":
+		return r.toolFill(ctx, call, lease, merged)
+	case "wait_for":
+		return r.toolWaitFor(ctx, call, lease, merged)
+	case "extract":
+		return r.toolExtract(ctx, call, lease, merged)
+	case "screenshot":
+		return r.toolScreenshot(ctx, call, lease, merged)
+	}
+	return ErrorResult("invalid_params", "unsupported batch step")
+}

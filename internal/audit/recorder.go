@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"sync"
 	"time"
 
 	"github.com/yaofeng/ego-lite-mcp/internal/store"
@@ -20,7 +21,18 @@ type PurgeResult struct {
 type Recorder struct {
 	st        *store.Store
 	now       func() time.Time
+	mu        sync.RWMutex
 	retention time.Duration
+}
+
+// SetRetentionDays updates the retention window for subsequent purges.
+func (r *Recorder) SetRetentionDays(days int) {
+	if days <= 0 {
+		days = 30
+	}
+	r.mu.Lock()
+	r.retention = time.Duration(days) * 24 * time.Hour
+	r.mu.Unlock()
 }
 
 // NewRecorder builds a recorder. retentionDays <= 0 defaults to 30.
@@ -121,7 +133,10 @@ func (r *Recorder) Steps(requestID string) ([]store.AuditStep, error) {
 // PurgeExpired deletes audit rows and persistent screenshots older than the
 // retention window. Rows at exactly cutoff are kept.
 func (r *Recorder) PurgeExpired(now time.Time, shots *ScreenshotStore) (PurgeResult, error) {
-	cutoff := now.Add(-r.retention)
+	r.mu.RLock()
+	retention := r.retention
+	r.mu.RUnlock()
+	cutoff := now.Add(-retention)
 	ms := cutoff.UnixMilli()
 	res := PurgeResult{}
 	tx, err := r.st.DB().Begin()
