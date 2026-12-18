@@ -1,0 +1,117 @@
+# GPUI 桌面管理端（Task 16–17）
+
+本文件是 M2 桌面管理端的构建命令、实现说明与 Intel Mac 界面验收清单（G2）。
+基线：`dd4dd8d`（G1 验收通过），实现提交见本文件末尾“提交记录”。
+
+## 1. 构建命令
+
+```bash
+# Go sidecar / 测试页 / fakeego（仓库根目录）
+CGO_ENABLED=0 go build -trimpath -o bin/egomcp ./cmd/egomcp
+CGO_ENABLED=0 go build -trimpath -o bin/testpage ./cmd/testpage
+CGO_ENABLED=0 go build -trimpath -o bin/fakeego ./testdata/fakeego
+
+# Rust 单元测试（任意主机）+ 真实 Go sidecar 四工作区集成测试
+cargo test --manifest-path desktop/Cargo.toml
+# 说明：tests/real_sidecar_workspaces.rs 需要 bin/egomcp 与 bin/fakeego；
+# verify-s1.sh 会先构建它们。环境无 curl 时该用例会显式打印 SKIP 行。
+
+# 交叉类型检查（Linux 上可验证 macOS GPUI 视图代码）
+cargo check --manifest-path desktop/Cargo.toml --target x86_64-apple-darwin
+
+# macOS 原生构建（Intel Mac）
+cargo build --manifest-path desktop/Cargo.toml
+```
+
+启动（测试夹具；真机复测时把 `EGOMCP_EGO_BROWSER_PATH` 指向本机 `ego-browser`）：
+
+```bash
+EGOMCP_BIN="$PWD/bin/egomcp" \
+EGOMCP_EGO_BROWSER_PATH="$PWD/bin/fakeego" \
+./desktop/target/debug/ego-lite-mcp-desktop
+```
+
+可选环境变量：`EGOMCP_DATA_DIR=<dir>`（同时用于单实例锁 `desktop.lock` 与 sidecar 数据目录）、
+`EGOMCP_DESKTOP_LOCK=<path>`（覆盖桌面端单实例锁文件路径）。
+
+## 2. 代码结构
+
+| 模块 | 内容 |
+| --- | --- |
+| `desktop/src/instance.rs` | PID 锁文件单实例保护（存活 PID 拒绝第二实例；死 PID/损坏锁自动回收；退出清理） |
+| `desktop/src/sidecar.rs` / `sidecar_slot.rs` | NDJSON IPC 客户端、进程生命周期、可替换 `SidecarSlot`（重启失败保留旧实例） |
+| `desktop/src/model/{app,keys,settings,audit,sessions}.rs` | 平台无关状态模型：四个工作区、请求构造（与真实 Go IPC 参数一致）、结果解析、错误展示、审批倒计时 |
+| `desktop/src/views/{overview,keys,settings,history,sessions,approval}.rs` | GPUI 四个工作区与审批确认框 |
+| `desktop/src/app.rs` | 窗口/托盘、单实例锁、状态轮询、事件转发（按 seq 去重排序）、操作请求派发与“执行结果”横幅、sidecar 崩溃提示与“重新启动服务” |
+| `desktop/tests/real_sidecar_workspaces.rs` | 启动真实 `bin/egomcp`，用界面同一套模型请求/应用函数跑完四个工作区 |
+
+### 四个工作区与真实 IPC 方法
+
+1. **概览**：`system.status`、`system.doctor`、`system.pause`；显示版本/pid/活跃子进程/ego-browser 路径、Doctor 版本与问题、接入 URL（复制到剪贴板）、全局暂停/恢复、最近事件（按 seq 严格递增、重复丢弃）。
+2. **API Key**：`profiles.list`、`keys.list`、`keys.create`、`keys.update`、`keys.rotate`、`keys.revoke`；四项高级开关默认全关、每项带风险说明；任一高级开关开启后必须勾选 `advanced_ack` 才能提交（本地+服务端双重限制）；创建/轮换的 secret 仅显示一次，复制或关闭即从模型清除；支持禁用/启用、轮换、撤销、权限编辑（Profile/域名/高级能力）。
+3. **监听与数据**：`settings.get`、`settings.update`；监听地址/端口、四种 `network_mode` 风险提示（精确文案与等级）、dev 明文确认、保留期、截图策略（session_cache/persistent/none）、上传根目录、下载根目录、大小上限、Host/Origin 白名单；显示实际 URL 与保存结果；校验/绑定错误在界面以红色错误框展示并保留旧配置。
+4. **活动历史与会话**：`audit.query`（工具/Key/会话/状态/决策筛选与游标分页）、`audit.stats`、`screenshots.get`、`sessions.list`、`sessions.get`、`audit.session`、`sessions.cancel`、`sessions.close`、`sessions.recover`、`approvals.list`、`approvals.decide`；统计卡片、请求行（脱敏参数/结果摘要）、截图预览、会话详情与审计、`waiting_user` 高亮、显式授权确认框与倒计时（任何事件都不会自动批准/拒绝；过期不可提交）。
+
+## 3. G2 界面验收清单（Intel Mac）
+
+### A. 壳与进程生命周期（Task 16）
+
+- [ ] **单实例锁**：启动实例 A 后，用相同 `EGOMCP_*` 环境再启动实例 B：B 打印 `another EgoLite MCP desktop instance is already running (pid …)` 并退出，不产生第二个 sidecar；A 的 `pgrep -P <GUI>` 仍只有 1 个 sidecar。
+- [ ] **关窗驻留/托盘**：点击窗口关闭按钮：窗口消失，GUI 与 sidecar 存活；轮询可继续；托盘“显示窗口”重新打开同一实时状态（非初始占位）；托盘“退出”后 GUI 退出码 0，无 `egomcp`/`fakeego`/GUI 残留。
+- [ ] **sidecar 崩溃提示与重新启动服务**：从 shell `kill <sidecar pid>`；窗口显示 `sidecar: 已停止（…）` 并在页头/概览出现“重新启动服务”；点击后出现新 sidecar pid，状态恢复“sidecar: 运行中”，事件区重新出现 `#1 service.started`，四个工作区自动重新加载；旧事件日志已按新流重置。
+- [ ] **强杀 GUI**：`kill -9 <GUI pid>` 后 sidecar 在 2s 内退出（stdin EOF），无残留；下一次启动能回收死 PID 锁文件。
+- [ ] **粘贴/复制**：概览“复制 URL”与 key secret “复制并清除显示”写入系统剪贴板。
+
+### B. 概览
+
+- [ ] 显示 `sidecar: 运行中`、版本 `0.1.0-internal.1`、pid、活跃子进程数、ego-browser 路径；点击“刷新状态”出现“执行结果：已刷新状态：…”绿色横幅。
+- [ ] “运行 Doctor”显示运行/磁盘/指南版本与兼容结论；不兼容或警告时出现红色问题框列出检查项。
+- [ ] “接入 URL”显示 `http://127.0.0.1:<port>/mcp`（或当前设置 URL），“复制 URL”提示已复制。
+- [ ] “全局暂停”后状态显示已暂停且再次调用 MCP 被拒绝；点击“恢复服务”恢复；均有执行结果提示。
+- [ ] 最近事件按 `#seq event` 展示，重复事件不会重复出现/乱序。
+
+### C. API Key
+
+- [ ] 列表显示名称、id、profile、状态（启用/已禁用/已撤销）、scopes、高级能力摘要、允许域名、更新时间；点击 Key 行高亮并显示权限编辑区。
+- [ ] “新建 Key”：名称/profile/允许域名可输入（点击输入框聚焦后键盘输入/退格）；四个高级开关默认全部关闭；每个开关旁显示风险说明；打开任一开关后出现“我已阅读并确认…”勾选框，未勾选点“创建 Key”显示 `advanced_ack_required` 错误且不创建；勾选后创建成功。
+- [ ] 创建成功后黄色面板显示一次性 secret 与提示“仅显示一次”；“复制并清除显示”后 secret 面板消失、剪贴板含 token，刷新列表不再出现该 secret。
+- [ ] 对选中 Key 执行“禁用 Key”→“启用 Key”：列表状态随之变化；执行“轮换 secret”：出现新的一次性 secret；“撤销 Key”：状态变为已撤销（后续可新建另一 Key 验证，勿撤销测试用主 Key 前先完成 MCP 场景）。
+- [ ] 权限编辑：开启原未启用的高级开关时，未勾选风险确认点“保存权限”显示 `advanced_ack_required`；勾选后保存成功并更新列表摘要；关闭高级开关无需 ack。
+
+### D. 监听与数据
+
+- [ ] “重新加载”显示当前配置与“实际接入 URL”；“复制 URL”可用。
+- [ ] 四种网络模式按钮切换时风险面板精确变化：
+  - `loopback`：提示/低风险：仅本机回环；
+  - `vpn`：注意/中风险：VPN/内网明文；
+  - `reverse_proxy`：注意/中风险：HTTPS 反向代理；
+  - `dev_plaintext`：高风险/局域网明文开发模式，并出现 `dev_allow_plaintext_remote` 确认勾选。
+- [ ] 修改保留天数（如 45）、截图策略（如 persistent）、上传/下载根目录后“保存并应用”：绿色执行结果包含新 URL/监听地址，当前已生效配置更新。
+- [ ] 输入非法端口（非数字/0）点保存：本地校验错误显示，配置不变。
+- [ ] 占用某端口后把监听端口改为该占用端口并保存：显示 `listen_failed` 红色错误，旧配置/旧监听继续生效；改回原端口再次保存成功。
+- [ ] 截图策略与文件根目录保存后，后续 MCP 调用的行为随之变化（可结合 `scripts/e2e_m1.py` 或手工会话验证）。
+
+### E. 活动历史与会话
+
+- [ ] “刷新统计”显示总数、错误/拒绝数、平均耗时与按状态/工具分布；与 `audit.stats` 一致。
+- [ ] 在工具名/Key ID/会话 ID 输入框筛选并选择状态/决策筛选后“查询”：行列表只包含匹配记录，显示总数与“有下一页”；“下一页”/“上一页”使用游标翻页且记录变化正确。
+- [ ] 点击记录行：详情显示脱敏 `params_redacted` 与白名单 `result_summary`（不得出现页面正文/求值结果/提取文本/错误消息原文）；`fill` 值、`page_evaluate` 表达式、上传路径等均为脱敏形式。
+- [ ] 含 `screenshot_id` 的记录点“加载截图预览”显示真实截图图像及 `id/mime/size`；会话关闭且 session_cache 模式下截图不再可读时显示错误。
+- [ ] “刷新会话与授权”显示会话列表；`waiting_user` 会话以橙色背景/边框高亮；点击会话 ID 加载详情与脱敏审计记录；“取消在途调用”“关闭会话”“恢复会话”显示对应执行结果。
+- [ ] 通过真实 MCP 触发 `handoff` 后 `resume_request`：待处理授权请求出现；“打开授权确认框”显示模态样式确认框、会话/审批/理由/过期时间与每秒 1.5s 刷新的剩余倒计时；“授权恢复”/“拒绝恢复”必须显式点击才发送 `approvals.decide`；观察事件流确认不会自动批准或拒绝。
+- [ ] 授权恢复成功后对话框消失，显示“已授权恢复…”执行结果，会话变为 `active` 且 `fresh_read_required=true`；拒绝时审批为 `rejected` 且会话保持等待。过期后确认框显示“已过期”，无法提交。
+
+## 4. 测试与验证记录
+
+- Rust 单元测试 39 项（含 `test_event_seq_idempotent_and_ordered`、`test_secret_visible_once_then_cleared`、`test_audit_filter_pagination_matches_sidecar`、`test_stats_aggregation`、`test_network_mode_risk_warnings`、`test_approval_requires_explicit_decide`、`test_advanced_switches_default_off_and_ack_required`、`test_connection_url_copy`，以及 `instance`/`sidecar_slot` 单实例锁与重启测试）。
+- 真实 Go sidecar 集成测试：`four_workspaces_drive_real_go_sidecar` 启动 `bin/egomcp` + `bin/fakeego`，通过界面同一套模型请求执行器验证概览/Key/监听与数据/活动历史与会话（含 MCP 会话、handoff/resume 显式审批、截图预览、审计游标分页与统计）。
+- `./scripts/verify-s1.sh`（Linux）通过；`cargo check --target x86_64-apple-darwin` 通过（GPUI 管理端视图/壳）。
+- 环境限制：本机 Linux 无 `llvm-rc`，`cargo check --target x86_64-pc-windows-msvc` 在 `gpui` 构建脚本阶段失败（`NotAttempted("llvm-rc")`），属于交叉工具链缺失，非代码错误；Windows 原生构建与实机运行由 Task 21 覆盖。
+- `scripts/e2e_m1.py` 步骤计数覆盖问题已修复（CDP 分支变量改名，fakeego 输出 `ALL PASS (12 steps)`）。
+
+## 5. 提交记录
+
+- `0a1d867` `fix(e2e): keep outer step counter when inspecting CDP steps`
+- `c0d49ea` `feat(desktop): single-instance lock, restartable sidecar slot and tray shell`
+- `e64e5ac` `feat(desktop): management state models, approval flow and real sidecar tests`
+- 视图/壳整合提交（本文件所在提交）：`feat(desktop): management views and approval flow`

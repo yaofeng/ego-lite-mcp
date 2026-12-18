@@ -2,7 +2,7 @@
 
 将本机 ego-lite 浏览器通过 Streamable HTTP MCP 提供给远程 Agent，并提供 macOS / Windows 的 GPUI 桌面管理端。
 
-当前进度：**M0 + S1 通过 G0；M1 Go 控制面已实现（Task 2–15）**，等待 G1 验收。M2 桌面端（Task 16–17）、M3 打包与真机验收按计划后续推进。
+当前进度：**M0 + S1 通过 G0；M1 Go 控制面通过 G1 验收（Task 2–15）**。M2 GPUI 桌面管理端（Task 16–17）已实现（单实例/托盘/重启、四个工作区接入真实 Go 服务、显式审批与审计/截图视图），等待 G2 验收；M3 打包与真机验收按计划后续推进。桌面端构建与界面验收清单见 `docs/desktop-management.md`。
 
 M1 已包含：配置/网络校验、SQLite 存储、API Key 鉴权、22 工具权限策略、域名/CDP 白名单/文件规则、脱敏审计与保留期、ego 适配器与 doctor、双协议 Streamable HTTP `/mcp`（2026-07-28 stateless + 2025 旧版 stateful）、会话状态机与显式用户授权恢复、高级能力（page_evaluate / 9 项 CDP 白名单 / 文件上传下载）、本地 NDJSON IPC 与 sidecar 生命周期。详见 `docs/m1-implementation.md`。
 
@@ -15,8 +15,8 @@ internal/             M1 Go 控制面（config/store/auth/policy/audit/ego/sessi
 testdata/fakeego/     可控 fake ego-browser（场景、输出通道、hang/孙进程、延迟写入、节点复用）
 testdata/testpage/    测试页（计数按钮、表单、文件上传/下载、iframe、page2、重定向、外链）
 testdata/egoruntime/  脱敏真机 API 夹具（harness.js + sample.png，执行生成的适配脚本校验参数/返回值）
-desktop/              Rust 桌面端（gpui 0.3.0 + gpui_platform 0.3.0 + tray-icon 0.28.0）
-docs/                 实现/验证报告与决策（docs/m1-implementation.md、docs/spikes/s1-gpui-ipc.md、docs/decisions.md）
+desktop/              Rust 桌面端（gpui 0.3.0 + gpui_platform 0.3.0 + tray-icon 0.28.0；管理模型/视图/单实例/重启）
+docs/                 实现/验证报告与决策（docs/m1-implementation.md、docs/desktop-management.md、docs/spikes/s1-gpui-ipc.md、docs/decisions.md）
 scripts/verify-s1.sh  S1 可复现验证脚本
 scripts/e2e_m1.py     M1 端到端调用脚本（IPC + MCP 2026 stateless + 旧版 stateful）
 ```

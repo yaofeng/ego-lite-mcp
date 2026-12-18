@@ -70,3 +70,12 @@ Athena 要求在当前 M0 测试夹具中加入两类场景，并据此约束 Ta
 - **选中标签跨调用持久化**：新增 `sessions.selected_tab`（migration v2），由 `Lease.RunOp` 注入脚本 `selected_tab`；所有页面操作通过 `task.tabs()`/`task.page(label)` 定位选中目标，`task.pages()[0]` 不再作为操作目标；目标失效统一返回 `tab_target_invalid`。
 - **`tab_new`/`tab_close` 按实测接口**：`task.newPage()` 无参后再导航；关闭按 `tab_id` 定向执行，关闭非选中标签保持选中，关闭选中标签清空并跟随剩余活动标签。
 - **Node 回归夹具跳过策略**：执行前探测 `node --version`，不可运行时记为环境跳过（可见原因、支持 `EGOMCP_NODE`），交付说明单列环境跳过项。
+
+
+## M2 桌面管理端决策（Task 16–17，2026-12-18/19）
+
+- **单实例与生命周期**：桌面端使用 PID 锁文件（`EGOMCP_DESKTOP_LOCK` 或 `<EGOMCP_DATA_DIR>/desktop.lock` / 临时目录）实现单实例；死 PID/损坏锁自动回收；sidecar 可替换槽位支持“重新启动服务”（新进程先启动、原子替换、旧进程按 `system.shutdown → 等 3s → kill` 关闭；失败保留旧实例）。
+- **平台无关模型 + GPUI 视图**：所有工作区状态/请求构造/结果解析/错误展示/审批倒计时放在 `desktop/src/model`（Linux 可单测，并驱动真实 Go sidecar 集成测试）；GPUI 视图仅依赖模型与 `Entity<AppView>` 派发动作；事件流按 seq 严格递增且幂等，重启时重置。
+- **审计筛选参数**：Go `store.AuditFilter` 增加 JSON tags（`key_id`/`tool`/`status`/`decision`/`session_id`/`from_ms`/`to_ms`/`limit`/`cursor`），桌面端筛选/分页使用 sidecar 返回的游标栈。
+- **审批显式确认**：任何 sidecar 事件都不会自动创建/提交审批决定；必须打开确认框并显式点击授权/拒绝，过期不可提交。
+- **验证边界**：Linux 上以 `cargo test`（39 单测 + 真实 sidecar 四工作区集成测试）、`verify-s1.sh`、`cargo check --target x86_64-apple-darwin` 验证；Windows 交叉检查受本机缺 `llvm-rc` 限制，留给 Task 21 原生构建/实机验证。

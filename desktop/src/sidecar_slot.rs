@@ -69,7 +69,7 @@ impl SidecarSlot {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use serde_json::json;
@@ -112,7 +112,7 @@ done
     #[test]
     fn restart_spawns_new_process_and_keeps_old_shut_down() {
         let script = fake_sidecar_script();
-        let config = SidecarConfig::new(script.clone());
+        let config = SidecarConfig::new("/bin/sh").arg(script.to_string_lossy().to_string());
         let initial = Arc::new(Sidecar::spawn(config.clone()).unwrap());
         let slot = SidecarSlot::new(config, initial);
         let old = slot.current();
@@ -136,7 +136,7 @@ done
     #[test]
     fn failed_restart_keeps_current_sidecar() {
         let script = fake_sidecar_script();
-        let good = SidecarConfig::new(script.clone());
+        let good = SidecarConfig::new("/bin/sh").arg(script.to_string_lossy().to_string());
         let initial = Arc::new(Sidecar::spawn(good.clone()).unwrap());
         // Slot config points to a missing program to force spawn failure.
         let slot = SidecarSlot::new(

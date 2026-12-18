@@ -62,6 +62,31 @@ pub enum TextFieldId {
     AuditSessionId,
 }
 
+impl TextFieldId {
+    pub fn key(&self) -> &'static str {
+        match self {
+            TextFieldId::KeyName => "key-name",
+            TextFieldId::KeyProfile => "key-profile",
+            TextFieldId::KeyDomains => "key-domains",
+            TextFieldId::KeyEditProfile => "key-edit-profile",
+            TextFieldId::KeyEditDomains => "key-edit-domains",
+            TextFieldId::SettingsHost => "settings-host",
+            TextFieldId::SettingsPort => "settings-port",
+            TextFieldId::SettingsRetention => "settings-retention",
+            TextFieldId::SettingsUploadRoots => "settings-upload-roots",
+            TextFieldId::SettingsDownloadRoot => "settings-download-root",
+            TextFieldId::SettingsMaxUpload => "settings-max-upload",
+            TextFieldId::SettingsMaxDownloadFile => "settings-max-download-file",
+            TextFieldId::SettingsMaxDownloadSession => "settings-max-download-session",
+            TextFieldId::SettingsAllowedHosts => "settings-allowed-hosts",
+            TextFieldId::SettingsAllowedOrigins => "settings-allowed-origins",
+            TextFieldId::AuditTool => "audit-tool",
+            TextFieldId::AuditKeyId => "audit-key-id",
+            TextFieldId::AuditSessionId => "audit-session-id",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ActionId {
     RefreshOverview,

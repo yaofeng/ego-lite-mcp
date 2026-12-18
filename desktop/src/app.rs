@@ -1,29 +1,30 @@
-//! S1 prototype: GPUI window + system tray + sidecar NDJSON round-trip and
-//! process lifecycle. Built on macOS and Windows.
+//! GPUI desktop management app (Tasks 16–17).
 //!
-//! Behaviour implemented here:
-//! - The window shows live sidecar status (queried over IPC) and the latest
-//!   sidecar events. One persistent `AppView` entity, bound to a shared
-//!   `SharedViewModel`, is mounted by the first window and by every window
-//!   reopened from the tray, so both always render the same live state.
-//! - Closing the window keeps the app and sidecar alive (QuitMode::Explicit);
-//!   the tray menu "显示窗口" reopens the window with the same wired view,
-//!   "退出" stops the sidecar (system.shutdown, then force kill after 3s) and
-//!   quits.
-//! - Sidecar event forwarding and status polling are wired exactly once for
-//!   the lifetime of the app (`WindowLifecycle::wire_once`); opening/closing
-//!   windows repeatedly never creates duplicate subscriptions.
-//! - If the GUI process dies, the sidecar notices stdin EOF and exits on its
-//!   own (verified by the Go sidecar tests).
-//! - If the sidecar dies, the next status refresh shows 已停止 with the reason.
+//! - One persistent `AppView` entity is mounted by the first window and every
+//!   window reopened from the tray; it renders the four management workspaces
+//!   (概览 / API Key / 监听与数据 / 活动历史与会话) from a shared `AppModel`.
+//! - Every workspace action sends real IPC requests to the Go sidecar through
+//!   `SidecarSlot` and applies the result to the model, displaying success or
+//!   error results in the UI.
+//! - Closing the window keeps the app and sidecar alive; the tray reopens the
+//!   same view; Quit shuts the sidecar down (system.shutdown -> wait -> kill).
+//! - A single-instance PID lock prevents a second desktop instance from
+//!   spawning another sidecar.
+//! - If the sidecar exits, the UI shows the stopped reason and offers
+//!   "重新启动服务", which spawns a fresh sidecar with the saved config and
+//!   re-attaches event forwarding.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use gpui::{
-    App, Bounds, Context, Entity, Global, QuitMode, Render, SharedString, TitlebarOptions, Window,
-    WindowBounds, WindowHandle, WindowOptions, div, prelude::*, px, rgb, size,
+    App, Bounds, ClipboardItem, Context, Entity, FocusHandle, Global, KeyDownEvent, QuitMode,
+    Render, TitlebarOptions, Window, WindowBounds, WindowHandle, WindowOptions, div, prelude::*,
+    px, rgb, size,
 };
 use gpui_platform::application;
 use serde_json::json;
@@ -33,13 +34,39 @@ use tray_icon::TrayIconBuilder;
 
 use crate::instance::SingleInstance;
 use crate::ipc::Event;
+use crate::model::{AdvancedCap, AppModel, RequestSpec, TextFieldId, Workspace};
 use crate::sidecar::{Sidecar, SidecarConfig, SidecarError, SidecarState};
 use crate::sidecar_slot::SidecarSlot;
+use crate::theme;
 use crate::tray_protocol::{MENU_ID_QUIT, MENU_ID_SHOW, TrayCommand, parse_menu_id};
-use crate::ui_model::{SharedViewModel, WindowLifecycle};
+use crate::ui_model::WindowLifecycle;
+use crate::views;
 
 const STATUS_REFRESH_INTERVAL: Duration = Duration::from_millis(1500);
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
+
+pub(crate) type SharedAppModel = Rc<RefCell<AppModel>>;
+
+const TEXT_FIELDS: [TextFieldId; 18] = [
+    TextFieldId::KeyName,
+    TextFieldId::KeyProfile,
+    TextFieldId::KeyDomains,
+    TextFieldId::KeyEditProfile,
+    TextFieldId::KeyEditDomains,
+    TextFieldId::SettingsHost,
+    TextFieldId::SettingsPort,
+    TextFieldId::SettingsRetention,
+    TextFieldId::SettingsUploadRoots,
+    TextFieldId::SettingsDownloadRoot,
+    TextFieldId::SettingsMaxUpload,
+    TextFieldId::SettingsMaxDownloadFile,
+    TextFieldId::SettingsMaxDownloadSession,
+    TextFieldId::SettingsAllowedHosts,
+    TextFieldId::SettingsAllowedOrigins,
+    TextFieldId::AuditTool,
+    TextFieldId::AuditKeyId,
+    TextFieldId::AuditSessionId,
+];
 
 struct AppState {
     sidecar: Arc<SidecarSlot>,
@@ -75,15 +102,393 @@ struct QuitState {
 }
 impl Global for QuitState {}
 
-struct AppView {
-    model: SharedViewModel,
-    slot: Arc<SidecarSlot>,
+pub(crate) struct AppView {
+    pub(crate) model: SharedAppModel,
+    pub(crate) slot: Arc<SidecarSlot>,
+    pub(crate) focused_field: Option<TextFieldId>,
+    field_focus: HashMap<TextFieldId, FocusHandle>,
 }
 
 impl AppView {
-    fn new(model: SharedViewModel, slot: Arc<SidecarSlot>) -> Self {
-        Self { model, slot }
+    fn new(cx: &mut Context<Self>, model: SharedAppModel, slot: Arc<SidecarSlot>) -> Self {
+        let mut field_focus = HashMap::new();
+        for id in TEXT_FIELDS {
+            field_focus.insert(id, cx.focus_handle());
+        }
+        Self {
+            model,
+            slot,
+            focused_field: None,
+            field_focus,
+        }
     }
+
+    pub(crate) fn snapshot(&self) -> AppModel {
+        self.model.borrow().clone()
+    }
+
+    pub(crate) fn field_focus(&self, id: TextFieldId) -> FocusHandle {
+        self.field_focus.get(&id).cloned().expect("focus handle")
+    }
+
+    pub(crate) fn focus_field(
+        &mut self,
+        id: TextFieldId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.focused_field = Some(id);
+        let handle = self.field_focus(id);
+        window.focus(&handle, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn on_field_key(
+        &mut self,
+        id: TextFieldId,
+        event: &KeyDownEvent,
+        cx: &mut Context<Self>,
+    ) {
+        let key = event.keystroke.key.as_str();
+        let key_char = event.keystroke.key_char.as_deref();
+        let changed = self.model.borrow_mut().apply_text_key(id, key, key_char);
+        if changed {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn select_workspace(&mut self, cx: &mut Context<Self>, workspace: Workspace) {
+        self.model.borrow_mut().select_workspace(workspace);
+        cx.notify();
+    }
+
+    fn fail_local(&mut self, cx: &mut Context<Self>, workspace: Workspace, message: String) {
+        {
+            let mut m = self.model.borrow_mut();
+            m.last_action = Some(format!("操作失败：{message}"));
+            m.last_error = Some(message.clone());
+            match workspace {
+                Workspace::Overview => m.overview.set_error(message),
+                Workspace::Keys => m.keys.set_error(message),
+                Workspace::Settings => m.settings.set_error(message),
+                Workspace::History => m.audit.set_error(message),
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn send_spec(&mut self, cx: &mut Context<Self>, spec: RequestSpec) {
+        let sidecar = self.slot.current();
+        cx.spawn(async move |this, cx| {
+            let RequestSpec {
+                method,
+                params,
+                kind,
+            } = spec;
+            let result = cx
+                .background_executor()
+                .spawn(async move { sidecar.request(method, params) })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.model.borrow_mut().apply_result(kind, result);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn send_specs(&mut self, cx: &mut Context<Self>, specs: Vec<RequestSpec>) {
+        for spec in specs {
+            self.send_spec(cx, spec);
+        }
+    }
+
+    fn send_opt(
+        &mut self,
+        cx: &mut Context<Self>,
+        workspace: Workspace,
+        result: Result<RequestSpec, String>,
+    ) {
+        match result {
+            Ok(spec) => self.send_spec(cx, spec),
+            Err(err) => self.fail_local(cx, workspace, err),
+        }
+    }
+
+    pub(crate) fn refresh_all(&mut self, cx: &mut Context<Self>) {
+        let mut specs = vec![AppModel::status_request()];
+        {
+            let mut m = self.model.borrow_mut();
+            specs.extend(m.initial_refresh_requests());
+        }
+        self.send_specs(cx, specs);
+    }
+
+    pub(crate) fn refresh_overview(&mut self, cx: &mut Context<Self>) {
+        self.send_specs(cx, vec![AppModel::status_request(), AppModel::doctor_request()]);
+    }
+
+    pub(crate) fn run_doctor(&mut self, cx: &mut Context<Self>) {
+        self.send_spec(cx, AppModel::doctor_request());
+    }
+
+    pub(crate) fn toggle_pause(&mut self, cx: &mut Context<Self>) {
+        let paused = self
+            .model
+            .borrow()
+            .overview
+            .status
+            .as_ref()
+            .map(|s| s.paused)
+            .unwrap_or(false);
+        self.send_spec(cx, AppModel::pause_request(!paused));
+    }
+
+    pub(crate) fn copy_url(&mut self, cx: &mut Context<Self>) {
+        let url = self.model.borrow_mut().copy_connection_url();
+        if let Some(url) = url {
+            cx.write_to_clipboard(ClipboardItem::new_string(url));
+        }
+        cx.notify();
+    }
+
+    // ---- keys actions -------------------------------------------------------
+
+    pub(crate) fn keys_refresh(&mut self, cx: &mut Context<Self>) {
+        self.send_specs(
+            cx,
+            vec![AppModel::keys_list_request(), AppModel::profiles_request()],
+        );
+    }
+
+    pub(crate) fn toggle_key_wizard(&mut self, cx: &mut Context<Self>) {
+        {
+            let mut m = self.model.borrow_mut();
+            m.keys.show_wizard = !m.keys.show_wizard;
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn create_key(&mut self, cx: &mut Context<Self>) {
+        let result = self.model.borrow().key_create_request();
+        self.send_opt(cx, Workspace::Keys, result);
+    }
+
+    pub(crate) fn select_key(&mut self, cx: &mut Context<Self>, id: &str) {
+        self.model.borrow_mut().keys.select(id);
+        cx.notify();
+    }
+
+    pub(crate) fn rotate_selected_key(&mut self, cx: &mut Context<Self>) {
+        let id = { self.model.borrow().keys.selected_id.clone() };
+        if let Some(id) = id {
+            self.send_spec(cx, AppModel::key_rotate_request(&id));
+        }
+    }
+
+    pub(crate) fn toggle_key_disabled(&mut self, cx: &mut Context<Self>, id: &str, disabled: bool) {
+        self.send_spec(cx, AppModel::key_toggle_disabled_request(id, disabled));
+    }
+
+    pub(crate) fn revoke_selected_key(&mut self, cx: &mut Context<Self>) {
+        let id = { self.model.borrow().keys.selected_id.clone() };
+        if let Some(id) = id {
+            self.revoke_key(cx, &id);
+        }
+    }
+
+    pub(crate) fn revoke_key(&mut self, cx: &mut Context<Self>, id: &str) {
+        self.send_spec(cx, AppModel::key_revoke_request(id));
+    }
+
+    pub(crate) fn save_key_edit(&mut self, cx: &mut Context<Self>) {
+        let result = self.model.borrow().key_update_request();
+        self.send_opt(cx, Workspace::Keys, result);
+    }
+
+    pub(crate) fn copy_secret(&mut self, cx: &mut Context<Self>) {
+        let token = self.model.borrow_mut().keys.copy_secret_and_clear();
+        if let Some(token) = token {
+            cx.write_to_clipboard(ClipboardItem::new_string(token));
+            self.model
+                .borrow_mut()
+                .note_clipboard("已复制一次性 secret 并清除界面显示，请妥善保存。");
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn clear_secret(&mut self, cx: &mut Context<Self>) {
+        self.model.borrow_mut().keys.clear_secret();
+        cx.notify();
+    }
+
+    pub(crate) fn set_wizard_profile(&mut self, cx: &mut Context<Self>, profile: &str) {
+        self.model.borrow_mut().keys.wizard.profile = profile.to_string();
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_wizard_advanced(
+        &mut self,
+        cx: &mut Context<Self>,
+        cap: AdvancedCap,
+        enabled: bool,
+    ) {
+        self.model.borrow_mut().keys.set_advanced(cap, enabled);
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_wizard_ack(&mut self, cx: &mut Context<Self>, checked: bool) {
+        self.model.borrow_mut().keys.wizard.advanced_ack = checked;
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_edit_advanced(
+        &mut self,
+        cx: &mut Context<Self>,
+        cap: AdvancedCap,
+        enabled: bool,
+    ) {
+        self.model.borrow_mut().keys.set_edit_advanced(cap, enabled);
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_edit_ack(&mut self, cx: &mut Context<Self>, checked: bool) {
+        self.model.borrow_mut().keys.edit.advanced_ack = checked;
+        cx.notify();
+    }
+
+    // ---- settings actions ---------------------------------------------------
+
+    pub(crate) fn settings_refresh(&mut self, cx: &mut Context<Self>) {
+        self.send_specs(
+            cx,
+            vec![AppModel::settings_get_request(), AppModel::status_request()],
+        );
+    }
+
+    pub(crate) fn settings_save(&mut self, cx: &mut Context<Self>) {
+        let result = self.model.borrow().settings_update_request();
+        self.send_opt(cx, Workspace::Settings, result);
+    }
+
+    pub(crate) fn set_network_mode(&mut self, cx: &mut Context<Self>, mode: &str) {
+        self.model.borrow_mut().settings.form.network_mode = mode.to_string();
+        cx.notify();
+    }
+
+    pub(crate) fn set_screenshot_storage(&mut self, cx: &mut Context<Self>, mode: &str) {
+        self.model.borrow_mut().settings.form.screenshot_storage = mode.to_string();
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_dev_allow(&mut self, cx: &mut Context<Self>) {
+        let mut m = self.model.borrow_mut();
+        m.settings.form.dev_allow_plaintext_remote = !m.settings.form.dev_allow_plaintext_remote;
+        cx.notify();
+    }
+
+    // ---- audit / history actions -------------------------------------------
+
+    pub(crate) fn audit_query(&mut self, cx: &mut Context<Self>) {
+        let (query, stats) = {
+            let mut m = self.model.borrow_mut();
+            let q = m.audit_query_request();
+            let s = m.audit_stats_request();
+            (q, s)
+        };
+        self.send_specs(cx, vec![query, stats]);
+        cx.notify();
+    }
+
+    pub(crate) fn audit_next(&mut self, cx: &mut Context<Self>) {
+        let result = self.model.borrow_mut().audit_next_request();
+        self.send_opt(cx, Workspace::History, result);
+    }
+
+    pub(crate) fn audit_prev(&mut self, cx: &mut Context<Self>) {
+        let result = self.model.borrow_mut().audit_prev_request();
+        self.send_opt(cx, Workspace::History, result);
+    }
+
+    pub(crate) fn audit_stats(&mut self, cx: &mut Context<Self>) {
+        let spec = self.model.borrow().audit_stats_request();
+        self.send_spec(cx, spec);
+    }
+
+    pub(crate) fn audit_select(&mut self, cx: &mut Context<Self>, id: &str) {
+        self.model.borrow_mut().audit.select(id);
+        cx.notify();
+    }
+
+    pub(crate) fn audit_screenshot(&mut self, cx: &mut Context<Self>, id: &str) {
+        self.send_spec(cx, AppModel::screenshot_request(id));
+    }
+
+    pub(crate) fn set_audit_status_filter(&mut self, cx: &mut Context<Self>, value: &str) {
+        self.model.borrow_mut().audit.filter_form.status = value.to_string();
+        cx.notify();
+    }
+
+    pub(crate) fn set_audit_decision_filter(&mut self, cx: &mut Context<Self>, value: &str) {
+        self.model.borrow_mut().audit.filter_form.decision = value.to_string();
+        cx.notify();
+    }
+
+    // ---- sessions / approvals actions --------------------------------------
+
+    pub(crate) fn sessions_refresh(&mut self, cx: &mut Context<Self>) {
+        self.send_specs(
+            cx,
+            vec![
+                AppModel::sessions_list_request(),
+                AppModel::approvals_list_request(),
+            ],
+        );
+    }
+
+    pub(crate) fn session_open(&mut self, cx: &mut Context<Self>, id: &str) {
+        self.send_specs(
+            cx,
+            vec![
+                AppModel::session_detail_request(id),
+                AppModel::session_audit_request(id),
+            ],
+        );
+    }
+
+    pub(crate) fn session_cancel(&mut self, cx: &mut Context<Self>, id: &str) {
+        self.send_spec(cx, AppModel::session_cancel_request(id));
+    }
+
+    pub(crate) fn session_close(&mut self, cx: &mut Context<Self>, id: &str) {
+        self.send_spec(cx, AppModel::session_close_request(id));
+    }
+
+    pub(crate) fn session_recover(&mut self, cx: &mut Context<Self>, id: &str) {
+        self.send_spec(cx, AppModel::session_recover_request(id));
+    }
+
+    pub(crate) fn approval_open(&mut self, cx: &mut Context<Self>, id: &str) {
+        let now = unix_now();
+        let result = self.model.borrow_mut().sessions.open_approval_dialog(id, now);
+        if let Err(err) = result {
+            self.fail_local(cx, Workspace::History, err);
+            return;
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn approval_decide(&mut self, cx: &mut Context<Self>, approve: bool) {
+        let result = self.model.borrow().approval_decision_request(approve);
+        self.send_opt(cx, Workspace::History, result);
+    }
+
+    pub(crate) fn approval_close(&mut self, cx: &mut Context<Self>) {
+        self.model.borrow_mut().sessions.close_approval_dialog();
+        cx.notify();
+    }
+
+    // ---- sidecar lifecycle --------------------------------------------------
 
     fn attach_events(&self, cx: &mut Context<Self>, sidecar: Arc<Sidecar>) {
         let Some(event_rx) = sidecar.take_events() else {
@@ -100,7 +505,25 @@ impl AppView {
         cx.spawn(async move |this, cx| {
             while let Ok(event) = rx.recv().await {
                 let _ = this.update(cx, |view, cx| {
-                    view.model.push_event(&event);
+                    let pushed = view.model.borrow_mut().push_event(&event);
+                    if pushed {
+                        let specs = match event.event.as_str() {
+                            "keys.updated" => vec![AppModel::keys_list_request()],
+                            "settings.updated" | "service.updated" => {
+                                vec![AppModel::status_request(), AppModel::settings_get_request()]
+                            }
+                            "session.updated" => vec![
+                                AppModel::sessions_list_request(),
+                                AppModel::approvals_list_request(),
+                            ],
+                            "approval.decided" => vec![
+                                AppModel::approvals_list_request(),
+                                AppModel::sessions_list_request(),
+                            ],
+                            _ => Vec::new(),
+                        };
+                        view.send_specs(cx, specs);
+                    }
                     cx.notify();
                 });
             }
@@ -108,8 +531,8 @@ impl AppView {
         .detach();
     }
 
-    fn restart_sidecar(&mut self, cx: &mut Context<Self>) {
-        self.model.restarting();
+    pub(crate) fn restart_sidecar(&mut self, cx: &mut Context<Self>) {
+        self.model.borrow_mut().note_sidecar_restarting();
         cx.notify();
         let slot = self.slot.clone();
         cx.spawn(async move |this, cx| {
@@ -120,11 +543,14 @@ impl AppView {
             let _ = this.update(cx, |view, cx| {
                 match result {
                     Ok((_generation, next)) => {
-                        let events_sidecar = next.clone();
-                        view.attach_events(cx, events_sidecar);
-                        view.model.restart_submitted();
+                        {
+                            let mut m = view.model.borrow_mut();
+                            m.reset_event_stream();
+                            m.note_sidecar_restart_submitted();
+                        }
+                        view.attach_events(cx, next);
                     }
-                    Err(err) => view.model.restart_failed(&err.to_string()),
+                    Err(err) => view.model.borrow_mut().note_sidecar_restart_failed(&err.to_string()),
                 }
                 cx.notify();
             });
@@ -135,84 +561,126 @@ impl AppView {
 
 impl Render for AppView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let snap = self.model.snapshot();
-        let sidecar_stopped = snap.sidecar_line.contains("已停止");
-        let events_text: SharedString = if snap.events.is_empty() {
-            "（暂无）".into()
-        } else {
-            snap.events.join("\n").into()
-        };
-        div()
+        let model = self.snapshot();
+        let mut root = div()
+            .id("app-root")
+            .size_full()
             .flex()
             .flex_col()
-            .gap_2()
-            .size_full()
-            .bg(rgb(0xf6f8fa))
-            .p_5()
-            .text_sm()
-            .text_color(rgb(0x1f2328))
-            .child(
-                div()
-                    .text_xl()
-                    .font_weight(gpui::FontWeight::BOLD)
-                    .child("EgoLite MCP（S1 原型）"),
-            )
-            .child(
-                div()
-                    .text_color(rgb(0x57606a))
-                    .child("关闭窗口后驻留系统托盘；托盘菜单“显示窗口”重新打开，“退出”停止 sidecar 并退出。"),
-            )
-            .child(
-                div()
-                    .mt_2()
-                    .p_3()
-                    .bg(rgb(0xffffff))
-                    .border_1()
-                    .border_color(rgb(0xd0d7de))
-                    .rounded_md()
-                    .child(
-                        div()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child(snap.sidecar_line),
-                    )
-                    .child(div().mt_1().child(snap.status_line))
-                    .child(
-                        div()
-                            .mt_1()
-                            .text_color(rgb(0x57606a))
-                            .child(snap.tray_line),
-                    )
-                    .when(sidecar_stopped, |el| {
-                        el.child(
+            .bg(rgb(theme::BG))
+            .text_color(rgb(theme::TEXT))
+            .text_sm();
+
+        let stopped = !model.sidecar_running && model.sidecar_line.contains("已停止");
+        root = root.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .p_3()
+                .bg(rgb(theme::SURFACE))
+                .border_1()
+                .border_color(rgb(theme::BORDER))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(
                             div()
-                                .id("restart-sidecar")
-                                .mt_2()
-                                .px_3()
-                                .py_1()
-                                .bg(rgb(0x2563eb))
-                                .text_color(rgb(0xffffff))
-                                .rounded_md()
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _, _, cx| this.restart_sidecar(cx)))
-                                .child("重新启动服务"),
+                                .text_xl()
+                                .font_weight(gpui::FontWeight::BOLD)
+                                .child("EgoLite MCP 管理端"),
                         )
-                    }),
-            )
-            .child(
-                div()
-                    .mt_2()
-                    .p_3()
-                    .bg(rgb(0xffffff))
-                    .border_1()
-                    .border_color(rgb(0xd0d7de))
-                    .rounded_md()
-                    .child(
-                        div()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child("最近事件"),
-                    )
-                    .child(div().mt_1().child(events_text)),
-            )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .gap_2()
+                                .child(
+                                    views::secondary_button("hdr-copy-url", "复制 URL").on_click(
+                                        cx.listener(|view, _, _, cx| view.copy_url(cx)),
+                                    ),
+                                )
+                                .child(
+                                    views::button("hdr-refresh", "全部刷新").on_click(
+                                        cx.listener(|view, _, _, cx| view.refresh_all(cx)),
+                                    ),
+                                )
+                                .when(stopped, |el| {
+                                    el.child(
+                                        views::secondary_button("hdr-restart", "重新启动服务")
+                                            .on_click(cx.listener(|view, _, _, cx| {
+                                                view.restart_sidecar(cx)
+                                            })),
+                                    )
+                                }),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_3()
+                        .child(
+                            div()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .child(model.sidecar_line.clone()),
+                        )
+                        .child(
+                            div()
+                                .text_color(rgb(theme::MUTED))
+                                .child(model.status_line.clone()),
+                        )
+                        .child(
+                            div()
+                                .text_color(rgb(theme::MUTED))
+                                .child(model.tray_line.clone()),
+                        ),
+                ),
+        );
+
+        let mut tabs = div().flex().flex_row().gap_2().px_3().pt_2();
+        for ws in Workspace::ALL {
+            let selected = model.workspace == ws;
+            tabs = tabs.child(views::selectable_chip(
+                views::named_id("workspace", ws.label()),
+                ws.label(),
+                selected,
+                cx.listener(move |view, _, _, cx| view.select_workspace(cx, ws)),
+            ));
+        }
+        root = root.child(tabs);
+
+        let mut banners = div().flex().flex_col().gap_2().px_3().pt_2();
+        if let Some(action) = &model.last_action {
+            if model.last_error.is_some() {
+                banners = banners.child(views::error_box(&format!("执行结果：{action}")));
+            } else {
+                banners = banners.child(views::ok_box(&format!("执行结果：{action}")));
+            }
+        } else if let Some(err) = &model.last_error {
+            banners = banners.child(views::error_box(err));
+        }
+        if let Some(notice) = &model.clipboard_notice {
+            banners = banners.child(views::info_box(notice));
+        }
+        if model.sessions.dialog.is_some() {
+            banners = banners.child(views::approval::render_dialog(self, &model, cx));
+        }
+        root = root.child(banners);
+
+        root = root.child(
+            div()
+                .id("workspace-scroll")
+                .flex_1()
+                .overflow_y_scroll()
+                .p_3()
+                .child(views::render_workspace(self, &model, cx)),
+        );
+        root
     }
 }
 
@@ -245,9 +713,8 @@ fn start(cx: &mut App) -> Result<(), String> {
         program.display()
     );
     let config = SidecarConfig::new(program);
-    let sidecar = Arc::new(
-        Sidecar::spawn(config.clone()).map_err(|e| format!("spawn sidecar: {e}"))?,
-    );
+    let sidecar =
+        Arc::new(Sidecar::spawn(config.clone()).map_err(|e| format!("spawn sidecar: {e}"))?);
     let slot = Arc::new(SidecarSlot::new(config, sidecar));
 
     let (command_tx, command_rx) = async_channel::unbounded::<TrayCommand>();
@@ -259,11 +726,8 @@ fn start(cx: &mut App) -> Result<(), String> {
         }
     };
 
-    // Single shared model + single persistent view entity for the app's
-    // lifetime. Windows mount this entity; updates mutate the shared model and
-    // notify the entity, so first open and tray reopen show identical state.
-    let model = SharedViewModel::new(tray_line);
-    let view = cx.new(|_| AppView::new(model.clone(), slot.clone()));
+    let model: SharedAppModel = Rc::new(RefCell::new(AppModel::new(tray_line)));
+    let view = cx.new(|cx| AppView::new(cx, model.clone(), slot.clone()));
     cx.set_global(AppState {
         sidecar: slot.clone(),
         view: view.clone(),
@@ -291,9 +755,6 @@ fn start(cx: &mut App) -> Result<(), String> {
     })
     .detach();
 
-    // Wire sidecar events + status polling exactly once. Reopening windows
-    // must never claim another wiring slot (regression: no duplicate
-    // subscriptions after repeated open/close).
     if cx.global_mut::<WindowRegistry>().lifecycle.wire_once() {
         view.update(cx, |view, cx| {
             view.attach_events(cx, slot.current());
@@ -302,6 +763,13 @@ fn start(cx: &mut App) -> Result<(), String> {
     }
     show_window(cx);
     Ok(())
+}
+
+fn unix_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
 }
 
 fn resolve_sidecar_program() -> PathBuf {
@@ -383,9 +851,10 @@ fn build_tray_icon() -> Result<tray_icon::Icon, String> {
 fn wire_status_loop(
     cx: &mut App,
     slot: Arc<SidecarSlot>,
-    model: SharedViewModel,
+    model: SharedAppModel,
     view: Entity<AppView>,
 ) {
+    let _ = model;
     cx.spawn(async move |async_cx| {
         loop {
             let sidecar = slot.current();
@@ -400,9 +869,24 @@ fn wire_status_loop(
                 Err(SidecarError::NotRunning)
             };
             let state_after = sidecar.state();
+            let now = unix_now();
             async_cx.update(|cx| {
-                model.show_status(state_after, result);
-                view.update(cx, |_view, cx| cx.notify());
+                let _ = view.update(cx, |view, cx| {
+                    let specs = {
+                        let mut m = view.model.borrow_mut();
+                        m.sessions.tick_approval(now);
+                        let need_initial = m.apply_status_poll(state_after, result);
+                        if need_initial {
+                            Some(m.initial_refresh_requests())
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(specs) = specs {
+                        view.send_specs(cx, specs);
+                    }
+                    cx.notify();
+                });
             });
             async_cx
                 .background_executor()
@@ -427,12 +911,9 @@ fn show_window(cx: &mut App) {
         }
     }
 
-    // Mount the single persistent AppView entity created and wired in
-    // `start()`. Never construct a fresh, unwired AppView here: doing so was
-    // the S1 defect where the window stayed on the initial placeholder state.
     let view = cx.global::<AppState>().view.clone();
     cx.global_mut::<WindowRegistry>().lifecycle.on_window_opened();
-    let bounds = Bounds::centered(None, size(px(760.0), px(460.0)), cx);
+    let bounds = Bounds::centered(None, size(px(1180.0), px(820.0)), cx);
     let opening = cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
