@@ -227,24 +227,42 @@ const __EGOMCP_MARKER = "__EGOMCP_RESULT__:late";
 	if _, err := os.Stat(pidFile); err != nil {
 		t.Errorf("writer pid file missing: %v", err)
 	}
+	// Confirm the target file and the writer log independently, each within
+	// its own bounded wait: the writer writes target first and the log line
+	// afterwards, so observing target content does not imply the log is complete.
 	waitFileContent(t, target, "late-bytes", 6*time.Second)
-
-	logData, err := os.ReadFile(logFile)
-	if err != nil {
-		t.Fatalf("read delayed writer log: %v", err)
-	}
-	var entry struct {
-		WriterPID int    `json:"writer_pid"`
-		Path      string `json:"path"`
-		Bytes     int    `json:"bytes"`
-		OK        bool   `json:"ok"`
-	}
-	if err := json.Unmarshal([]byte(strings.TrimSpace(string(logData))), &entry); err != nil {
-		t.Fatalf("parse delayed writer log %q: %v", logData, err)
-	}
+	entry := waitDelayedWriteLog(t, logFile, 6*time.Second)
 	if !entry.OK || entry.WriterPID <= 0 || entry.Path != target || entry.Bytes != len("late-bytes") {
 		t.Errorf("unexpected delayed writer log: %+v", entry)
 	}
+}
+
+type delayedWriteLogEntry struct {
+	WriterPID int    `json:"writer_pid"`
+	Path      string `json:"path"`
+	Bytes     int    `json:"bytes"`
+	OK        bool   `json:"ok"`
+}
+
+// waitDelayedWriteLog waits (bounded) until the writer log contains a complete,
+// parseable JSON line, returning the last successfully parsed entry.
+func waitDelayedWriteLog(t *testing.T, path string, timeout time.Duration) delayedWriteLogEntry {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	var last []byte
+	for time.Now().Before(deadline) {
+		data, err := os.ReadFile(path)
+		if err == nil && len(bytes.TrimSpace(data)) > 0 {
+			last = data
+			var entry delayedWriteLogEntry
+			if json.Unmarshal([]byte(strings.TrimSpace(string(data))), &entry) == nil && entry.WriterPID > 0 {
+				return entry
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for complete delayed writer log %s; last=%q", path, last)
+	return delayedWriteLogEntry{}
 }
 
 func TestFakeEgoDelayedWriteStillWritesWhenCLIExitFails(t *testing.T) {
