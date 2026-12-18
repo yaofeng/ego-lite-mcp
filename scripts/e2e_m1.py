@@ -286,8 +286,8 @@ def main():
         assert not res.get("isError"), res
         if not is_fake:
             rc = res["structuredContent"].get("result") or {}
-            steps = rc.get("steps") or []
-            last_step = steps[-1] if steps else rc
+            cdp_steps = rc.get("steps") or []
+            last_step = cdp_steps[-1] if cdp_steps else rc
             assert last_step.get("product"), res["structuredContent"]
 
         # 3c. file_upload via loopback testpage file input.
