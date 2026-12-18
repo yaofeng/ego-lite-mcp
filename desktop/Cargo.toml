@@ -1,0 +1,10 @@
+[package]
+name = "ego-lite-mcp-desktop"
+version = "0.1.0-internal.1"
+edition = "2024"
+description = "EgoLite MCP desktop control panel (GPUI)"
+publish = false
+
+[[bin]]
+name = "ego-lite-mcp-desktop"
+path = "src/main.rs"

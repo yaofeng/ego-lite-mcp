@@ -1,0 +1,29 @@
+# Build outputs
+/bin/
+/dist/
+/build/
+*.exe
+*.test
+*.out
+
+# Go
+/vendor/
+coverage.out
+
+# Rust
+/desktop/target/
+**/*.rs.bk
+
+# Local runtime data and secrets
+/data/
+*.db
+*.db-shm
+*.db-wal
+.env
+.env.*
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

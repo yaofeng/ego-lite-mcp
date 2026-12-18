@@ -1,0 +1,254 @@
+// Command fakeego is a deterministic test double for the official
+// `ego-browser` CLI used by adapter tests and the M0/S1 lifecycle spike.
+//
+// It reads a generated script from stdin, extracts the
+// `const __EGOMCP_OP`, `const __EGOMCP_ARGS` and `const __EGOMCP_MARKER`
+// lines, and emits all output on stderr to mirror the real runtime (the real
+// `ego-browser nodejs` command writes script output and its trailing status
+// line to stderr and leaves stdout empty).
+//
+// Behaviour is selected with environment variables:
+//
+//	FAKEEGO_SCENARIO   ok | exit1 | pause | result_error | hang (default ok)
+//	FAKEEGO_EXIT_CODE  override the process exit code
+//	FAKEEGO_LOG        append one JSON line per invocation to this file
+//	FAKEEGO_HANG_MS    hang duration (default 60000)
+//	FAKEEGO_GRANDCHILD_PIDFILE  write the spawned grandchild PID here ("hang")
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"runtime"
+	"strconv"
+	"strings"
+	"time"
+)
+
+const (
+	defaultMarker = "@@EGOMCP@@"
+	// PauseText is the first line of the hard-stop message emitted by the
+	// official runtime while control is delegated to the user.
+	PauseText = "Control of this task space is with the user, either through task.handOff() or a takeover in the browser, so browser commands are paused."
+	fullPause = PauseText + "\n" +
+		"This is a hard stop, not an obstacle to route around — do not retry and do not take control back on your own.\n" +
+		"Wait until the user explicitly asks you to continue, then take control back and resume:\n" +
+		"  const task = await takeOverTaskSpace(name)\n"
+)
+
+type script struct {
+	Op     string
+	Args   json.RawMessage
+	Marker string
+}
+
+func parseScript(src string) (script, error) {
+	out := script{Args: json.RawMessage(`{}`), Marker: defaultMarker}
+	sawOp := false
+	for _, rawLine := range strings.Split(src, "\n") {
+		line := strings.TrimSpace(rawLine)
+		switch {
+		case strings.HasPrefix(line, "const __EGOMCP_OP"):
+			value, err := stringInitializer(line, "const __EGOMCP_OP")
+			if err != nil {
+				return out, fmt.Errorf("parse __EGOMCP_OP: %w", err)
+			}
+			out.Op = value
+			sawOp = true
+		case strings.HasPrefix(line, "const __EGOMCP_ARGS"):
+			value, err := rawInitializer(line, "const __EGOMCP_ARGS")
+			if err != nil {
+				return out, fmt.Errorf("parse __EGOMCP_ARGS: %w", err)
+			}
+			if !json.Valid([]byte(value)) {
+				return out, fmt.Errorf("__EGOMCP_ARGS is not valid JSON: %q", value)
+			}
+			out.Args = json.RawMessage(value)
+		case strings.HasPrefix(line, "const __EGOMCP_MARKER"):
+			value, err := stringInitializer(line, "const __EGOMCP_MARKER")
+			if err != nil {
+				return out, fmt.Errorf("parse __EGOMCP_MARKER: %w", err)
+			}
+			if value != "" {
+				out.Marker = value
+			}
+		}
+	}
+	if !sawOp {
+		return out, errors.New("missing const __EGOMCP_OP line in script")
+	}
+	return out, nil
+}
+
+func initializerRHS(line, prefix string) (string, error) {
+	rest := strings.TrimPrefix(line, prefix)
+	rest = strings.TrimSpace(rest)
+	if !strings.HasPrefix(rest, "=") {
+		return "", fmt.Errorf("expected '=' after %s", prefix)
+	}
+	rest = strings.TrimSpace(strings.TrimPrefix(rest, "="))
+	rest = strings.TrimSuffix(rest, ";")
+	return strings.TrimSpace(rest), nil
+}
+
+func stringInitializer(line, prefix string) (string, error) {
+	rhs, err := initializerRHS(line, prefix)
+	if err != nil {
+		return "", err
+	}
+	var s string
+	if err := json.Unmarshal([]byte(rhs), &s); err != nil {
+		return "", fmt.Errorf("expected JSON string literal, got %q: %w", rhs, err)
+	}
+	return s, nil
+}
+
+func rawInitializer(line, prefix string) (string, error) {
+	return initializerRHS(line, prefix)
+}
+
+type resultEnvelope struct {
+	OK    bool            `json:"ok"`
+	Op    string          `json:"op"`
+	Args  json.RawMessage `json:"args,omitempty"`
+	Error *resultError    `json:"error,omitempty"`
+}
+
+type resultError struct {
+	Code    string `json:"code"`
+	Message string `json:"message"`
+}
+
+func appendLog(sc script, scenario string, scriptLen int) {
+	logPath := os.Getenv("FAKEEGO_LOG")
+	if logPath == "" {
+		return
+	}
+	entry := struct {
+		TS          string          `json:"ts"`
+		PID         int             `json:"pid"`
+		Op          string          `json:"op"`
+		Args        json.RawMessage `json:"args"`
+		Scenario    string          `json:"scenario"`
+		ScriptBytes int             `json:"script_bytes"`
+	}{
+		TS:          time.Now().UTC().Format(time.RFC3339Nano),
+		PID:         os.Getpid(),
+		Op:          sc.Op,
+		Args:        sc.Args,
+		Scenario:    scenario,
+		ScriptBytes: scriptLen,
+	}
+	data, err := json.Marshal(entry)
+	if err != nil {
+		return
+	}
+	f, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	_, _ = f.Write(append(data, '\n'))
+}
+
+func envInt(name string, fallback int) int {
+	v := strings.TrimSpace(os.Getenv(name))
+	if v == "" {
+		return fallback
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil {
+		return fallback
+	}
+	return n
+}
+
+func grandchildCommand() *exec.Cmd {
+	if custom := strings.TrimSpace(os.Getenv("FAKEEGO_GRANDCHILD_CMD")); custom != "" {
+		if runtime.GOOS == "windows" {
+			return exec.Command("cmd", "/c", custom)
+		}
+		return exec.Command("sh", "-c", custom)
+	}
+	if runtime.GOOS == "windows" {
+		return exec.Command("cmd", "/c", "ping -n 120 127.0.0.1 > nul")
+	}
+	return exec.Command("sleep", "600")
+}
+
+func emitResult(marker string, env resultEnvelope) {
+	data, err := json.Marshal(env)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error: fakeego marshal result: %v\n", err)
+		return
+	}
+	fmt.Fprintf(os.Stderr, "%s%s\n", marker, data)
+}
+
+func main() {
+	scriptBytes, err := io.ReadAll(os.Stdin)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error: fakeego read stdin: %v\n", err)
+		os.Exit(2)
+	}
+	sc, err := parseScript(string(scriptBytes))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "fakeego: %v\n", err)
+		os.Exit(2)
+	}
+	scenario := strings.TrimSpace(os.Getenv("FAKEEGO_SCENARIO"))
+	if scenario == "" {
+		scenario = "ok"
+	}
+
+	appendLog(sc, scenario, len(scriptBytes))
+	fmt.Fprintf(os.Stderr, "[fakeego] pid=%d\n", os.Getpid())
+	fmt.Fprintln(os.Stderr, "[ego-browser:notice] fakeego test double 0.0.0 (update available: fakeego 0.0.1)")
+
+	exitCode := 0
+	switch scenario {
+	case "ok":
+		emitResult(sc.Marker, resultEnvelope{OK: true, Op: sc.Op, Args: sc.Args})
+	case "exit1":
+		fmt.Fprintf(os.Stderr, "Error: fakeego simulated failure for op %q\n", sc.Op)
+		exitCode = 1
+	case "result_error":
+		emitResult(sc.Marker, resultEnvelope{
+			OK: false,
+			Op: sc.Op,
+			Error: &resultError{
+				Code:    "fake_error",
+				Message: "simulated failure",
+			},
+		})
+	case "pause":
+		fmt.Fprint(os.Stderr, fullPause)
+	case "hang":
+		child := grandchildCommand()
+		if err := child.Start(); err != nil {
+			fmt.Fprintf(os.Stderr, "Error: fakeego start grandchild: %v\n", err)
+			exitCode = 1
+			break
+		}
+		if pidFile := strings.TrimSpace(os.Getenv("FAKEEGO_GRANDCHILD_PIDFILE")); pidFile != "" {
+			_ = os.WriteFile(pidFile, []byte(strconv.Itoa(child.Process.Pid)+"\n"), 0o600)
+		}
+		fmt.Fprintf(os.Stderr, "[fakeego] grandchild pid=%d\n", child.Process.Pid)
+		time.Sleep(time.Duration(envInt("FAKEEGO_HANG_MS", 60000)) * time.Millisecond)
+		emitResult(sc.Marker, resultEnvelope{OK: true, Op: sc.Op, Args: sc.Args})
+	default:
+		fmt.Fprintf(os.Stderr, "fakeego: unknown scenario %q\n", scenario)
+		exitCode = 2
+	}
+
+	if override := strings.TrimSpace(os.Getenv("FAKEEGO_EXIT_CODE")); override != "" {
+		if n, err := strconv.Atoi(override); err == nil {
+			exitCode = n
+		}
+	}
+	os.Exit(exitCode)
+}

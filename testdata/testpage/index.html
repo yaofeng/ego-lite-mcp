@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>EgoLite MCP 测试页</title>
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; margin: 24px; color: #1f2328; }
+    section { border: 1px solid #d0d7de; border-radius: 6px; padding: 12px 16px; margin: 12px 0; max-width: 640px; }
+    h1 { font-size: 20px; }
+    h2 { font-size: 15px; margin: 4px 0 10px; }
+    button { padding: 4px 12px; cursor: pointer; }
+    input { padding: 4px 8px; }
+    iframe { border: 1px solid #d0d7de; }
+  </style>
+</head>
+<body>
+  <h1>EgoLite MCP 测试页</h1>
+
+  <section id="counter-section">
+    <h2>计数与异步更新</h2>
+    <button id="start-btn" type="button">运行测试</button>
+    <p>状态：<span id="status">待开始</span></p>
+    <p>计数：<span id="count">0</span></p>
+    <p>异步结果：<span id="async"></span></p>
+  </section>
+
+  <section id="form-section">
+    <h2>表单</h2>
+    <form id="name-form">
+      <label for="name-input">姓名</label>
+      <input id="name-input" name="name" type="text" autocomplete="off" placeholder="请输入姓名">
+      <button id="submit-btn" type="submit">提交</button>
+    </form>
+    <p id="greeting"></p>
+  </section>
+
+  <section id="iframe-section">
+    <h2>iframe</h2>
+    <iframe id="iframe" src="frame.html" title="iframe 测试" width="320" height="150"></iframe>
+  </section>
+
+  <section id="links-section">
+    <h2>导航链接</h2>
+    <p><a id="page2-link" href="page2.html">打开 page2</a></p>
+    <p><a id="redirect-localhost" href="http://localhost:47391/index.html">跳转到 localhost</a></p>
+    <p><a id="external-link" href="https://example.com/">外部链接 example.com</a></p>
+  </section>
+
+  <script>
+    (() => {
+      let count = 0;
+      const countEl = document.getElementById('count');
+      const asyncEl = document.getElementById('async');
+      const statusEl = document.getElementById('status');
+
+      document.getElementById('start-btn').addEventListener('click', () => {
+        statusEl.textContent = '已点击运行';
+        setTimeout(() => {
+          count += 1;
+          countEl.textContent = String(count);
+          asyncEl.textContent = `第 ${count} 次点击`;
+        }, 300);
+      });
+
+      document.getElementById('name-form').addEventListener('submit', (event) => {
+        event.preventDefault();
+        const name = document.getElementById('name-input').value.trim();
+        document.getElementById('greeting').textContent = `你好，${name}`;
+      });
+
+      const redirect = document.getElementById('redirect-localhost');
+      const port = location.port || '47391';
+      redirect.href = `http://localhost:${port}/index.html`;
+    })();
+  </script>
+</body>
+</html>
