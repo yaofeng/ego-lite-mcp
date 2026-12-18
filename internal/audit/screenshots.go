@@ -41,6 +41,7 @@ type cachedScreenshot struct {
 //   - none: saving is rejected.
 type ScreenshotStore struct {
 	mu       sync.Mutex
+	modeMu   sync.RWMutex
 	mode     string
 	st       *store.Store
 	dir      string
@@ -72,7 +73,28 @@ func NewScreenshotStore(mode string, st *store.Store, dataDir string, now func()
 }
 
 // Mode returns session_cache/persistent/none.
-func (s *ScreenshotStore) Mode() string { return s.mode }
+func (s *ScreenshotStore) Mode() string {
+	s.modeMu.RLock()
+	defer s.modeMu.RUnlock()
+	return s.mode
+}
+
+// SetMode switches the storage policy for subsequent calls (settings update).
+// Switching away from session_cache clears the in-memory cache.
+func (s *ScreenshotStore) SetMode(mode string) {
+	switch mode {
+	case "session_cache", "persistent", "none":
+	default:
+		return
+	}
+	s.modeMu.Lock()
+	old := s.mode
+	s.mode = mode
+	s.modeMu.Unlock()
+	if old != mode && mode != "session_cache" {
+		s.ClearCache()
+	}
+}
 
 func newScreenshotID() string {
 	b := make([]byte, 8)
@@ -83,7 +105,8 @@ func newScreenshotID() string {
 // Save stores a screenshot and returns its id. Per-screenshot size is limited
 // to 10 MiB.
 func (s *ScreenshotStore) Save(requestID, sessionID, mime string, data []byte) (string, error) {
-	if s.mode == "none" {
+	mode := s.Mode()
+	if mode == "none" {
 		return "", ErrScreenshotDisabled
 	}
 	if len(data) > MaxScreenshotBytes {
@@ -91,7 +114,7 @@ func (s *ScreenshotStore) Save(requestID, sessionID, mime string, data []byte) (
 	}
 	id := newScreenshotID()
 	now := s.now()
-	switch s.mode {
+	switch mode {
 	case "session_cache":
 		if len(data) > int(s.maxCache) {
 			return "", ErrScreenshotTooLarge
@@ -134,10 +157,11 @@ func (s *ScreenshotStore) Save(requestID, sessionID, mime string, data []byte) (
 
 // Get fetches a screenshot by id.
 func (s *ScreenshotStore) Get(id string) ([]byte, string, error) {
-	if s.mode == "none" {
+	mode := s.Mode()
+	if mode == "none" {
 		return nil, "", ErrScreenshotNotFound
 	}
-	if s.mode == "session_cache" {
+	if mode == "session_cache" {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		if x, ok := s.cache[id]; ok {
@@ -162,7 +186,7 @@ func (s *ScreenshotStore) Get(id string) ([]byte, string, error) {
 // RemoveSession clears cached screenshots for a closed session. Persistent
 // screenshots stay until retention; none is a no-op.
 func (s *ScreenshotStore) RemoveSession(sessionID string) {
-	if s.mode != "session_cache" {
+	if s.Mode() != "session_cache" {
 		return
 	}
 	s.mu.Lock()
@@ -199,7 +223,8 @@ func (s *ScreenshotStore) CacheBytes() int64 {
 // cutoff. Returns the number of screenshots removed.
 func (s *ScreenshotStore) PurgeOlderThan(cutoff time.Time) (int, error) {
 	removed := 0
-	if s.mode == "session_cache" {
+	mode := s.Mode()
+	if mode == "session_cache" {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		kept := s.order[:0]
@@ -216,7 +241,7 @@ func (s *ScreenshotStore) PurgeOlderThan(cutoff time.Time) (int, error) {
 		s.order = kept
 		return removed, nil
 	}
-	if s.mode == "persistent" && s.st != nil {
+	if mode == "persistent" && s.st != nil {
 		old, err := s.st.ListScreenshotsBefore(cutoff)
 		if err != nil {
 			return 0, err

@@ -53,6 +53,8 @@ func (s *stubEgo) RunOp(ctx context.Context, op string, args map[string]any, tim
 		}
 	}
 	switch op {
+	case "profiles":
+		return ego.OpResult{Data: json.RawMessage(`{"profiles":[{"name":"Default","is_default":true}]}`)}, nil
 	case "session_create":
 		return ego.OpResult{Data: json.RawMessage(`{"space_id":"space_1"}`)}, nil
 	case "ownership":

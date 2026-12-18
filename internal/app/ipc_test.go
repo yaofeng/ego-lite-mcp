@@ -35,6 +35,8 @@ type stubEgo struct {
 	ownership     string
 	blockOp       string
 	entered       chan struct{}
+	profiles      []string
+	handler       func(op string, args map[string]any) (ego.OpResult, *ego.OpError, bool)
 }
 
 func newStubEgo() *stubEgo { return &stubEgo{calls: map[string]int{}} }
@@ -44,9 +46,16 @@ func (s *stubEgo) RunOp(ctx context.Context, op string, args map[string]any, tim
 	s.calls[op]++
 	block := s.blockOp
 	entered := s.entered
+	handler := s.handler
+	profiles := append([]string(nil), s.profiles...)
 	s.mu.Unlock()
 	if op == "finish" {
 		atomic.AddInt32(&s.finishCount, 1)
+	}
+	if handler != nil {
+		if res, err, handled := handler(op, args); handled {
+			return res, err
+		}
 	}
 	if op == block {
 		if entered != nil {
@@ -62,6 +71,16 @@ func (s *stubEgo) RunOp(ctx context.Context, op string, args map[string]any, tim
 		return ego.OpResult{}, &ego.OpError{Code: "canceled", Message: "canceled"}
 	}
 	switch op {
+	case "profiles":
+		if profiles == nil {
+			profiles = []string{"Default"}
+		}
+		list := make([]map[string]any, 0, len(profiles))
+		for _, n := range profiles {
+			list = append(list, map[string]any{"name": n, "is_default": n == "Default"})
+		}
+		b, _ := json.Marshal(map[string]any{"profiles": list})
+		return ego.OpResult{Data: b}, nil
 	case "session_create":
 		return ego.OpResult{Data: json.RawMessage(`{"space_id":"space_1"}`)}, nil
 	case "ownership":
@@ -80,6 +99,24 @@ func (s *stubEgo) RunOp(ctx context.Context, op string, args map[string]any, tim
 func (s *stubEgo) TakeOverTaskSpace(ctx context.Context, spaceName string, timeout time.Duration) (ego.OpResult, *ego.OpError) {
 	atomic.AddInt32(&s.takeoverCount, 1)
 	return ego.OpResult{Ownership: "agent"}, nil
+}
+
+func (s *stubEgo) setProfiles(names ...string) {
+	s.mu.Lock()
+	s.profiles = names
+	s.mu.Unlock()
+}
+
+func (s *stubEgo) setHandler(h func(op string, args map[string]any) (ego.OpResult, *ego.OpError, bool)) {
+	s.mu.Lock()
+	s.handler = h
+	s.mu.Unlock()
+}
+
+func (s *stubEgo) count(op string) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.calls[op]
 }
 
 func (s *stubEgo) setBlock(op string) chan struct{} {

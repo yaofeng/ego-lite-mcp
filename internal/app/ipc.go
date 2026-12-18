@@ -17,6 +17,7 @@ import (
 	"github.com/yaofeng/ego-lite-mcp/internal/ego"
 	"github.com/yaofeng/ego-lite-mcp/internal/ipc"
 	"github.com/yaofeng/ego-lite-mcp/internal/policy"
+	"github.com/yaofeng/ego-lite-mcp/internal/session"
 	"github.com/yaofeng/ego-lite-mcp/internal/store"
 )
 
@@ -86,15 +87,15 @@ func (a *App) DispatchIPC(ctx context.Context, method string, params json.RawMes
 		}
 		return map[string]any{"keys": out}, nil
 	case "keys.create":
-		return a.ipcKeyCreate(params)
+		return a.ipcKeyCreate(ctx, params)
 	case "keys.update":
-		return a.ipcKeyUpdate(params)
+		return a.ipcKeyUpdate(ctx, params)
 	case "keys.rotate":
 		return a.ipcKeyRotate(params)
 	case "keys.revoke":
 		return a.ipcKeyRevoke(ctx, params)
 	case "profiles.list":
-		return a.ipcProfilesList(), nil
+		return a.ipcProfilesList(ctx)
 	case "sessions.list":
 		sessions, err := a.st.ListSessions()
 		if err != nil {
@@ -375,7 +376,7 @@ func approvalMetadata(ap store.Approval) map[string]any {
 	return m
 }
 
-func (a *App) ipcKeyCreate(params json.RawMessage) (any, *ipc.Error) {
+func (a *App) ipcKeyCreate(ctx context.Context, params json.RawMessage) (any, *ipc.Error) {
 	var p struct {
 		Name           string          `json:"name"`
 		Profile        string          `json:"profile"`
@@ -406,6 +407,9 @@ func (a *App) ipcKeyCreate(params json.RawMessage) (any, *ipc.Error) {
 		}
 		return nil, ipcError("invalid_params", err.Error())
 	}
+	if err := a.verifyRuntimeProfile(ctx, perm.Profile); err != nil {
+		return nil, err
+	}
 	id, _, token, hash := auth.NewToken()
 	scopesJSON, advJSON, domainsJSON, err := policy.MarshalPermission(perm)
 	if err != nil {
@@ -425,7 +429,7 @@ func (a *App) ipcKeyCreate(params json.RawMessage) (any, *ipc.Error) {
 	return map[string]any{"key": keyMetadata(k), "token": token}, nil
 }
 
-func (a *App) ipcKeyUpdate(params json.RawMessage) (any, *ipc.Error) {
+func (a *App) ipcKeyUpdate(ctx context.Context, params json.RawMessage) (any, *ipc.Error) {
 	var p struct {
 		ID             string           `json:"id"`
 		Name           *string          `json:"name"`
@@ -472,6 +476,11 @@ func (a *App) ipcKeyUpdate(params json.RawMessage) (any, *ipc.Error) {
 			return nil, ipcError(te.Code, te.Message)
 		}
 		return nil, ipcError("invalid_params", err.Error())
+	}
+	if newPerm.Profile != oldPerm.Profile {
+		if err := a.verifyRuntimeProfile(ctx, newPerm.Profile); err != nil {
+			return nil, err
+		}
 	}
 	beforeJSON, _ := json.Marshal(oldPerm)
 	afterJSON, _ := json.Marshal(newPerm)
@@ -548,23 +557,58 @@ func (a *App) ipcKeyRevoke(ctx context.Context, params json.RawMessage) (any, *i
 	return map[string]any{"key": keyMetadata(k)}, nil
 }
 
-func (a *App) ipcProfilesList() map[string]any {
-	seen := map[string]bool{"Default": true}
-	if keys, err := a.st.ListKeys(); err == nil {
-		for _, k := range keys {
-			if k.Profile != "" {
-				seen[k.Profile] = true
-			}
+// verifyRuntimeProfile reads the live profile list from the ego-lite runtime
+// and rejects a binding whose profile is not present.
+func (a *App) verifyRuntimeProfile(ctx context.Context, profile string) *ipc.Error {
+	if strings.TrimSpace(profile) == "" {
+		return ipcError("invalid_profile", "profile must not be empty")
+	}
+	if a.egoOps == nil {
+		return ipcError("upstream_unavailable", "ego runtime is not configured")
+	}
+	cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	res, opErr := a.egoOps.RunOp(cctx, "profiles", map[string]any{}, 5*time.Second, nil)
+	if opErr != nil {
+		terr := session.MapUpstreamError(opErr)
+		return ipcError(terr.Code, terr.Message)
+	}
+	if res.HandedOff() {
+		return ipcError("profile_unavailable", "runtime profiles are unavailable while control is with the user")
+	}
+	names, err := session.ParseProfileNames(res.Data)
+	if err != nil {
+		return ipcError("upstream_protocol_error", "runtime profiles payload invalid: "+err.Error())
+	}
+	for _, n := range names {
+		if n == profile {
+			return nil
 		}
 	}
-	names := make([]string, 0, len(seen))
-	for n := range seen {
-		names = append(names, n)
+	return ipcError("profile_not_found", fmt.Sprintf("profile %q is not available in the ego-lite runtime", profile))
+}
+
+func (a *App) ipcProfilesList(ctx context.Context) (any, *ipc.Error) {
+	if a.egoOps == nil {
+		return nil, ipcError("upstream_unavailable", "ego runtime is not configured")
 	}
-	sort.Strings(names)
+	cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	res, opErr := a.egoOps.RunOp(cctx, "profiles", map[string]any{}, 5*time.Second, nil)
+	if opErr != nil {
+		terr := session.MapUpstreamError(opErr)
+		return nil, ipcError(terr.Code, terr.Message)
+	}
+	if res.HandedOff() {
+		return nil, ipcError("profile_unavailable", "runtime profiles are unavailable while control is with the user")
+	}
+	names, err := session.ParseProfileNames(res.Data)
+	if err != nil {
+		return nil, ipcError("upstream_protocol_error", "runtime profiles payload invalid: "+err.Error())
+	}
 	profiles := make([]map[string]any, 0, len(names))
 	for _, n := range names {
 		profiles = append(profiles, map[string]any{"name": n, "is_default": n == "Default"})
 	}
-	return map[string]any{"profiles": profiles}
+	return map[string]any{"profiles": profiles}, nil
 }

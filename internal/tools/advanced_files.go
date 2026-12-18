@@ -28,7 +28,8 @@ func (r *Registry) toolFileUpload(ctx context.Context, call Call, lease *session
 	if terr := lease.CheckSnapshotRef(a.Ref, a.SnapshotID); terr != nil {
 		return errorResult(terr)
 	}
-	upload, ferr := policy.ResolveUploadPath(a.LocalPath, r.deps.UploadRoots, r.deps.MaxUploadBytes)
+	uploadRoots, _, maxUpload, _, _ := r.fileSettings()
+	upload, ferr := policy.ResolveUploadPath(a.LocalPath, uploadRoots, maxUpload)
 	if ferr != nil {
 		return ErrorResult(ferr.Code, ferr.Message)
 	}
@@ -126,6 +127,7 @@ func (r *Registry) toolFileDownload(ctx context.Context, call Call, lease *sessi
 		})
 	}
 
+	_, downloadRoot, _, maxDownloadFile, maxDownloadSession := r.fileSettings()
 	// Gate delivery on: not canceled AND still authorized (fresh key check).
 	if ctx.Err() != nil {
 		_ = os.RemoveAll(stagingDir)
@@ -156,13 +158,34 @@ func (r *Registry) toolFileDownload(ctx context.Context, call Call, lease *sessi
 			"request_canceled": false, "underlying_transfer": "failed", "delivered": false,
 		})
 	}
-	if qerr := r.reserveDownloadBytes(lease.Session.ID, info.Size()); qerr != nil {
+	if maxDownloadFile > 0 && info.Size() > maxDownloadFile {
+		_ = os.RemoveAll(stagingDir)
+		return errorResultWith("file_too_large", "download exceeds per-file size limit", map[string]any{
+			"request_canceled": false, "underlying_transfer": "completed", "delivered": false,
+		})
+	}
+	// Final pre-delivery re-check immediately before the atomic rename: the
+	// request must still be live and the key must still hold file_download.
+	if ctx.Err() != nil || lease.CheckToolFresh("file_download") != nil {
+		_ = os.RemoveAll(stagingDir)
+		code, msg := "canceled", "download request was canceled before delivery"
+		requestCanceled := true
+		if ctx.Err() == nil {
+			if ferr := lease.CheckToolFresh("file_download"); ferr != nil {
+				code, msg = ferr.Code, ferr.Message
+			}
+		}
+		return errorResultWith(code, msg, map[string]any{
+			"request_canceled": requestCanceled, "underlying_transfer": "completed", "delivered": false,
+		})
+	}
+	if qerr := r.reserveDownloadBytes(lease.Session.ID, info.Size(), maxDownloadSession); qerr != nil {
 		_ = os.RemoveAll(stagingDir)
 		return errorResultWith(qerr.Code, qerr.Message, map[string]any{
 			"request_canceled": false, "underlying_transfer": "completed", "delivered": false,
 		})
 	}
-	name, relativePath, size, sha, err := files.DeliverDownload(stagingFile, stagingDir, r.deps.DownloadRoot, lease.Session.ID, suggested)
+	name, relativePath, size, sha, err := files.DeliverDownload(stagingFile, stagingDir, downloadRoot, lease.Session.ID, suggested)
 	if err != nil {
 		_ = os.RemoveAll(stagingDir)
 		return errorResultWith("file_delivery_failed", "failed to deliver download atomically", map[string]any{
@@ -182,14 +205,17 @@ func (r *Registry) toolFileDownload(ctx context.Context, call Call, lease *sessi
 	})
 }
 
-func (r *Registry) reserveDownloadBytes(sessionID string, size int64) *policy.ToolError {
+func (r *Registry) reserveDownloadBytes(sessionID string, size, maxSession int64) *policy.ToolError {
 	q := r.deps.quota
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if q.bytes == nil {
 		q.bytes = map[string]int64{}
 	}
-	if q.bytes[sessionID]+size > r.deps.MaxDownloadSessionBytes {
+	if maxSession <= 0 {
+		maxSession = 500 << 20
+	}
+	if q.bytes[sessionID]+size > maxSession {
 		return policy.ToolErr("file_download_limit_exceeded", "per-session download quota exceeded")
 	}
 	q.bytes[sessionID] += size

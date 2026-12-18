@@ -44,6 +44,36 @@ func ResolveUploadPath(localPath string, roots []string, maxBytes int64) (Upload
 	if maxBytes <= 0 {
 		maxBytes = 100 << 20
 	}
+	// Validate configured roots first: a removed/unavailable root is reported
+	// as file_root_unavailable (including for requests that were queued before
+	// the directory disappeared).
+	type resolvedRoot struct {
+		real  string
+		label string
+	}
+	resolvedRoots := make([]resolvedRoot, 0, len(roots))
+	for _, root := range roots {
+		if root == "" || !filepath.IsAbs(root) {
+			continue
+		}
+		realRoot, err := filepath.EvalSymlinks(root)
+		if err != nil {
+			continue
+		}
+		rootInfo, err := os.Stat(realRoot)
+		if err != nil || !rootInfo.IsDir() {
+			continue
+		}
+		label := filepath.Base(root)
+		if label == "" || label == "." || label == string(filepath.Separator) {
+			label = "root"
+		}
+		resolvedRoots = append(resolvedRoots, resolvedRoot{real: realRoot, label: label})
+	}
+	if len(resolvedRoots) == 0 {
+		return UploadFile{}, fileErr("file_root_unavailable", "configured upload root is unavailable")
+	}
+
 	realPath, err := filepath.EvalSymlinks(localPath)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -61,45 +91,27 @@ func ResolveUploadPath(localPath string, roots []string, maxBytes int64) (Upload
 	if !info.Mode().IsRegular() {
 		return UploadFile{}, fileErr("file_not_regular", "path is not a regular file")
 	}
+	matched := -1
+	for i, root := range resolvedRoots {
+		if pathWithinRoot(root.real, realPath) {
+			matched = i
+			break
+		}
+	}
+	if matched < 0 {
+		return UploadFile{}, fileErr("file_outside_allowed_dir", "file is outside the allowed upload roots")
+	}
 	if info.Size() > maxBytes {
 		return UploadFile{}, fileErr("file_too_large", fmt.Sprintf("file size %d exceeds limit %d", info.Size(), maxBytes))
 	}
-
-	var rootUnavailable bool
-	for _, root := range roots {
-		if root == "" || !filepath.IsAbs(root) {
-			rootUnavailable = true
-			continue
-		}
-		realRoot, err := filepath.EvalSymlinks(root)
-		if err != nil {
-			rootUnavailable = true
-			continue
-		}
-		rootInfo, err := os.Stat(realRoot)
-		if err != nil || !rootInfo.IsDir() {
-			rootUnavailable = true
-			continue
-		}
-		if !pathWithinRoot(realRoot, realPath) {
-			continue
-		}
-		label := filepath.Base(root)
-		if label == "" || label == "." || label == string(filepath.Separator) {
-			label = "root"
-		}
-		return UploadFile{
-			RealPath:  realPath,
-			Root:      realRoot,
-			RootLabel: label,
-			Basename:  filepath.Base(realPath),
-			SizeBytes: info.Size(),
-		}, nil
-	}
-	if rootUnavailable {
-		return UploadFile{}, fileErr("file_root_unavailable", "configured upload root is unavailable")
-	}
-	return UploadFile{}, fileErr("file_outside_allowed_dir", "file is outside the allowed upload roots")
+	root := resolvedRoots[matched]
+	return UploadFile{
+		RealPath:  realPath,
+		Root:      root.real,
+		RootLabel: root.label,
+		Basename:  filepath.Base(realPath),
+		SizeBytes: info.Size(),
+	}, nil
 }
 
 func pathWithinRoot(realRoot, realPath string) bool {

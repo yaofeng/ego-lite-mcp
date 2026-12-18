@@ -221,6 +221,29 @@ func extractFakeData(args json.RawMessage) json.RawMessage {
 	return nil
 }
 
+// fakeProfilesData returns the runtime profile list; FAKEEGO_PROFILES
+// (comma-separated names) or FAKEEGO_PROFILES_JSON can override it for tests.
+func fakeProfilesData() json.RawMessage {
+	if raw := strings.TrimSpace(os.Getenv("FAKEEGO_PROFILES_JSON")); raw != "" && json.Valid([]byte(raw)) {
+		return json.RawMessage(raw)
+	}
+	names := []string{"Default"}
+	if override := strings.TrimSpace(os.Getenv("FAKEEGO_PROFILES")); override != "" {
+		names = nil
+		for _, n := range strings.Split(override, ",") {
+			if n = strings.TrimSpace(n); n != "" {
+				names = append(names, n)
+			}
+		}
+	}
+	profiles := make([]map[string]any, 0, len(names))
+	for i, n := range names {
+		profiles = append(profiles, map[string]any{"name": n, "is_default": i == 0})
+	}
+	b, _ := json.Marshal(map[string]any{"profiles": profiles})
+	return b
+}
+
 func emitResult(marker string, env resultEnvelope) {
 	data, err := json.Marshal(env)
 	if err != nil {
@@ -288,6 +311,9 @@ func main() {
 		data := extractFakeData(sc.Args)
 		if data == nil && sc.Op == "ownership" {
 			data = json.RawMessage(`{"ownership":"agent"}`)
+		}
+		if data == nil && sc.Op == "profiles" {
+			data = fakeProfilesData()
 		}
 		emitResult(sc.Marker, resultEnvelope{OK: true, Op: sc.Op, Args: sc.Args, Data: data})
 	case "ownership_user":

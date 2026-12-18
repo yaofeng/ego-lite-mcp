@@ -16,6 +16,7 @@
 | `FAKEEGO_GRANDCHILD_PIDFILE` | `hang` 时写入孙进程 PID（同进程组，用于验证进程树清理） |
 | `FAKEEGO_READY_FILE` | `hang` 时在派生孙进程、写完 pid 文件后写入 `<self-pid> <grandchild-pid>`，作为冷启动完成信号（测试据此把冷启动等待与被测超时/取消计时分开） |
 | `FAKEEGO_STARTUP_DELAY_MS` | 在任何输出前额外等待指定毫秒，用于模拟慢冷启动（验证测试不把冷启动算进被测超时） |
+| `FAKEEGO_PROFILES` / `FAKEEGO_PROFILES_JSON` | `profiles` op 返回的运行时 Profile 列表（逗号分隔名称，或直接 JSON 覆盖；默认 `Default`） |
 | `FAKEEGO_STATE_FILE` | `node_reuse` 跨调用状态文件（call_index、上次调用的 node_id 归属） |
 
 ## 基础场景

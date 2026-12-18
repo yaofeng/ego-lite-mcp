@@ -60,6 +60,7 @@ type App struct {
 	screenshots *audit.ScreenshotStore
 	runner      *ego.ExecRunner
 	adapter     *ego.Adapter
+	egoOps      session.EgoRunner
 	sessions    *session.Manager
 	registry    *tools.Registry
 	authn       *auth.Authenticator
@@ -179,6 +180,7 @@ func Open(opts Options) (*App, error) {
 	if opts.Ego != nil {
 		egoForSession = opts.Ego
 	}
+	a.egoOps = egoForSession
 	a.sessions = session.NewManager(session.Options{
 		Store: st, Ego: egoForSession, Audit: a.recorder, Now: opts.Now,
 		MaxPerKey: settings.MaxSessionsPerKey, MaxTotal: settings.MaxSessionsTotal,
@@ -190,6 +192,7 @@ func Open(opts Options) (*App, error) {
 		DataDir: opts.DataDir, UploadRoots: settings.UploadRoots, DownloadRoot: settings.DownloadRoot,
 		MaxUploadBytes: settings.MaxUploadBytes, MaxDownloadFileBytes: settings.MaxDownloadFileBytes,
 		MaxDownloadSessionBytes: settings.MaxDownloadSessionBytes, Now: opts.Now,
+		Settings: a.CurrentSettings,
 	})
 	a.authn = auth.NewAuthenticator(st)
 	a.mcp = mcpapi.NewServer(mcpapi.Deps{
@@ -408,21 +411,37 @@ func (a *App) ApplySettingsPatch(params json.RawMessage) (config.Settings, *ipc.
 	}
 	oldAddr := cur.ListenAddr()
 	newAddr := next.ListenAddr()
+	// Bind the new listener first (without serving) so a bind failure leaves
+	// everything untouched; persist before swapping so persistence failures
+	// also roll back cleanly (no partial configuration).
+	var newLn net.Listener
+	var newServer *http.Server
 	if newAddr != oldAddr {
 		ln, err := net.Listen("tcp", newAddr)
 		if err != nil {
 			return cur, &ipc.Error{Code: "listen_failed", Message: "cannot bind new listen address: " + err.Error()}
 		}
-		newServer := &http.Server{Handler: a.mcp.Handler(), ReadHeaderTimeout: 10 * time.Second}
+		newLn = ln
+		newServer = &http.Server{Handler: a.mcp.Handler(), ReadHeaderTimeout: 10 * time.Second}
+	}
+	if err := a.persistSettings(next); err != nil {
+		if newLn != nil {
+			_ = newLn.Close()
+		}
+		return cur, &ipc.Error{Code: "store_unavailable", Message: err.Error()}
+	}
+	a.recorder.SetRetentionDays(next.RetentionDays)
+	a.screenshots.SetMode(next.ScreenshotStorage)
+	if newAddr != oldAddr {
 		go func() {
-			if err := newServer.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			if err := newServer.Serve(newLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
 				fmt.Fprintf(os.Stderr, "egomcp: http serve error: %v\n", err)
 			}
 		}()
 		a.mu.Lock()
 		oldServer, oldLn := a.httpServer, a.listener
 		a.httpServer = newServer
-		a.listener = ln
+		a.listener = newLn
 		a.settings = next
 		a.url = advertisedURL(next)
 		a.mu.Unlock()
@@ -440,10 +459,6 @@ func (a *App) ApplySettingsPatch(params json.RawMessage) (config.Settings, *ipc.
 		a.url = advertisedURL(next)
 		a.mu.Unlock()
 	}
-	if err := a.persistSettings(next); err != nil {
-		return next, &ipc.Error{Code: "store_unavailable", Message: err.Error()}
-	}
-	a.recorder.SetRetentionDays(next.RetentionDays)
 	a.emitEvent("settings.updated", map[string]any{"url": advertisedURL(next), "listen_addr": next.ListenAddr()})
 	a.emitEvent("service.updated", map[string]any{"url": advertisedURL(next), "listen_addr": next.ListenAddr()})
 	return next, nil

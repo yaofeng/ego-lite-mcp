@@ -106,6 +106,11 @@ const scriptTemplate = `// Fixed EgoLite MCP adapter template. Arguments arrive 
         data = { ownership: await currentOwnership(args.space_name) };
         break;
       }
+      case 'profiles': {
+        const list = await api('profiles')();
+        data = { profiles: list };
+        break;
+      }
       default: {
         const task = await taskByName(args.space_name);
         const pages = (task && typeof task.pages === 'function') ? task.pages() : [];

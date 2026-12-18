@@ -47,4 +47,9 @@ Athena 要求在当前 M0 测试夹具中加入两类场景，并据此约束 Ta
 - **协议兼容**：`MCP-Protocol-Version: 2026-07-28` 走 stateless（无 session 头、GET/DELETE 405、`initialize` 400、要求 `Mcp-Method`/`Mcp-Name` 标准头与 `_meta.protocolVersion`+`clientCapabilities`）；三种 2025 版本走 stateful（initialize + `Mcp-Session-Id` + DELETE、空闲 30 分钟过期）；未带版本头的非 initialize 请求 400 `missing_protocol_version`；版本头与协商不一致 400；仅支持 4 个版本（不支持 2024-11-05 HTTP+SSE）。`tools/list` 响应在中间件按 Key 当前权限过滤（JSON 与 SSE 两种编码），`tools/call` 对隐藏工具仍由 handler 返回结构化 `advanced_disabled`/`permission_denied`。
 - **批量与排队权限**：`batch_steps` 每一步执行前重新读取 Key 权限并检查状态/域名；撤销 scope 或 advanced 后下一步立即拒绝、后续记 skipped；等待会话锁的调用获得锁后重新鉴权，撤销/禁用同时取消排队与在途调用（`CancelKey`/`CancelAll`/`CancelSession`）。
 - **S2 规则**：`cdp_command` 对外 9 方法（`Network.getCookies` 移除），节点查询参数改为 `selector`，同一次调用内按需启用 DOM/CSS/Performance 并按 selector 重新解析；上传先服务端校验并暂存；下载先入每请求暂存目录，成功且仍获授权才原子交付，取消/迟到写入不交付并清理，审计字段区分 `request_canceled` 与 `underlying_transfer`。
-- **已知限制**：`profiles.list` 暂由 Key 配置推导；`settings.update` 对上传/下载根目录与截图模式需重启生效；真实 ego-lite API 调用需 Task 19 真机校准（见 `docs/m1-implementation.md` §5）。
+- **交付后补强（Athena 追加）**：
+  - `profiles.list` 改为实时读取运行时 Profile（`profiles()`，不缓存）；`keys.create/update` 与 `Manager.Create` 均在动作前核实绑定 Profile，失效时返回 `profile_not_found` 且不创建会话/Space；运行时不可用返回 `upstream_unavailable`，不再从 Key 推导。
+  - 文件根目录/大小上限由 `Settings` provider 每次调用实时读取，截图策略由 `ScreenshotStore.SetMode` 在 `settings.update` 成功后切换（离开 `session_cache` 清理内存缓存）：保存后下一次调用生效，无需重启。
+  - `file_download` 在原子交付前再次复核上下文与最新权限；`file_upload` 根目录解析顺序调整为先检查根目录可用性（目录被删 → `file_root_unavailable`）、包含关系，再检查大小。
+  - `settings.update` 改为“绑定→持久化→切换监听”顺序，任一失败全部回滚（旧监听/旧设置/旧持久内容/无事件）；Key 配置校验失败不改库、不写审计。
+  - 已知限制：真实 ego-lite API 调用需 Task 19 真机校准（见 `docs/m1-implementation.md` §5）；Windows 仅交叉编译。

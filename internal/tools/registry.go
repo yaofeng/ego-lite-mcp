@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/yaofeng/ego-lite-mcp/internal/audit"
+	"github.com/yaofeng/ego-lite-mcp/internal/config"
 	"github.com/yaofeng/ego-lite-mcp/internal/policy"
 	"github.com/yaofeng/ego-lite-mcp/internal/session"
 )
@@ -64,6 +65,10 @@ type Deps struct {
 	MaxDownloadSessionBytes int64
 	Now                     func() time.Time
 	CleanupDelay            time.Duration
+	// Settings, when set, supplies live file roots and limits so settings
+	// updates take effect from the next tool call (the static fields above are
+	// used as fallback in unit tests).
+	Settings func() config.Settings
 
 	quota *downloadQuota
 }
@@ -100,6 +105,15 @@ func NewRegistry(deps Deps) *Registry {
 
 // Deps returns a copy of the registry dependencies.
 func (r *Registry) Deps() Deps { return r.deps }
+
+// fileSettings resolves the current upload roots / download root / limits.
+func (r *Registry) fileSettings() (uploadRoots []string, downloadRoot string, maxUpload, maxDownloadFile, maxDownloadSession int64) {
+	if r.deps.Settings != nil {
+		s := r.deps.Settings()
+		return s.UploadRoots, s.DownloadRoot, s.MaxUploadBytes, s.MaxDownloadFileBytes, s.MaxDownloadSessionBytes
+	}
+	return r.deps.UploadRoots, r.deps.DownloadRoot, r.deps.MaxUploadBytes, r.deps.MaxDownloadFileBytes, r.deps.MaxDownloadSessionBytes
+}
 
 // OKResult builds a successful tool result.
 func OKResult(fields map[string]any) Result {

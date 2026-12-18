@@ -97,11 +97,22 @@ curl -sS http://127.0.0.1:38471/mcp \
 - **Task 10–11**：`TestSessionLifecycleAndIsolation`、`TestSameSessionSerializedAndParallelSessions`、`TestQueuedCallBlockedAfterRevocationOrPermissionChange`、`TestResumeRequestNeverTakesOver`、`TestApproveResumeFlow`、`TestDenyExpirySingleUseAndTakeoverFailure`、`TestRecoverDoesNotTakeOver`、`TestOnlyDecideApprovalCallsTakeOver`；tools 包 `TestAdvancedGatingAndRuntimeIsolation`、`TestBatchLimitsAndStepPermissions`、`TestQueuedBatchBlockedAfterRevocation`、`TestSnapshotRefRulesAndExtractPagination`、`TestDomainEnforcement`、`TestHandoffBlocksAllToolsAndResumeFlow`、`TestScreenshotToolModes`。
 - **Task 12–14**：`TestAdvancedEvaluation`、`TestAdvancedCDP`、`TestCDPWithFakeEgoNodeReuse`（fakeego 实测跨调用 node_id 复用与按需 enable）、`TestAdvancedFiles`（上传校验/暂存清理、下载净化/冲突/迟到写入清理/取消不交付/撤权不交付/配额/域名）、`TestFileDownloadDelayedWriteNotDeliveredWithFakeEgo`。
 - **Task 15**：`TestIPCKeysSecretOnlyOnce`、`TestIPCSettingsRebindAtomic`、`TestIPCPauseAndRevokeCancel`、`TestIPCApprovalOnlyPath`、`TestIPCAuditQueryStatsScreenshots`、`TestIPCShutdownCleanupAndStdinEOF`、`TestSingleSidecarLock`。
+- **交付后补强**：`TestIPCProfilesListAndProfileBinding`、`TestIPCSettingsLiveFileAndScreenshotPolicy`、`TestQueuedUploadAfterRootRemoved`、`TestDownloadDeliveryRecheck`、`TestSettingsAndKeyConfigFailureRollback`。
 
 ## 5. 已知缺口与说明
 
 - 本环境为 Linux，真实 ego-lite 浏览器调用仅为 fakeego/契约级验证；真机行为需按 Task 19 在 Intel Mac 上用 D1 包复测（`scripts/e2e_m1.py --ego-browser ego-browser`）。
 - Windows 仅完成 `GOOS=windows` 交叉编译，未在 Windows 11 运行（Task 21）。
-- `profiles.list` 目前返回基于 Key 配置与 `Default` 的列表，尚未从真实 ego-lite 运行时读取 Profile 列表（Task 19 前需对齐）。
-- `settings.update` 修改监听/保留期/风控规则即时生效；`upload_roots`/`download_root`/截图模式在进程启动时注入到工具层，修改后需重启 sidecar 生效（计划未要求热更新，后续可补）。
-- 真实 `RenderScript` 模板对官方 TaskSpace/Page API 的调用为按 S2 指南编写的最佳努力实现，需 Task 19 真机校准。
+- 真实 `RenderScript` 模板对官方 TaskSpace/Page API 的调用为按 S2 指南编写的最佳努力实现，需 Task 19 真机校准（`profiles` op 调用官方 `profiles()`）。
+
+## 6. 交付后补强（2026-12-18）
+
+- **运行时 Profile 读取与绑定核实**：
+  - `scripts` 模板新增 `profiles` op（调用官方 `profiles()`）；`session.ParseProfileNames` 兼容 `{"profiles":[{"name":...}]}`、`{"profiles":["..."]}`、数组等形态。
+  - IPC `profiles.list` 每次实时读取运行时 Profile（不缓存、不再从 Key 推导）；运行时不可用返回 `upstream_unavailable`，不伪造列表。
+  - `keys.create`/`keys.update` 校验 profile 存在于运行时；`Manager.Create`（所有 `session_create` 入口）在创建任何 Space/会话记录之前再次核实 Key 绑定 Profile；绑定失效/被移除时明确返回 `profile_not_found`，且不调用运行时 `session_create`、不产生会话行；运行时不可用返回 `upstream_unavailable`。
+  - fakeego 支持 `profiles` op 与 `FAKEEGO_PROFILES`/`FAKEEGO_PROFILES_JSON` 覆盖，便于回归与真机前联调。
+- **文件根目录与截图策略实时生效**：`tools.Registry` 通过 `Settings` provider 在每次 `file_upload`/`file_download` 调用读取当前 `upload_roots`、`download_root`、`max_upload_bytes`、`max_download_file_bytes`、`max_download_session_bytes`；`ScreenshotStore.SetMode` 在 `settings.update` 持久化成功后切换截图策略（离开 `session_cache` 清理内存缓存）。下一次调用即按新配置生效，无需重启 sidecar。
+- **下载交付前复核**：运行时完成写入后，在原子交付前再次检查请求上下文与最新 Key 权限（`file_download` 仍启用、Key 未撤销/禁用），并执行每文件上限与每会话配额；任一不满足即删除暂存、不交付，并在结构化结果/审计摘要中如实给出 `request_canceled`、`underlying_transfer`、`delivered` 字段。
+- **配置失败回滚**：`settings.update` 先绑定新地址（不启动）→ 持久化 → 再切换监听并关闭旧监听；绑定或持久化失败时保持旧设置、旧监听、旧持久化内容与旧截图/文件策略不变且不发送更新事件。Key 创建/更新在 scope、域名、profile 绑定、`advanced_ack` 等校验失败时不修改数据库、不写权限审计。
+- **新增回归测试**：`TestIPCProfilesListAndProfileBinding`、`TestIPCSettingsLiveFileAndScreenshotPolicy`、`TestQueuedUploadAfterRootRemoved`（设置移除根与目录被删除两种排队场景）、`TestDownloadDeliveryRecheck`（权限撤销/Key 撤销/请求取消三种交付前复核）、`TestSettingsAndKeyConfigFailureRollback`。
