@@ -133,6 +133,25 @@ impl SharedViewModel {
     pub fn push_event(&self, event: &Event) {
         self.inner.borrow_mut().push_event(event);
     }
+
+    /// Show restart-in-progress state after the user clicks 重新启动服务.
+    pub fn restarting(&self) {
+        let mut vm = self.inner.borrow_mut();
+        vm.sidecar_line = "sidecar: 正在重新启动…".into();
+        vm.status_line = "正在启动新的 sidecar 进程…".into();
+    }
+
+    pub fn restart_submitted(&self) {
+        let mut vm = self.inner.borrow_mut();
+        vm.sidecar_line = "sidecar: 启动中…".into();
+        vm.status_line = "正在通过 IPC 查询 sidecar 状态…".into();
+    }
+
+    pub fn restart_failed(&self, reason: &str) {
+        let mut vm = self.inner.borrow_mut();
+        vm.sidecar_line = "sidecar: 已停止（重新启动失败）".into();
+        vm.status_line = format!("重新启动 sidecar 失败：{reason}");
+    }
 }
 
 /// Tracks window open/close and guarantees that the sidecar event forwarder

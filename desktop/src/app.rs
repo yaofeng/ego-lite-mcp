@@ -31,8 +31,10 @@ use tray_icon::TrayIcon;
 use tray_icon::menu::{Menu, MenuEvent, MenuItem as TrayMenuItem, PredefinedMenuItem};
 use tray_icon::TrayIconBuilder;
 
+use crate::instance::SingleInstance;
 use crate::ipc::Event;
 use crate::sidecar::{Sidecar, SidecarConfig, SidecarError, SidecarState};
+use crate::sidecar_slot::SidecarSlot;
 use crate::tray_protocol::{MENU_ID_QUIT, MENU_ID_SHOW, TrayCommand, parse_menu_id};
 use crate::ui_model::{SharedViewModel, WindowLifecycle};
 
@@ -40,10 +42,15 @@ const STATUS_REFRESH_INTERVAL: Duration = Duration::from_millis(1500);
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
 
 struct AppState {
-    sidecar: Arc<Sidecar>,
+    sidecar: Arc<SidecarSlot>,
     view: Entity<AppView>,
 }
 impl Global for AppState {}
+
+struct InstanceGuard {
+    _lock: SingleInstance,
+}
+impl Global for InstanceGuard {}
 
 struct WindowRegistry {
     handle: Option<WindowHandle<AppView>>,
@@ -70,17 +77,66 @@ impl Global for QuitState {}
 
 struct AppView {
     model: SharedViewModel,
+    slot: Arc<SidecarSlot>,
 }
 
 impl AppView {
-    fn new(model: SharedViewModel) -> Self {
-        Self { model }
+    fn new(model: SharedViewModel, slot: Arc<SidecarSlot>) -> Self {
+        Self { model, slot }
+    }
+
+    fn attach_events(&self, cx: &mut Context<Self>, sidecar: Arc<Sidecar>) {
+        let Some(event_rx) = sidecar.take_events() else {
+            return;
+        };
+        let (tx, rx) = async_channel::unbounded::<Event>();
+        std::thread::spawn(move || {
+            while let Ok(event) = event_rx.recv() {
+                if tx.send_blocking(event).is_err() {
+                    break;
+                }
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            while let Ok(event) = rx.recv().await {
+                let _ = this.update(cx, |view, cx| {
+                    view.model.push_event(&event);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn restart_sidecar(&mut self, cx: &mut Context<Self>) {
+        self.model.restarting();
+        cx.notify();
+        let slot = self.slot.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { slot.restart(SHUTDOWN_GRACE) })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                match result {
+                    Ok((_generation, next)) => {
+                        let events_sidecar = next.clone();
+                        view.attach_events(cx, events_sidecar);
+                        view.model.restart_submitted();
+                    }
+                    Err(err) => view.model.restart_failed(&err.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 }
 
 impl Render for AppView {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let snap = self.model.snapshot();
+        let sidecar_stopped = snap.sidecar_line.contains("已停止");
         let events_text: SharedString = if snap.events.is_empty() {
             "（暂无）".into()
         } else {
@@ -125,7 +181,22 @@ impl Render for AppView {
                             .mt_1()
                             .text_color(rgb(0x57606a))
                             .child(snap.tray_line),
-                    ),
+                    )
+                    .when(sidecar_stopped, |el| {
+                        el.child(
+                            div()
+                                .id("restart-sidecar")
+                                .mt_2()
+                                .px_3()
+                                .py_1()
+                                .bg(rgb(0x2563eb))
+                                .text_color(rgb(0xffffff))
+                                .rounded_md()
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| this.restart_sidecar(cx)))
+                                .child("重新启动服务"),
+                        )
+                    }),
             )
             .child(
                 div()
@@ -157,14 +228,27 @@ pub fn run() {
 }
 
 fn start(cx: &mut App) -> Result<(), String> {
+    let lock_path = SingleInstance::default_lock_path();
+    let instance = match SingleInstance::acquire(&lock_path) {
+        Ok(lock) => lock,
+        Err(err) => {
+            eprintln!("ego-lite-mcp-desktop: {err}");
+            cx.quit();
+            return Ok(());
+        }
+    };
+    cx.set_global(InstanceGuard { _lock: instance });
+
     let program = resolve_sidecar_program();
     eprintln!(
         "ego-lite-mcp-desktop: starting sidecar from {}",
         program.display()
     );
+    let config = SidecarConfig::new(program);
     let sidecar = Arc::new(
-        Sidecar::spawn(SidecarConfig::new(program)).map_err(|e| format!("spawn sidecar: {e}"))?,
+        Sidecar::spawn(config.clone()).map_err(|e| format!("spawn sidecar: {e}"))?,
     );
+    let slot = Arc::new(SidecarSlot::new(config, sidecar));
 
     let (command_tx, command_rx) = async_channel::unbounded::<TrayCommand>();
     let (tray, tray_line) = match build_tray(command_tx) {
@@ -179,9 +263,9 @@ fn start(cx: &mut App) -> Result<(), String> {
     // lifetime. Windows mount this entity; updates mutate the shared model and
     // notify the entity, so first open and tray reopen show identical state.
     let model = SharedViewModel::new(tray_line);
-    let view = cx.new(|_| AppView::new(model.clone()));
+    let view = cx.new(|_| AppView::new(model.clone(), slot.clone()));
     cx.set_global(AppState {
-        sidecar: sidecar.clone(),
+        sidecar: slot.clone(),
         view: view.clone(),
     });
     cx.set_global(WindowRegistry {
@@ -211,8 +295,10 @@ fn start(cx: &mut App) -> Result<(), String> {
     // must never claim another wiring slot (regression: no duplicate
     // subscriptions after repeated open/close).
     if cx.global_mut::<WindowRegistry>().lifecycle.wire_once() {
-        wire_events(cx, sidecar.clone(), model.clone(), view.clone());
-        wire_status_loop(cx, sidecar.clone(), model, view);
+        view.update(cx, |view, cx| {
+            view.attach_events(cx, slot.current());
+        });
+        wire_status_loop(cx, slot.clone(), model, view);
     }
     show_window(cx);
     Ok(())
@@ -294,42 +380,15 @@ fn build_tray_icon() -> Result<tray_icon::Icon, String> {
     tray_icon::Icon::from_rgba(rgba, SIZE, SIZE).map_err(|e| format!("icon: {e:?}"))
 }
 
-fn wire_events(
-    cx: &mut App,
-    sidecar: Arc<Sidecar>,
-    model: SharedViewModel,
-    view: Entity<AppView>,
-) {
-    let Some(event_rx) = sidecar.take_events() else {
-        return;
-    };
-    let (tx, rx) = async_channel::unbounded::<Event>();
-    std::thread::spawn(move || {
-        while let Ok(event) = event_rx.recv() {
-            if tx.send_blocking(event).is_err() {
-                break;
-            }
-        }
-    });
-    cx.spawn(async move |async_cx| {
-        while let Ok(event) = rx.recv().await {
-            async_cx.update(|cx| {
-                model.push_event(&event);
-                view.update(cx, |_view, cx| cx.notify());
-            });
-        }
-    })
-    .detach();
-}
-
 fn wire_status_loop(
     cx: &mut App,
-    sidecar: Arc<Sidecar>,
+    slot: Arc<SidecarSlot>,
     model: SharedViewModel,
     view: Entity<AppView>,
 ) {
     cx.spawn(async move |async_cx| {
         loop {
+            let sidecar = slot.current();
             let state_before = sidecar.state();
             let result = if matches!(state_before, SidecarState::Running) {
                 let sidecar_bg = sidecar.clone();
@@ -403,10 +462,10 @@ fn begin_quit(cx: &mut App) {
         return;
     }
     cx.global_mut::<QuitState>().quitting = true;
-    let sidecar = cx.global::<AppState>().sidecar.clone();
+    let slot = cx.global::<AppState>().sidecar.clone();
     let (done_tx, done_rx) = async_channel::bounded::<()>(1);
     std::thread::spawn(move || {
-        sidecar.shutdown(SHUTDOWN_GRACE);
+        slot.current().shutdown(SHUTDOWN_GRACE);
         let _ = done_tx.send_blocking(());
     });
     cx.spawn(async move |async_cx| {

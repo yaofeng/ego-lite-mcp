@@ -4,8 +4,10 @@
 //! unit-tested on any host, while the GPUI window and tray integration only
 //! compile on macOS and Windows.
 
+pub mod instance;
 pub mod ipc;
 pub mod sidecar;
+pub mod sidecar_slot;
 pub mod tray_protocol;
 pub mod ui_model;
 
