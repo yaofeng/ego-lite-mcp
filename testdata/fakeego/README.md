@@ -9,7 +9,7 @@
 
 | 变量 | 作用 |
 | --- | --- |
-| `FAKEEGO_SCENARIO` | `ok`（默认）、`exit1`、`result_error`、`pause`、`hang`、`delayed_write`、`node_reuse` |
+| `FAKEEGO_SCENARIO` | `ok`（默认）、`exit1`、`result_error`、`pause`、`hang`、`delayed_write`、`node_reuse`、`ownership_user` |
 | `FAKEEGO_EXIT_CODE` | 覆盖进程退出码 |
 | `FAKEEGO_LOG` | 每次调用追加一行 JSON（ts、pid、op、args、scenario、script_bytes） |
 | `FAKEEGO_HANG_MS` | `hang` 持续时间（默认 60000） |
@@ -24,6 +24,9 @@
 - `exit1`：stderr 输出 `Error: ...`，exit 1，无 marker。
 - `result_error`：exit 0，marker 中 `{"ok":false,"error":{"code":"fake_error",...}}`。
 - `pause`：exit 0，stderr 输出官方暂停原文（`Control of this task space is with the user...`），**无 marker**（模拟退出码为 0 但被接管阻断）。
+- `ownership_user`：marker 结果附带 `"ownership":"agentDelegatedToUser"`，用于模拟外部接管后的控制权状态。
+- `ok` 场景若 `__EGOMCP_ARGS` 含 `__fake_data` 字段，则 marker 结果带 `data` = 该字段值（测试用结构化运行时数据）。
+- CLI 参数：`--version` 输出 `ego-browser <FAKEEGO_VERSION|0.6.5.30>`；`skill` 输出 `<FAKEEGO_SKILL_VERSION|v2.3.1> (macos)`（供 doctor 测试）。
 - `hang`：派生一个同进程组的孙进程（默认 `sleep 600`）并挂起 `FAKEEGO_HANG_MS`，用于超时/取消/KillAll 后进程树清理测试。
 
 ## `delayed_write`：CLI 退出后延迟写入

@@ -9,7 +9,7 @@
 //
 // Behaviour is selected with environment variables:
 //
-//	FAKEEGO_SCENARIO   ok | exit1 | pause | result_error | hang | delayed_write | node_reuse (default ok)
+//	FAKEEGO_SCENARIO   ok | exit1 | pause | result_error | hang | delayed_write | node_reuse | ownership_user (default ok)
 //	FAKEEGO_EXIT_CODE  override the process exit code
 //	FAKEEGO_LOG        append one JSON line per invocation to this file
 //	FAKEEGO_HANG_MS    hang duration (default 60000)
@@ -125,10 +125,12 @@ func rawInitializer(line, prefix string) (string, error) {
 }
 
 type resultEnvelope struct {
-	OK    bool            `json:"ok"`
-	Op    string          `json:"op"`
-	Args  json.RawMessage `json:"args,omitempty"`
-	Error *resultError    `json:"error,omitempty"`
+	OK        bool            `json:"ok"`
+	Op        string          `json:"op"`
+	Args      json.RawMessage `json:"args,omitempty"`
+	Data      json.RawMessage `json:"data,omitempty"`
+	Ownership string          `json:"ownership,omitempty"`
+	Error     *resultError    `json:"error,omitempty"`
 }
 
 type resultError struct {
@@ -205,6 +207,20 @@ func writeReadyFile(grandchildPID int) {
 	_ = os.WriteFile(readyPath, []byte(fmt.Sprintf("%d %d\n", os.Getpid(), grandchildPID)), 0o600)
 }
 
+// extractFakeData returns args["__fake_data"] when present so tests can
+// simulate structured runtime data without changing the generic ok envelope
+// (existing flows omit it and keep the exact legacy result shape).
+func extractFakeData(args json.RawMessage) json.RawMessage {
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal(args, &m); err != nil {
+		return nil
+	}
+	if d, ok := m["__fake_data"]; ok {
+		return d
+	}
+	return nil
+}
+
 func emitResult(marker string, env resultEnvelope) {
 	data, err := json.Marshal(env)
 	if err != nil {
@@ -214,7 +230,31 @@ func emitResult(marker string, env resultEnvelope) {
 	fmt.Fprintf(os.Stderr, "%s%s\n", marker, data)
 }
 
+func fakeegoVersion() string {
+	if v := strings.TrimSpace(os.Getenv("FAKEEGO_VERSION")); v != "" {
+		return v
+	}
+	return "0.6.5.30"
+}
+
+func fakeegoSkillOutput() string {
+	if v := strings.TrimSpace(os.Getenv("FAKEEGO_SKILL_VERSION")); v != "" {
+		return v + " (macos)"
+	}
+	return "v2.3.1 (macos)"
+}
+
 func main() {
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "--version":
+			fmt.Fprintln(os.Stderr, "ego-browser "+fakeegoVersion())
+			return
+		case "skill":
+			fmt.Fprintln(os.Stderr, fakeegoSkillOutput())
+			return
+		}
+	}
 	if os.Getenv(internalWriterEnv) == "1" {
 		runDelayedWriter()
 		return
@@ -245,7 +285,9 @@ func main() {
 	exitCode := 0
 	switch scenario {
 	case "ok":
-		emitResult(sc.Marker, resultEnvelope{OK: true, Op: sc.Op, Args: sc.Args})
+		emitResult(sc.Marker, resultEnvelope{OK: true, Op: sc.Op, Args: sc.Args, Data: extractFakeData(sc.Args)})
+	case "ownership_user":
+		emitResult(sc.Marker, resultEnvelope{OK: true, Op: sc.Op, Args: sc.Args, Ownership: "agentDelegatedToUser"})
 	case "exit1":
 		fmt.Fprintf(os.Stderr, "Error: fakeego simulated failure for op %q\n", sc.Op)
 		exitCode = 1
