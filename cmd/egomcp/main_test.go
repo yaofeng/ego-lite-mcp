@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -108,8 +109,20 @@ type sidecarProc struct {
 
 func startSidecar(t *testing.T, egoPath string) *sidecarProc {
 	t.Helper()
+	// Isolate each sidecar: own data dir (single-instance lock/state.db) and
+	// an ephemeral loopback port for the MCP HTTP listener.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("pick free port: %v", err)
+	}
+	addr := ln.Addr().String()
+	_ = ln.Close()
 	cmd := exec.Command(egomcpBin)
-	cmd.Env = append(os.Environ(), "EGOMCP_EGO_BROWSER_PATH="+egoPath)
+	cmd.Env = append(os.Environ(),
+		"EGOMCP_EGO_BROWSER_PATH="+egoPath,
+		"EGOMCP_DATA_DIR="+t.TempDir(),
+		"EGOMCP_LISTEN_ADDR="+addr,
+	)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		t.Fatalf("StdinPipe: %v", err)
