@@ -7,7 +7,9 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"os"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/yaofeng/ego-lite-mcp/internal/audit"
@@ -20,18 +22,6 @@ func toolNewID(prefix string) string {
 	b := make([]byte, 8)
 	_, _ = rand.Read(b)
 	return prefix + hex.EncodeToString(b)
-}
-
-// tinyPNG is a valid 1x1 transparent PNG used as a fallback when a test double
-// returns no image payload.
-var tinyPNG = mustDecodeB64("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==")
-
-func mustDecodeB64(s string) []byte {
-	b, err := base64.StdEncoding.DecodeString(s)
-	if err != nil {
-		return []byte{}
-	}
-	return b
 }
 
 func (r *Registry) toolNavigate(ctx context.Context, call Call, lease *session.Lease, raw json.RawMessage) Result {
@@ -388,32 +378,86 @@ func (r *Registry) toolExtract(ctx context.Context, call Call, lease *session.Le
 	return OKResult(fields)
 }
 
+// extractScreenshotBytes turns the runtime screenshot payload into raw PNG
+// bytes. Real ego-lite returns the PNG file path as a string; test doubles may
+// return {data_base64} or {path}. Production never substitutes placeholder
+// images: unreadable/absent payloads are reported as explicit errors.
+func extractScreenshotBytes(data json.RawMessage) ([]byte, string, string) {
+	trimmed := strings.TrimSpace(string(data))
+	if trimmed == "" {
+		return nil, "screenshot_read_failed", "runtime returned no screenshot payload"
+	}
+	var path string
+	if err := json.Unmarshal(data, &path); err == nil {
+		if strings.TrimSpace(path) == "" {
+			return nil, "screenshot_read_failed", "runtime returned an empty screenshot path"
+		}
+		return readScreenshotFile(path)
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(data, &obj); err != nil {
+		return nil, "screenshot_read_failed", "screenshot payload was not a path string or object"
+	}
+	for _, key := range []string{"path", "file", "png_path"} {
+		if p, ok := obj[key].(string); ok && strings.TrimSpace(p) != "" {
+			return readScreenshotFile(p)
+		}
+	}
+	for _, key := range []string{"data_base64", "image_base64", "png_base64", "data"} {
+		if encoded, ok := obj[key].(string); ok && encoded != "" {
+			decoded, err := base64.StdEncoding.DecodeString(encoded)
+			if err != nil {
+				decoded, err = base64.RawStdEncoding.DecodeString(encoded)
+			}
+			if err != nil {
+				return nil, "screenshot_read_failed", "screenshot base64 payload is invalid"
+			}
+			if len(decoded) == 0 {
+				return nil, "screenshot_read_failed", "screenshot payload is empty"
+			}
+			return decoded, "", ""
+		}
+	}
+	return nil, "screenshot_read_failed", "runtime screenshot payload has no path or image data"
+}
+
+func readScreenshotFile(path string) ([]byte, string, string) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, "screenshot_read_failed", "screenshot file cannot be read: " + err.Error()
+	}
+	if !info.Mode().IsRegular() {
+		return nil, "screenshot_read_failed", "screenshot path is not a regular file"
+	}
+	if info.Size() > audit.MaxScreenshotBytes {
+		return nil, "screenshot_too_large", "screenshot exceeds 10 MiB limit"
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, "screenshot_read_failed", "screenshot file cannot be read: " + err.Error()
+	}
+	if len(data) == 0 {
+		return nil, "screenshot_read_failed", "screenshot file is empty"
+	}
+	return data, "", ""
+}
+
 func (r *Registry) toolScreenshot(ctx context.Context, call Call, lease *session.Lease, raw json.RawMessage) Result {
 	var a struct {
 		FullPage bool   `json:"full_page"`
 		Selector string `json:"selector"`
 	}
 	_ = json.Unmarshal(raw, &a)
+	if r.deps.Screenshots == nil || r.deps.Screenshots.Mode() == "none" {
+		return ErrorResult("screenshot_storage_disabled", "screenshot storage is disabled")
+	}
 	res, terr := lease.RunOp(ctx, "screenshot", map[string]any{"full_page": a.FullPage, "selector": a.Selector}, TimeoutScreenshot)
 	if terr != nil {
 		return errorResult(terr)
 	}
-	data := tinyPNG
-	if len(res.Data) > 0 {
-		var probe map[string]any
-		if json.Unmarshal(res.Data, &probe) == nil {
-			for _, key := range []string{"data_base64", "image_base64", "png_base64", "data"} {
-				if s, ok := probe[key].(string); ok && s != "" {
-					if decoded, err := base64.StdEncoding.DecodeString(s); err == nil {
-						data = decoded
-						break
-					}
-				}
-			}
-		}
-	}
-	if r.deps.Screenshots == nil {
-		return ErrorResult("screenshot_storage_disabled", "screenshot storage is not configured")
+	data, code, msg := extractScreenshotBytes(res.Data)
+	if code != "" {
+		return ErrorResult(code, msg)
 	}
 	id, err := r.deps.Screenshots.Save(call.RequestID, lease.Session.ID, "image/png", data)
 	if err != nil {

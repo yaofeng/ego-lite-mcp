@@ -16,12 +16,13 @@
 | `FAKEEGO_GRANDCHILD_PIDFILE` | `hang` 时写入孙进程 PID（同进程组，用于验证进程树清理） |
 | `FAKEEGO_READY_FILE` | `hang` 时在派生孙进程、写完 pid 文件后写入 `<self-pid> <grandchild-pid>`，作为冷启动完成信号（测试据此把冷启动等待与被测超时/取消计时分开） |
 | `FAKEEGO_STARTUP_DELAY_MS` | 在任何输出前额外等待指定毫秒，用于模拟慢冷启动（验证测试不把冷启动算进被测超时） |
-| `FAKEEGO_PROFILES` / `FAKEEGO_PROFILES_JSON` | `profiles` op 返回的运行时 Profile 列表（逗号分隔名称，或直接 JSON 覆盖；默认 `Default`） |
+| `FAKEEGO_PROFILES` / `FAKEEGO_PROFILES_JSON` | `profiles` op 返回的运行时 Profile 列表（逗号分隔时 id=name，或直接 JSON 覆盖；默认 `[{"id":"Default","name":"Default","isDefault":true}]`，与真机 `{id,name,isDefault}` 形状一致） |
+| `FAKEGO_DOWNLOAD_CONTENT` / `FAKEGO_DOWNLOAD_NAME` | `ok` 场景 `download` op 写入 `args.save_to` 的暂存内容与建议文件名（用于高级下载端到端） |
 | `FAKEEGO_STATE_FILE` | `node_reuse` 跨调用状态文件（call_index、上次调用的 node_id 归属） |
 
 ## 基础场景
 
-- `ok`：stderr 输出 notice + `<marker>{"ok":true,"op":...,"args":...}`，exit 0。
+- `ok`：stderr 输出 notice + `<marker>{"ok":true,"op":...,"args":...}`，exit 0；`screenshot` 返回内置有效 PNG；`download` 按 `args.save_to` 写入 `FAKEGO_DOWNLOAD_CONTENT`（模拟运行时落盘暂存文件）。
 - `exit1`：stderr 输出 `Error: ...`，exit 1，无 marker。
 - `result_error`：exit 0，marker 中 `{"ok":false,"error":{"code":"fake_error",...}}`。
 - `pause`：exit 0，stderr 输出官方暂停原文（`Control of this task space is with the user...`），**无 marker**（模拟退出码为 0 但被接管阻断）。

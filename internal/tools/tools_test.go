@@ -769,3 +769,100 @@ func TestScreenshotToolModes(t *testing.T) {
 		t.Errorf("none mode screenshot = %+v", res.StructuredContent)
 	}
 }
+
+func TestScreenshotReadsRuntimePathAndFailsExplicitly(t *testing.T) {
+	pngBytes := []byte("\x89PNG\r\n\x1a\nreal-screenshot-payload")
+	dir := t.TempDir()
+	shotPath := filepath.Join(dir, "real-shot.png")
+	if err := os.WriteFile(shotPath, pngBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	emptyPath := filepath.Join(dir, "empty.png")
+	if err := os.WriteFile(emptyPath, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	env := newTestEnv(t)
+	sid := env.createSession()
+	setShot := func(data json.RawMessage) {
+		env.ego.setHandler(func(op string, args map[string]any) (ego.OpResult, *ego.OpError, bool) {
+			if op == "screenshot" {
+				return ego.OpResult{Data: data}, nil, true
+			}
+			return ego.OpResult{}, nil, false
+		})
+	}
+	// Real ego-lite returns the PNG path as a JSON string.
+	setShot(mustMarshal(t, shotPath))
+	res := env.callTool("screenshot", map[string]any{"browser_session_id": sid})
+	if res.IsError {
+		t.Fatalf("screenshot path read failed: %+v", res.StructuredContent)
+	}
+	shotID, _ := res.StructuredContent["screenshot_id"].(string)
+	got, _, err := env.shots.Get(shotID)
+	if err != nil || string(got) != string(pngBytes) {
+		t.Errorf("stored screenshot = %q err=%v, want runtime path content", got, err)
+	}
+
+	// {"path": ...} object form also works.
+	setShot(mustMarshal(t, map[string]any{"path": shotPath}))
+	if res := env.callTool("screenshot", map[string]any{"browser_session_id": sid}); res.IsError {
+		t.Errorf("screenshot path object failed: %+v", res.StructuredContent)
+	}
+
+	// Failure cases must be explicit errors, never a placeholder image.
+	failures := []struct {
+		name string
+		data json.RawMessage
+		code string
+	}{
+		{"missing_path", mustMarshal(t, filepath.Join(dir, "missing.png")), "screenshot_read_failed"},
+		{"directory_path", mustMarshal(t, dir), "screenshot_read_failed"},
+		{"empty_file", mustMarshal(t, emptyPath), "screenshot_read_failed"},
+		{"empty_object", json.RawMessage(`{}`), "screenshot_read_failed"},
+		{"no_payload", nil, "screenshot_read_failed"},
+		{"bad_base64", json.RawMessage(`{"data_base64":"!!!"}`), "screenshot_read_failed"},
+		{"empty_base64", json.RawMessage(`{"data_base64":""}`), "screenshot_read_failed"},
+		{"unrecognized", json.RawMessage(`{"foo":"bar"}`), "screenshot_read_failed"},
+	}
+	for _, tc := range failures {
+		t.Run(tc.name, func(t *testing.T) {
+			setShot(tc.data)
+			r := env.callTool("screenshot", map[string]any{"browser_session_id": sid})
+			if !r.IsError || errCode(r) != tc.code {
+				t.Errorf("screenshot %s = %+v, want %s", tc.name, r.StructuredContent, tc.code)
+			}
+			if _, ok := r.StructuredContent["screenshot_id"]; ok {
+				t.Errorf("failed screenshot returned screenshot_id: %+v", r.StructuredContent)
+			}
+		})
+	}
+
+	// Persistent mode reads the runtime path and writes the real bytes.
+	envP := newTestEnvWithMode(t, "persistent")
+	sidP := envP.createSession()
+	envP.ego.setHandler(func(op string, args map[string]any) (ego.OpResult, *ego.OpError, bool) {
+		if op == "screenshot" {
+			return ego.OpResult{Data: mustMarshal(t, shotPath)}, nil, true
+		}
+		return ego.OpResult{}, nil, false
+	})
+	rp := envP.callTool("screenshot", map[string]any{"browser_session_id": sidP})
+	if rp.IsError {
+		t.Fatalf("persistent path screenshot failed: %+v", rp.StructuredContent)
+	}
+	idP, _ := rp.StructuredContent["screenshot_id"].(string)
+	gotP, _, err := envP.shots.Get(idP)
+	if err != nil || string(gotP) != string(pngBytes) {
+		t.Errorf("persistent screenshot bytes = %q err=%v", gotP, err)
+	}
+}
+
+func mustMarshal(t *testing.T, v any) json.RawMessage {
+	t.Helper()
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}

@@ -50,8 +50,12 @@ func TestResolveUploadPath(t *testing.T) {
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		if got.Basename != "ok.txt" || got.RootLabel != "uploads" || got.SizeBytes != 5 || got.RealPath != inside {
-			t.Errorf("unexpected resolved file: %+v", got)
+		wantReal, evalErr := filepath.EvalSymlinks(inside)
+		if evalErr != nil {
+			t.Fatalf("EvalSymlinks(inside): %v", evalErr)
+		}
+		if got.Basename != "ok.txt" || got.RootLabel != "uploads" || got.SizeBytes != 5 || got.RealPath != wantReal {
+			t.Errorf("unexpected resolved file: %+v (want real path %s)", got, wantReal)
 		}
 	})
 	t.Run("zero_byte_allowed", func(t *testing.T) {

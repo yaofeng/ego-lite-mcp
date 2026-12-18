@@ -88,7 +88,7 @@ func Doctor(ctx context.Context, runner Runner, cliPath string) DoctorReport {
 	addCheck("cli", true, cliPath)
 
 	runCmd := func(args ...string) (string, error) {
-		cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		defer cancel()
 		cmd := exec.CommandContext(cctx, cliPath, args...)
 		out, err := cmd.CombinedOutput()
@@ -139,8 +139,8 @@ func Doctor(ctx context.Context, runner Runner, cliPath string) DoctorReport {
 
 	if runner != nil {
 		adapter := NewAdapter(runner)
-		probeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		res, opErr := adapter.RunOp(probeCtx, "probe", map[string]any{"doctor": true}, 5*time.Second, nil)
+		probeCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		res, opErr := adapter.RunOp(probeCtx, "probe", map[string]any{"doctor": true}, 15*time.Second, nil)
 		cancel()
 		if opErr == nil && !res.HandedOff() {
 			report.ProbeOK = true

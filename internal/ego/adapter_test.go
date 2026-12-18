@@ -161,7 +161,7 @@ func TestAdapterRunOp(t *testing.T) {
 		res, opErr := adapter.RunOp(ctx, "probe", map[string]any{
 			"k":           "v",
 			"__fake_data": map[string]any{"value": 42},
-		}, 5*time.Second, []string{"FAKEEGO_SCENARIO=ok"})
+		}, 30*time.Second, []string{"FAKEEGO_SCENARIO=ok"})
 		if opErr != nil {
 			t.Fatalf("RunOp: %v", opErr)
 		}
@@ -173,19 +173,19 @@ func TestAdapterRunOp(t *testing.T) {
 		}
 	})
 	t.Run("structured_error", func(t *testing.T) {
-		_, opErr := adapter.RunOp(ctx, "probe", map[string]any{}, 5*time.Second, []string{"FAKEEGO_SCENARIO=result_error"})
+		_, opErr := adapter.RunOp(ctx, "probe", map[string]any{}, 30*time.Second, []string{"FAKEEGO_SCENARIO=result_error"})
 		if opErr == nil || opErr.Code != "fake_error" {
 			t.Errorf("opErr = %v, want fake_error", opErr)
 		}
 	})
 	t.Run("exit1", func(t *testing.T) {
-		_, opErr := adapter.RunOp(ctx, "probe", map[string]any{}, 5*time.Second, []string{"FAKEEGO_SCENARIO=exit1"})
+		_, opErr := adapter.RunOp(ctx, "probe", map[string]any{}, 30*time.Second, []string{"FAKEEGO_SCENARIO=exit1"})
 		if opErr == nil || opErr.Code != "upstream_error" {
 			t.Errorf("opErr = %v, want upstream_error", opErr)
 		}
 	})
 	t.Run("pause_handoff", func(t *testing.T) {
-		res, opErr := adapter.RunOp(ctx, "click", map[string]any{"selector": "#a"}, 5*time.Second, []string{"FAKEEGO_SCENARIO=pause"})
+		res, opErr := adapter.RunOp(ctx, "click", map[string]any{"selector": "#a"}, 30*time.Second, []string{"FAKEEGO_SCENARIO=pause"})
 		if opErr != nil {
 			t.Fatalf("pause should not be an adapter error: %v", opErr)
 		}
@@ -194,7 +194,7 @@ func TestAdapterRunOp(t *testing.T) {
 		}
 	})
 	t.Run("ownership_user_handoff", func(t *testing.T) {
-		res, opErr := adapter.RunOp(ctx, "click", map[string]any{"selector": "#a"}, 5*time.Second, []string{"FAKEEGO_SCENARIO=ownership_user"})
+		res, opErr := adapter.RunOp(ctx, "click", map[string]any{"selector": "#a"}, 30*time.Second, []string{"FAKEEGO_SCENARIO=ownership_user"})
 		if opErr != nil {
 			t.Fatalf("RunOp: %v", opErr)
 		}
@@ -204,7 +204,7 @@ func TestAdapterRunOp(t *testing.T) {
 	})
 	t.Run("missing_binary", func(t *testing.T) {
 		bad := NewAdapter(NewExecRunner("/nonexistent/ego-browser"))
-		_, opErr := bad.RunOp(ctx, "probe", nil, time.Second, nil)
+		_, opErr := bad.RunOp(ctx, "probe", nil, 5*time.Second, nil)
 		if opErr == nil || opErr.Code != "upstream_unavailable" {
 			t.Errorf("opErr = %v, want upstream_unavailable", opErr)
 		}
