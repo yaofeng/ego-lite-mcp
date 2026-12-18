@@ -1,0 +1,107 @@
+# M1 Go 控制面实现与 G1 验收
+
+对应计划 Task 2–15，以及 Athena 审定的鉴权/错误分层、CDP 白名单（移除
+`Network.getCookies`）、协议兼容（官方 SDK + 客户端实测）与 S2 实测规则。
+
+## 1. 包结构与职责
+
+| 包 | 职责 |
+| --- | --- |
+| `internal/config` | `Settings`、默认值、R-NET 监听模式校验、数据目录解析 |
+| `internal/store` | SQLite `state.db`（modernc.org/sqlite，CGO 关闭）：迁移、`FinalizeRequest` 单次终态、`MarkInterrupted`、审计分页/统计、截图元数据 |
+| `internal/auth` | `egomcp_<12位id>_<43位secret>` 令牌、SHA-256 摘要、恒定时比较、Bearer 中间件（忽略 URL query token，401/403 映射） |
+| `internal/policy` | 22 工具目录与严格 JSON Schema（`additionalProperties:false`）、scopes/advanced 过滤、域名匹配（IDNA/通配）、9 项 CDP 白名单（选择器参数）、上传/下载路径纯规则 |
+| `internal/audit` | 参数/结果脱敏（fill 长度、page_evaluate hash+长度、URL query/fragment 计数、CDP 键、文件 basename、token 清除、8 KiB 上限）、保留期清理、截图三模式（session_cache 内存 32 MiB/单张 10 MiB、persistent、none） |
+| `internal/ego` | `ExecRunner`（进程组/Job Object、超时/取消/KillAll）、`RenderScript`（JSON 字面量转义 + 唯一 marker）、`ParseResult`、`Adapter`、`Doctor` |
+| `internal/session` | 会话状态机、按会话串行锁（可取消）、队列中调用重新鉴权、`handoff`/`requestResume`/`DecideApproval`、`Recover`、域名阻断、撤销/暂停取消在途与排队调用 |
+| `internal/files` | 上传每请求暂存（0600）、下载暂存/原子交付/冲突命名/延迟清理 |
+| `internal/tools` | 22 工具 handler（核心 18、batch、4 项高级默认关闭）；批量逐步重新校验权限；截图会话缓存随会话关闭清理 |
+| `internal/mcpapi` | `/mcp` Streamable HTTP：2026-07-28 stateless + 2025-03-26/06-18/11-25 stateful；Host/Origin/鉴权/暂停/体积/批请求校验；每 HTTP 请求恰一条审计；`tools/list` 按当前 Key 权限动态过滤（JSON 与 SSE 均支持）；跨 Key 传输会话隔离与过期 404 |
+| `internal/ipc` | NDJSON 控制协议 v1 服务端（请求并发处理、事件序号、stdin EOF/shutdown 清理） |
+| `internal/app` | 单实例文件锁、配置持久化与监听原子切换、全部 IPC 方法、暂停/撤销取消、关停清理（停止监听、取消调用、杀子进程树、会话置 `interrupted`） |
+| `cmd/egomcp` | sidecar 入口（保留 S1 诊断 IPC：`system.probe_child`/`cancel_children`/`echo`） |
+
+## 2. S2 / 追加规则落地
+
+- **CDP**：对外仅 9 个方法（`Network.getCookies` 已移除）；节点查询参数改为 `selector`（`nodeId` 被拒），在同一次 CLI 调用内按需启用 `DOM`/`CSS`/`Performance`（`CSS.enable` 前先 `DOM.enable`），并按选择器重新解析节点；不跨调用缓存 nodeId。`Runtime.evaluate` 等非白名单方法在到达运行时前被拒绝。
+- **文件上传**：先做绝对路径/UNC/设备路径/符号链接/普通文件/大小/根目录校验，再复制到 `<data_dir>/tmp/<request_id>/`（0600），把暂存路径交给运行时，调用结束删除暂存。
+- **文件下载**：运行时只写入每请求独立暂存目录；仅当调用成功、请求未取消且 Key 仍具 `file_download` 权限时，才原子重命名交付到 `<download_root>/<session_id>/<净化名>`；取消/超时/撤权不交付；迟到写入由定时清理移除；结果未知/撤权在结构化结果与审计摘要中如实标明（`request_canceled`、`underlying_transfer`、`delivered`）。
+- **批量与排队**：`batch_steps` 每一步执行前重新加载 Key 权限并校验 state/域名，撤权后当前步骤起立即被拒（`permission_denied`/`advanced_disabled`），后续步骤记 `skipped`；等待会话锁的调用在获得锁后重新鉴权，撤销/禁用会取消排队与在途调用。
+- **接管**：`handoff` 后所有浏览器工具返回 `session_handed_off`；运行时暂停文本（即使 exit 0）或 `agentDelegatedToUser` ownership 会触发 `waiting_user`；`resume_request` 不改变控制权；仅 IPC `approvals.decide(approve)` 调 `TakeOverTaskSpace`（静态测试确认唯一调用点），确认 ownership=agent 后才恢复，且必须重新 `snapshot`。
+
+## 3. 端到端复测步骤
+
+### 3.1 一键脚本（推荐）
+
+```bash
+CGO_ENABLED=0 go build -trimpath -o bin/egomcp ./cmd/egomcp
+CGO_ENABLED=0 go build -trimpath -o bin/testpage ./cmd/testpage
+CGO_ENABLED=0 go build -trimpath -o bin/fakeego ./testdata/fakeego
+python3 scripts/e2e_m1.py
+# 真机（Intel Mac，已安装 ego-browser）可改为：
+# python3 scripts/e2e_m1.py --ego-browser "$(command -v ego-browser)"
+```
+
+脚本在隔离临时目录、随机回环端口启动 sidecar 与 testpage，依次验证：
+IPC `keys.create` → 2026-07-28 stateless `tools/list`（18 核心/0 高级）→
+`session_create` → `navigate` → `snapshot` → `click`（含旧 snapshot 报
+`stale_snapshot_ref`）→ `fill` → `screenshot` → `handoff` → 工具被
+`session_handed_off` 阻断 → `resume_request` → IPC `approvals.decide(approve)`
+→ `snapshot_required` → 新 `snapshot` → `click` → `screenshots.get`（关会话后
+`not_found`）→ `session_close` → `audit.query/stats` → 旧版 stateful
+`initialize(2025-06-18)`/通知/`tools/list`/`DELETE`。本机（Linux，fakeego）实测
+`ALL PASS (10 steps)`。
+
+### 3.2 手工 IPC + HTTP 示例
+
+```bash
+EGOMCP_DATA_DIR=/tmp/egomcp-demo EGOMCP_LISTEN_ADDR=127.0.0.1:38471 \
+  EGOMCP_EGO_BROWSER_PATH="$PWD/bin/fakeego" ./bin/egomcp
+# stdin 输入：
+{"v":1,"id":1,"method":"keys.create","params":{"name":"demo","profile":"Default"}}
+# → 响应中的 token 仅出现一次；随后可用：
+{"v":1,"id":2,"method":"system.status"}
+{"v":1,"id":3,"method":"settings.get"}
+{"v":1,"id":4,"method":"sessions.list"}
+{"v":1,"id":5,"method":"approvals.list"}
+{"v":1,"id":6,"method":"audit.query","params":{"limit":20}}
+{"v":1,"id":7,"method":"system.pause","params":{"paused":true}}
+{"v":1,"id":8,"method":"system.shutdown"}
+```
+
+```bash
+# 2026-07-28 stateless tools/list（需 Mcp-Method 标准头与 _meta）
+curl -sS http://127.0.0.1:38471/mcp \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -H "Accept: application/json, text/event-stream" \
+  -H "MCP-Protocol-Version: 2026-07-28" \
+  -H "Mcp-Method: tools/list" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}'
+```
+
+## 4. G1 测试结果（Linux x86_64，Go 1.26.0）
+
+| 范围 | 结果 |
+| --- | --- |
+| `go test -count=1 ./...` + `go test -count=1 ./testdata/fakeego` | 全绿（包：config/store/auth/policy/audit/ego/mcpapi/session/tools/ipc/app/egomcp/testpage/buildinfo/fakeego） |
+| 连续 5 轮并行主包 + fakeego | 见验收评论（全部 PASS，0 失败） |
+| `go vet ./...`、`gofmt -l` | 通过 |
+| Go 交叉编译 `darwin/amd64`、`darwin/arm64`、`windows/amd64`（`CGO_ENABLED=0`） | 通过 |
+| `python3 scripts/e2e_m1.py`（fakeego） | ALL PASS (10 steps) |
+
+### 覆盖的验收测试（计划命名对应）
+
+- **Task 2–8**：`TestSettingsDefaults`、`TestSettingsValidateNetworkMode`；`TestMigrationsIdempotent`、`TestAuditFinalizeOnce`、`TestMarkInterruptedOnOpen`、`TestApprovalsSinglePendingPerSession`；Token/Auth 五组；`TestDefaultKeySurfaceIs18Core0Advanced`、`TestScopeMatrix`、`TestAdvancedMatrix`、`TestCheckToolErrors`、`TestValidatePermission`、`TestValidateToolArgs`；`TestDomainMatcher`、`TestValidateURL`、`TestCDPWhitelist`、`TestResolveUploadPath`、`TestSanitizeDownloadName`；`TestRedactParamsByTool`、`TestBatchStepRecords`、`TestQueryPaginationStable`、`TestRetentionPurgeWithClock`、`TestScreenshotSessionCacheMemoryOnly`、`TestNoSecretsInDBOrLogs`；`TestRenderScriptEscapesInjection`、`TestParseResult`、`TestAdapterRunOp`、`TestDoctor`、Runner 超时/取消/KillAll 用例。
+- **Task 9**：`TestStateless20260728`（含 SDK 客户端、JSON/SSE 两种响应、必需头、无 session 头、GET/DELETE 405、版本错误）、`TestStatefulOldVersions`（三种 2025 版本、协商、通知 202、DELETE 后 404、缺会话 400、版本不一致 400）、`TestStatefulSessionIsolationAndExpiry`、`TestToolsListFiltered`（含 stateful 会话内撤权即时生效）、`TestAuthHostOriginLimitsPauseAudit`、`TestExactlyOneRecordPerHTTPRequest`、`TestToolCallDeniedDefaultAndAuditRedaction`。
+- **Task 10–11**：`TestSessionLifecycleAndIsolation`、`TestSameSessionSerializedAndParallelSessions`、`TestQueuedCallBlockedAfterRevocationOrPermissionChange`、`TestResumeRequestNeverTakesOver`、`TestApproveResumeFlow`、`TestDenyExpirySingleUseAndTakeoverFailure`、`TestRecoverDoesNotTakeOver`、`TestOnlyDecideApprovalCallsTakeOver`；tools 包 `TestAdvancedGatingAndRuntimeIsolation`、`TestBatchLimitsAndStepPermissions`、`TestQueuedBatchBlockedAfterRevocation`、`TestSnapshotRefRulesAndExtractPagination`、`TestDomainEnforcement`、`TestHandoffBlocksAllToolsAndResumeFlow`、`TestScreenshotToolModes`。
+- **Task 12–14**：`TestAdvancedEvaluation`、`TestAdvancedCDP`、`TestCDPWithFakeEgoNodeReuse`（fakeego 实测跨调用 node_id 复用与按需 enable）、`TestAdvancedFiles`（上传校验/暂存清理、下载净化/冲突/迟到写入清理/取消不交付/撤权不交付/配额/域名）、`TestFileDownloadDelayedWriteNotDeliveredWithFakeEgo`。
+- **Task 15**：`TestIPCKeysSecretOnlyOnce`、`TestIPCSettingsRebindAtomic`、`TestIPCPauseAndRevokeCancel`、`TestIPCApprovalOnlyPath`、`TestIPCAuditQueryStatsScreenshots`、`TestIPCShutdownCleanupAndStdinEOF`、`TestSingleSidecarLock`。
+
+## 5. 已知缺口与说明
+
+- 本环境为 Linux，真实 ego-lite 浏览器调用仅为 fakeego/契约级验证；真机行为需按 Task 19 在 Intel Mac 上用 D1 包复测（`scripts/e2e_m1.py --ego-browser ego-browser`）。
+- Windows 仅完成 `GOOS=windows` 交叉编译，未在 Windows 11 运行（Task 21）。
+- `profiles.list` 目前返回基于 Key 配置与 `Default` 的列表，尚未从真实 ego-lite 运行时读取 Profile 列表（Task 19 前需对齐）。
+- `settings.update` 修改监听/保留期/风控规则即时生效；`upload_roots`/`download_root`/截图模式在进程启动时注入到工具层，修改后需重启 sidecar 生效（计划未要求热更新，后续可补）。
+- 真实 `RenderScript` 模板对官方 TaskSpace/Page API 的调用为按 S2 指南编写的最佳努力实现，需 Task 19 真机校准。

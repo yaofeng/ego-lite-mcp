@@ -39,3 +39,12 @@ Athena 要求在当前 M0 测试夹具中加入两类场景，并据此约束 Ta
 - **窗口状态归属**：`AppView` 只持有 `SharedViewModel` 句柄；共享 model 与持久 `AppView` 实体在 `start()` 创建一次，`show_window()` 挂载该持久实体（不新建视图）。所有窗口共享同一份实时状态；事件/状态接线由 `WindowLifecycle::wire_once()` 锁定为整个进程生命周期一次，反复开关窗口不会新增订阅。代价：窗口关闭期间 model 仍持续更新（符合托盘驻留预期）。
 - **Runner 超时语义**：`RunOptions.Timeout` 计时从子进程 launch（`startProcessTree`）成功后开始，不包含进程启动前开销；调用方 `context` 截止/取消语义不变。测试用 `FAKEEGO_READY_FILE` 与自定义 `readyDeadlineContext` 把冷启动等待与被测超时/取消计时分开，保留退出时限（stdin EOF/shutdown 2s、清理 1s/5s）。
 - **测试夹具**：`fakeego` 新增 `FAKEEGO_READY_FILE`、`FAKEEGO_STARTUP_DELAY_MS`（仅测试用）；`scripts/verify-s1.sh` 显式运行 `go test ./testdata/fakeego`（`./...` 不遍历 `testdata`）。
+
+## M1 实施裁决与测试修复（2026-12-18）
+
+- **测试修复先行**：`TestFakeEgoDelayedWriteAfterExit` 在目标文件与 writer 日志之间改为各自有界等待（`waitFileContent` + `waitDelayedWriteLog`），消除目标先出现、日志尚未写完的竞态；随后 5 轮并行主包 + `./testdata/fakeego` 全绿。
+- **鉴权/工具错误分层落地**：Key 级（缺失/非法 Key 401、禁用/撤销/暂停 403）由 HTTP 中间件返回；工具级策略拒绝（`advanced_disabled`/`permission_denied`/`domain_not_allowed`/`session_handed_off` 等）以 MCP `tools/call` 结果 `isError:true` + `structuredContent.error_code`（HTTP 200）返回，且审计 `decision=deny`、`result_status=denied`。
+- **协议兼容**：`MCP-Protocol-Version: 2026-07-28` 走 stateless（无 session 头、GET/DELETE 405、`initialize` 400、要求 `Mcp-Method`/`Mcp-Name` 标准头与 `_meta.protocolVersion`+`clientCapabilities`）；三种 2025 版本走 stateful（initialize + `Mcp-Session-Id` + DELETE、空闲 30 分钟过期）；未带版本头的非 initialize 请求 400 `missing_protocol_version`；版本头与协商不一致 400；仅支持 4 个版本（不支持 2024-11-05 HTTP+SSE）。`tools/list` 响应在中间件按 Key 当前权限过滤（JSON 与 SSE 两种编码），`tools/call` 对隐藏工具仍由 handler 返回结构化 `advanced_disabled`/`permission_denied`。
+- **批量与排队权限**：`batch_steps` 每一步执行前重新读取 Key 权限并检查状态/域名；撤销 scope 或 advanced 后下一步立即拒绝、后续记 skipped；等待会话锁的调用获得锁后重新鉴权，撤销/禁用同时取消排队与在途调用（`CancelKey`/`CancelAll`/`CancelSession`）。
+- **S2 规则**：`cdp_command` 对外 9 方法（`Network.getCookies` 移除），节点查询参数改为 `selector`，同一次调用内按需启用 DOM/CSS/Performance 并按 selector 重新解析；上传先服务端校验并暂存；下载先入每请求暂存目录，成功且仍获授权才原子交付，取消/迟到写入不交付并清理，审计字段区分 `request_canceled` 与 `underlying_transfer`。
+- **已知限制**：`profiles.list` 暂由 Key 配置推导；`settings.update` 对上传/下载根目录与截图模式需重启生效；真实 ego-lite API 调用需 Task 19 真机校准（见 `docs/m1-implementation.md` §5）。
