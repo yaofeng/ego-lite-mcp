@@ -257,7 +257,7 @@ fn four_workspaces_drive_real_go_sidecar() {
     // ---- workspace 1: 概览 (status, doctor, pause, copy URL) ----------------
     let status = run_spec(&sidecar, &mut model, AppModel::status_request())
         .expect("real system.status");
-    assert_eq!(status["version"], "0.1.0-internal.1");
+    assert_eq!(status["version"], "0.1.0-internal.2");
     assert_eq!(model.overview.status.as_ref().unwrap().pid, status["pid"].as_u64().unwrap());
     assert_eq!(model.current_url(), format!("http://127.0.0.1:{port}/mcp"));
     let copied = model.copy_connection_url().expect("copy URL");

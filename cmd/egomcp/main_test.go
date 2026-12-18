@@ -398,8 +398,8 @@ func TestIPCRoundTripAndStatus(t *testing.T) {
 		GoVersion      string `json:"go_version"`
 	}
 	decodeResult(t, resp, &status)
-	if status.Version != "0.1.0-internal.1" {
-		t.Errorf("version = %q, want 0.1.0-internal.1", status.Version)
+	if status.Version != "0.1.0-internal.2" {
+		t.Errorf("version = %q, want 0.1.0-internal.2", status.Version)
 	}
 	if status.PID != p.cmd.Process.Pid {
 		t.Errorf("pid = %d, want %d", status.PID, p.cmd.Process.Pid)

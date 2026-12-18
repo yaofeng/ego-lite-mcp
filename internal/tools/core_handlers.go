@@ -37,6 +37,13 @@ func (r *Registry) toolNavigate(ctx context.Context, call Call, lease *session.L
 	if _, terr := lease.RunOp(ctx, "navigate", map[string]any{"url": a.URL}, TimeoutNavigate); terr != nil {
 		return errorResult(terr)
 	}
+	// A 302/redirect performed while navigating may land on a disallowed host.
+	// Verify all tab URLs before reporting success and before persisting the
+	// navigated URL/session state.
+	if terr := lease.VerifyDomainsAfterAction(ctx); terr != nil {
+		lease.InvalidateSnapshot()
+		return errorResult(terr)
+	}
 	lease.Session.CurrentURL = a.URL
 	lease.InvalidateSnapshot()
 	return OKResult(map[string]any{"session_id": lease.Session.ID, "url": a.URL})
@@ -369,6 +376,10 @@ func (r *Registry) toolWaitFor(ctx context.Context, call Call, lease *session.Le
 	}
 	runTimeout := time.Duration(timeoutMS)*time.Millisecond + 3*time.Second
 	if _, terr := lease.RunOp(ctx, "wait_for", args, runTimeout); terr != nil {
+		return errorResult(terr)
+	}
+	// A delayed redirect may complete while waiting.
+	if terr := lease.VerifyDomainsAfterAction(ctx); terr != nil {
 		return errorResult(terr)
 	}
 	return OKResult(map[string]any{"session_id": lease.Session.ID, "waited": true})
@@ -704,6 +715,12 @@ func (r *Registry) executeBatchStep(ctx context.Context, call Call, lease *sessi
 		return errorResult(terr)
 	}
 	if terr := lease.CheckState(tool); terr != nil {
+		return errorResult(terr)
+	}
+	// Re-verify the current tab domains before every batch step, including
+	// reads, so a delayed redirect cannot leak page content or perform an
+	// action on a disallowed page.
+	if terr := lease.VerifyDomainsAfterAction(ctx); terr != nil {
 		return errorResult(terr)
 	}
 	switch tool {

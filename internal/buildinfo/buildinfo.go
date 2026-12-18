@@ -3,7 +3,7 @@
 package buildinfo
 
 // DefaultVersion is the internal package version for the M0/M1 line.
-const DefaultVersion = "0.1.0-internal.1"
+const DefaultVersion = "0.1.0-internal.2"
 
 var (
 	// Version is the release version, overridable with -X.

@@ -1,4 +1,4 @@
-EgoLite MCP Go sidecar 内部测试暂存包（0.1.0-internal.1，未签名）
+EgoLite MCP Go sidecar 内部测试暂存包（0.1.0-internal.2，未签名）
 ================================================================
 
 本目录/压缩包由 Linux/CI 交叉构建，仅包含 Go sidecar 与冒烟工具：

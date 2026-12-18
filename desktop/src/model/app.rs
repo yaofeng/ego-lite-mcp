@@ -1554,7 +1554,7 @@ mod tests {
         model.apply_result(
             RequestKind::Status,
             Ok(json!({
-                "version": "0.1.0-internal.1", "pid": 42, "active_children": 0,
+                "version": "0.1.0-internal.2", "pid": 42, "active_children": 0,
                 "ego_browser_path": "/opt/egomcp/bin/fakeego",
                 "url": "http://127.0.0.1:38471/mcp", "listen_addr": "127.0.0.1:38471",
                 "paused": false
@@ -1583,7 +1583,7 @@ mod tests {
     fn status_poll_triggers_initial_load_once_and_restart_resets_it() {
         let mut model = AppModel::default();
         let status = json!({
-            "version": "0.1.0-internal.1", "pid": 7, "active_children": 1,
+            "version": "0.1.0-internal.2", "pid": 7, "active_children": 1,
             "ego_browser_path": "/bin/fakeego", "url": "http://127.0.0.1:38471/mcp"
         });
         assert!(model.apply_status_poll(SidecarState::Running, Ok(status.clone())));
@@ -1774,7 +1774,7 @@ mod tests {
         let doctor = model.issue_request(AppModel::doctor_request().background());
         model.apply_response(
             &status,
-            Ok(json!({"version": "0.1.0-internal.1", "pid": 7, "active_children": 0, "ego_browser_path": "/bin/fakeego", "url": "http://127.0.0.1:38471/mcp"})),
+            Ok(json!({"version": "0.1.0-internal.2", "pid": 7, "active_children": 0, "ego_browser_path": "/bin/fakeego", "url": "http://127.0.0.1:38471/mcp"})),
         );
         model.apply_response(
             &doctor,
@@ -1789,7 +1789,7 @@ mod tests {
         let bg_get2 = model.issue_request(AppModel::settings_get_request().background());
         model.apply_response(
             &pause,
-            Ok(json!({"version": "0.1.0-internal.1", "pid": 7, "paused": true, "url": "http://127.0.0.1:38471/mcp"})),
+            Ok(json!({"version": "0.1.0-internal.2", "pid": 7, "paused": true, "url": "http://127.0.0.1:38471/mcp"})),
         );
         let pause_feedback = model.last_action.clone().unwrap();
         assert!(pause_feedback.contains("服务已全局暂停"));

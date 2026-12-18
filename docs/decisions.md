@@ -99,3 +99,10 @@ Athena 要求在当前 M0 测试夹具中加入两类场景，并据此约束 Ta
 - **冒烟无外部依赖**：新增 `cmd/egosmoke`（仅 Go 标准库）：启动 sidecar、等待 `service.started`、IPC `system.status`/`profiles.list`/`keys.create`/`keys.revoke`/`system.shutdown`、HTTP `/mcp` 2026-07-28 `tools/list`（18 核心工具、无高级）与 `tools/call session_list`、错误 token 401、撤销后 403，自动清理临时数据目录；`scripts/smoke-sidecar.sh/.ps1` 先复制安装包到独立临时目录再运行桌面 `--print-resolution` 与 egosmoke（不传 `-egomcp`，验证内嵌 sidecar 自定位）。
 - **打包脚本**：`scripts/build-macos.sh` 原生构建 `.app`（Contents/MacOS/EgoLiteMCP + Contents/Resources/{egomcp,egosmoke,README.txt} + Info.plist）及 zip/dmg；`scripts/build-windows.ps1` 生成 EgoLiteMCP.exe/egomcp.exe/egosmoke.exe zip；`scripts/package-internal.sh` 在 macOS 全量编排+冒烟+SHA256SUMS，在 Linux/CI 生成明确标注的 Go sidecar staging zip 并用安装布局冒烟。未签名内部包均附信任绕过说明（macOS quarantine 移除/右键打开；Windows Unblock-File/仍要运行）；正式签名归档留待 Task 22。
 - **文档**：新增 remote-access / clients / permissions-and-audit / tool-matrix / troubleshooting / compatibility-matrix，客户端实测配置片段待 Task 20 回填，最低 macOS 版本策略 13.0 待 Task 21 实测更新。
+
+
+## 域名越权修复与 0.1.0-internal.2（2026-12-19）
+
+- 暂停分发 `0.1.0-internal.1`，版本号升级为 `0.1.0-internal.2`（Go buildinfo、Cargo.toml/Cargo.lock、Info.plist `CFBundleVersion=2`、打包脚本默认版本、包 README、README/compatibility 文档同步）。
+- 域名校验补强：`navigate`、`wait_for`、`page_evaluate`、`cdp_command`、`file_download` 动作/返回后复核；所有浏览器工具（含全部读取）在运行时调用前复核当前标签 URL；批量每个步骤执行前复核。越域当次调用即返回 `domain_not_allowed`、会话进入 `domain_blocked` 且不更新导航 URL；后续读取在触达运行时前被拒，不返回页面内容；`session_close` 保持可用并正常 `finish`；审计仅记 `error_code` 等白名单摘要，不泄露哨兵页面内容。
+- 客户端文档按实测更新：Claude Code 2.1.347 HTTP 直连全链路通过；Codex 0.148.0-alpha.9 使用 `bearer_token_env_var`（旧 `http_headers` 模板不适用于该版本），配置/列表/传输识别通过，但未登录 OpenAI 模型账户时 `codex exec` 在模型请求阶段 401，MCP 工具全链路待已登录环境补测；回环 HTTPS 反向代理通过，跨主机/VPN 留缺口。

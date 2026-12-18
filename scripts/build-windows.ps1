@@ -3,7 +3,7 @@
 #   dist\ego-lite-mcp-<version>-windows-amd64.zip (EgoLiteMCP.exe, egomcp.exe, egosmoke.exe, README.txt)
 #   dist\SHA256SUMS-windows.txt
 param(
-    [string]$Version = "0.1.0-internal.1",
+    [string]$Version = "0.1.0-internal.2",
     [string]$Arch = "amd64",
     [string]$EgoBrowser = "",
     [switch]$NoSmoke

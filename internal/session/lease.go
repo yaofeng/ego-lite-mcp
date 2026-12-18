@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/yaofeng/ego-lite-mcp/internal/ego"
@@ -257,6 +258,12 @@ func (l *Lease) VerifyDomainsAfterAction(ctx context.Context) *policy.ToolError 
 		return policy.ToolErr("session_handed_off", "control of this task space is with the user")
 	}
 	for _, rawURL := range extractTabURLs(res.Data) {
+		// A freshly created tab/space may legitimately report about:blank
+		// before the first navigation; it is not an external page and must not
+		// trip the allowlist (and would otherwise block the first navigate).
+		if u := strings.TrimSpace(rawURL); u == "" || strings.EqualFold(u, "about:blank") {
+			continue
+		}
 		if _, terr := policy.ValidateURL(rawURL, l.Permission.AllowedDomains); terr != nil {
 			l.MarkDomainBlocked()
 			return policy.ToolErr("domain_not_allowed", "navigation reached a disallowed URL: "+terr.Message)

@@ -7,8 +7,8 @@ import (
 
 func TestCurrentReportsDefaults(t *testing.T) {
 	info := Current()
-	if info.Version != "0.1.0-internal.1" {
-		t.Errorf("Version = %q, want %q", info.Version, "0.1.0-internal.1")
+	if info.Version != "0.1.0-internal.2" {
+		t.Errorf("Version = %q, want %q", info.Version, "0.1.0-internal.2")
 	}
 	if info.Commit == "" {
 		t.Error("Commit must not be empty")

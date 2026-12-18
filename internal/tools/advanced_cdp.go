@@ -60,6 +60,9 @@ func (r *Registry) toolCDPCommand(ctx context.Context, call Call, lease *session
 	if terr != nil {
 		return errorResult(terr)
 	}
+	if terr := lease.VerifyDomainsAfterAction(ctx); terr != nil {
+		return errorResult(terr)
+	}
 	if terr := policy.ValidateCDPResultSize(res.Data); terr != nil {
 		return errorResult(terr)
 	}

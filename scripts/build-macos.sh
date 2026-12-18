@@ -4,13 +4,13 @@
 #   dist/ego-lite-mcp-<version>-macos-<arch>.zip (+ .dmg when hdiutil available)
 #
 # Run on macOS (Intel or Apple Silicon). Usage:
-#   scripts/build-macos.sh [--arch x86_64|arm64|universal] [--version 0.1.0-internal.1] [--no-dmg]
+#   scripts/build-macos.sh [--arch x86_64|arm64|universal] [--version 0.1.0-internal.2] [--no-dmg]
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
 
-VERSION="${VERSION:-0.1.0-internal.1}"
+VERSION="${VERSION:-0.1.0-internal.2}"
 ARCH="$(uname -m)"
 NO_DMG=0
 while [ $# -gt 0 ]; do

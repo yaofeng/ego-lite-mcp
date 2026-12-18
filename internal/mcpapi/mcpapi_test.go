@@ -143,7 +143,7 @@ func newTestServerWithTimeout(t *testing.T, sessionTimeout time.Duration) *testS
 	ts.srv = NewServer(Deps{
 		Store: st, Auth: auth.NewAuthenticator(st), Audit: ts.rec, Tools: ts.toolsReg,
 		Settings: func() config.Settings { ts.mu.Lock(); defer ts.mu.Unlock(); return ts.settings },
-		Version:  "0.1.0-internal.1", SessionTimeout: sessionTimeout,
+		Version:  "0.1.0-internal.2", SessionTimeout: sessionTimeout,
 	})
 	ts.httpSrv = httptest.NewServer(ts.srv.Handler())
 	t.Cleanup(ts.httpSrv.Close)

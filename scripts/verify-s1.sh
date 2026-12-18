@@ -102,7 +102,7 @@ echo "GUI log: $LOG"
 echo
 echo "Manual tray checklist (still required on the Intel Mac):"
 echo "  1. Launch: EGOMCP_BIN=$ROOT/bin/egomcp EGOMCP_EGO_BROWSER_PATH=$ROOT/bin/fakeego $BIN"
-echo "  2. Window shows 'sidecar: 运行中', version 0.1.0-internal.1, pid, event #1 service.started."
+echo "  2. Window shows 'sidecar: 运行中', version 0.1.0-internal.2, pid, event #1 service.started."
 echo "  3. Tray menu shows 显示窗口 / 退出."
 echo "  4. Click the red close button: window disappears, process + sidecar stay alive."
 echo "  5. Tray 显示窗口: window returns and shows live status."

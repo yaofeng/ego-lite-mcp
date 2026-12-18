@@ -94,7 +94,7 @@ make_app() {
   cp packaging/macos/Info.plist "$dir/Contents/Info.plist"
   cp packaging/macos/README.txt "$dir/Contents/Resources/README.txt"
   cat > "$dir/Contents/Resources/build-info.txt" <<INFO
-version=0.1.0-internal.1
+version=0.1.0-internal.2
 arch=${arch}
 commit=script-test
 build_time=2026-12-19T00:00:00Z

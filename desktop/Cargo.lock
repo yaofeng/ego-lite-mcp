@@ -1040,7 +1040,7 @@ checksum = "d0881ea181b1df73ff77ffaaf9c7544ecc11e82fba9b5f27b262a3c73a332555"
 
 [[package]]
 name = "ego-lite-mcp-desktop"
-version = "0.1.0-internal.1"
+version = "0.1.0-internal.2"
 dependencies = [
  "async-channel",
  "base64",

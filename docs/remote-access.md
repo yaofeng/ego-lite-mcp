@@ -113,3 +113,10 @@ Caddy 默认不缓冲流式响应；如需显式控制可在 `reverse_proxy` 内
 - MCP `2026-07-28` 无状态请求需要 `MCP-Protocol-Version: 2026-07-28`、`Mcp-Method` 请求头、`tools/call` 的 `Mcp-Name`，以及 `params._meta` 中的 `io.modelcontextprotocol/protocolVersion` 与 `io.modelcontextprotocol/clientCapabilities`。主流 MCP SDK/客户端会自动填充；手工调试请按 `cmd/egosmoke` 的方式携带。
 - 健康检查/状态：管理端概览或本地 IPC `system.status` / `system.doctor`；`egomcp --version`。
 - 若需要跨主机访问用户机器上的桌面端，请保持桌面端常驻托盘并确认 sidecar 监听/代理存活；退出应用或系统睡眠会中断服务。
+
+
+## 6. 实测记录与远程缺口（2026-12-18，Intel Mac）
+
+- 回环 HTTPS 反向代理实测通过：自签 CA/服务器证书（SAN 含 `localhost`、`mcp.localhost`、`127.0.0.1`）；sidecar 设置 `network_mode=reverse_proxy`、`allowed_hosts=["localhost","mcp.localhost"]`、`allowed_origins` 含对应 `https://...:<port>`；`curl --cacert` 调 `tools/list` 200（18 工具）；Python MCP over HTTPS 完成 `session_create → navigate → extract → session_close`，审计为 `stateless/2026-07-28/success`；坏 Host 403 `host_not_allowed`、坏 Origin 403 `origin_not_allowed`、允许 Origin 200。
+- 真实跨主机/VPN 尚未覆盖（本机只能验证回环代理）：请按两台主机复测——主机 A 配真实域名 `allowed_hosts/allowed_origins` 并启 TLS 代理；主机 B 经 VPN/局域网访问，重跑会话链、错误 Key/坏 Host/坏 Origin/暂停负向与审计 `remote_addr`/协议字段核对。
+- 域名越权：`0.1.0-internal.2` 在导航（含 302）、新标签、批量导航、延迟跳转后的每次读取前均复核标签 URL；一旦越域当次返回 `domain_not_allowed` 并进入 `domain_blocked`，后续读取在调用运行时前被拒（无页面内容返回），仅 `session_close` 可用。

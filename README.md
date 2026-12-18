@@ -2,7 +2,7 @@
 
 将本机 ego-lite 浏览器通过 Streamable HTTP MCP 提供给远程 Agent，并提供 macOS / Windows 的 GPUI 桌面管理端。
 
-当前进度：**M0 + S1 通过 G0；M1 Go 控制面通过 G1 验收（Task 2–15）；M2 GPUI 桌面管理端（Task 16–17）通过 G2 离屏复测**。M3 内部打包（Task 18）已实现：跨平台打包/冒烟脚本、无外部依赖 `egosmoke`、安装目录内嵌 sidecar 与本机 ego-browser 自动定位、安装包 README 与运维文档；未签名内部包（sidecar 暂存包与原生构建脚本）已交付，Intel Mac 原生 `.app/.dmg` 打包复验与客户端接入（Task 19/20）按计划后续推进。桌面端构建与界面验收清单见 `docs/desktop-management.md`。
+当前进度：**M0 + S1 通过 G0；M1 Go 控制面通过 G1 验收（Task 2–15）；M2 GPUI 桌面管理端（Task 16–17）通过 G2 离屏复测**。M3 内部打包（Task 18）已实现：跨平台打包/冒烟脚本、无外部依赖 `egosmoke`、安装目录内嵌 sidecar 与本机 ego-browser 自动定位、安装包 README 与运维文档。`0.1.0-internal.1` 因导航后域名校验缺陷暂停分发，当前修复版为 **`0.1.0-internal.2`**（越域 302/新标签/批量/延迟跳转读取前复核、`domain_blocked` 阻断与无内容泄露、审计/安全关闭回归；客户端实测见 `docs/clients.md`）。桌面端构建与界面验收清单见 `docs/desktop-management.md`。
 
 M1 已包含：配置/网络校验、SQLite 存储、API Key 鉴权、22 工具权限策略、域名/CDP 白名单/文件规则、脱敏审计与保留期、ego 适配器与 doctor、双协议 Streamable HTTP `/mcp`（2026-07-28 stateless + 2025 旧版 stateful）、会话状态机与显式用户授权恢复、高级能力（page_evaluate / 9 项 CDP 白名单 / 文件上传下载）、本地 NDJSON IPC 与 sidecar 生命周期。详见 `docs/m1-implementation.md`。
 
@@ -49,7 +49,7 @@ python3 scripts/e2e_m1.py
 python3 scripts/e2e_m1.py --ego-browser "$(command -v ego-browser)"
 ```
 
-## 内部打包与冒烟（0.1.0-internal.1，未签名）
+## 内部打包与冒烟（0.1.0-internal.2，未签名）
 
 ```bash
 # 构建 egomcp / egosmoke / fakeego（本机 + 交叉编译）

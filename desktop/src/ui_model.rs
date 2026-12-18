@@ -216,7 +216,7 @@ mod tests {
 
     fn status_value(active_children: u64) -> Value {
         json!({
-            "version": "0.1.0-internal.1",
+            "version": "0.1.0-internal.2",
             "pid": 4242,
             "active_children": active_children,
             "ego_browser_path": "/opt/egomcp/bin/fakeego"
@@ -228,7 +228,7 @@ mod tests {
             v: IPC_VERSION,
             event: name.into(),
             seq,
-            data: Some(json!({"version": "0.1.0-internal.1", "pid": 4242})),
+            data: Some(json!({"version": "0.1.0-internal.2", "pid": 4242})),
         }
     }
 
@@ -255,7 +255,7 @@ mod tests {
             "first open and tray reopen must render the same live state"
         );
         assert_eq!(live_first.sidecar_line, "sidecar: 运行中");
-        assert!(live_first.status_line.contains("版本 0.1.0-internal.1"));
+        assert!(live_first.status_line.contains("版本 0.1.0-internal.2"));
         assert!(live_first.status_line.contains("pid 4242"));
         assert!(live_first.status_line.contains("活跃子进程 1"));
         assert!(live_first.status_line.contains("/opt/egomcp/bin/fakeego"));

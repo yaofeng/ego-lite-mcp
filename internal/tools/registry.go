@@ -222,11 +222,13 @@ func (r *Registry) browserTool(ctx context.Context, call Call, lease *session.Le
 	if terr := lease.CheckState(tool); terr != nil {
 		return errorResult(terr)
 	}
-	spec, _ := policy.ToolByName(tool)
-	if spec.Advanced {
-		if terr := lease.VerifyDomainsAfterAction(ctx); terr != nil {
-			return errorResult(terr)
-		}
+	// Verify the current top-level tab domains before every browser tool,
+	// including reads: a page may have redirected (including delayed JS/meta
+	// redirects) since the last action. This blocks page_info/snapshot/extract/
+	// screenshot/tabs_list etc. before any runtime read and prevents page
+	// content leakage once a disallowed URL is observed.
+	if terr := lease.VerifyDomainsAfterAction(ctx); terr != nil {
+		return errorResult(terr)
 	}
 	switch tool {
 	case "navigate":

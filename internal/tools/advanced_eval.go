@@ -27,6 +27,11 @@ func (r *Registry) toolPageEvaluate(ctx context.Context, call Call, lease *sessi
 	if terr != nil {
 		return errorResult(terr)
 	}
+	// The evaluated script may have navigated/redirected the page; re-check
+	// domains before returning any evaluation result.
+	if terr := lease.VerifyDomainsAfterAction(ctx); terr != nil {
+		return errorResult(terr)
+	}
 	if len(res.Data) > maxEvaluateResultBytes {
 		return ErrorResult("result_too_large", "evaluation result exceeds 256 KiB limit")
 	}

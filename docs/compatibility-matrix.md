@@ -1,4 +1,4 @@
-# 兼容性与平台矩阵（0.1.0-internal.1）
+# 兼容性与平台矩阵（0.1.0-internal.2）
 
 > 只声明已实际构建/运行验证的结果；未验证项明确标为缺口，由 Task 19/20/21 在真机补齐。
 
@@ -32,9 +32,9 @@
 | --- | --- |
 | MCP Streamable HTTP 2026-07-28（无状态） | 已实现并通过 fakeego e2e 与真机 MCP 12 步验收；需要 `Mcp-Method`/`Mcp-Name`/`_meta` |
 | MCP 2025-11-25 / 2025-06-18 / 2025-03-26（有状态 `Mcp-Session-Id`） | 已实现；2025-06-18 状态流在 e2e 中验证 |
-| Claude Code | 配置模板见 `docs/clients.md`；**具体版本/命令待 Task 20 实测回填** |
-| Codex | 配置模板见 `docs/clients.md`；**具体版本/配置片段待 Task 20 实测回填** |
-| 本机 HTTPS 反向代理 | nginx/Caddy 配置见 `docs/remote-access.md`；真实 TLS 代理/第二主机远程为 Task 20 覆盖项 |
+| Claude Code | **2.1.347 已实测全链路通过**（隔离 `CLAUDE_CONFIG_DIR`；`claude mcp add --scope user --transport http ... --header "Authorization: Bearer ..."`；HTTP 直连 18 核心工具 + handoff/显式批准/snapshot/close；审计 2026-07-28/stateless）；详见 `docs/clients.md` §3 |
+| Codex | **0.148.0-alpha.9 配置/健康检查通过**：`codex mcp add egolite --url <url> --bearer-token-env-var EGOLITE_TOKEN`，`config.toml` 使用 `bearer_token_env_var`（非旧模板 `http_headers`），`mcp list --json` 识别 streamable_http/bearer_token；**模型未登录导致 MCP 工具全链路未执行**（OpenAI 401 wss://api.openai.com/v1/responses），需登录环境补测；详见 `docs/clients.md` §4 |
+| 本机 HTTPS 反向代理 | **回环自签 CA 代理已实测**：`reverse_proxy` + `allowed_hosts/allowed_origins` + curl/Python MCP 会话链 + 坏 Host/Origin 403 + 审计 stateless 2026-07-28 成功；**真实跨主机/VPN 未覆盖**（双主机复测步骤见 `docs/clients.md` §5） |
 
 ## 4. 已知缺口与后续任务
 
@@ -69,3 +69,17 @@
 - **本机运行失败仍报错**：同宿主可运行包若 `--print-resolution` 校验失败或 `egosmoke` 非 0/未输出 `ALL PASS (egosmoke)`，脚本输出 `RESULT runtime=tested ... status=fail` 并以非零退出；静态校验不通过（如 build-info 与二进制架构不一致、混用格式、非可执行文件）无论宿主/异架构均非零退出。
 - **完整校验清单**：`scripts/package-internal.sh` 累积本次实际构建的全部产物（macOS 每个架构的 zip 与 dmg；Linux 各 sidecar staging zip），即使某架构构建或本机冒烟失败也会生成 `dist/SHA256SUMS.txt`（排序、原子写入）与 `dist/VERIFICATION.txt`（host、各 arch `RESULT runtime=tested|pending|none status=pass|fail`），之后才以非零退出；Windows 对应 `SHA256SUMS-windows.txt` 与 `VERIFICATION-windows.txt`。
 - **回归测试**：新增 `scripts/test-package-scripts.sh`（7 项）：架构识别、异架构静态通过+PENDING、`--require-run` 拒绝、build-info/架构不匹配静态失败、同宿主包动态验证通过、同宿主运行时失败非零退出、SHA-256 清单完整性与 args/list 两种生成方式一致。Linux 实测 `ALL PASS (7 script regression checks)`；Linux 打包输出 `VERIFICATION.txt` 中 macos-amd64/arm64、windows-amd64 标为 `runtime=pending`（静态通过），linux-amd64 与安装布局标为 `runtime=tested status=pass`。
+
+
+## 7. `0.1.0-internal.2` 域名越权修复
+
+- 背景：`0.1.0-internal.1` 任务 19 发现允许域页面 302 到本地 `localhost` 时，`navigate` 当次返回成功、会话保持 `active`，直到下一次动作才拒绝；`0.1.0-internal.1` 暂停分发，修复版定为 `0.1.0-internal.2`（`internal/buildinfo.DefaultVersion`、`Info.plist`、`desktop/Cargo.toml`、打包脚本默认版本与文档已同步更新；`CFBundleVersion=2`）。
+- 修复：
+  - `navigate` 运行时返回后立即调用 `VerifyDomainsAfterAction`（302/重定向到非允许域时当次返回 `domain_not_allowed`，不更新 `CurrentURL`，不返回成功）；`wait_for` 结束后同样复核（等待期间发生延迟跳转）。
+  - 所有浏览器工具（含读取：`page_info`/`snapshot`/`tabs_list`/`extract`/`screenshot` 以及 `page_evaluate`/`cdp_command`/`file_upload`/`file_download`）在运行时调用前先复核全部标签 URL（失败即 `MarkDomainBlocked` 并在读取前拒绝）；批量步骤每步执行前复核；`page_evaluate`/`cdp_command` 返回前与 `file_download` 交付前再复核；`tab_new`/`tab_select`/`tab_close`/`click`/`fill` 保持动作后复核。
+  - 越域后会话状态 `domain_blocked`，后续读取/动作在调用运行时前返回 `domain_not_allowed`，响应仅含 `error_code/message`，不返回页面 URL/标题/快照/提取项/求值结果（无页面内容泄露）；`session_close` 仍可用并正常 `finish`。
+- 回归测试（Linux 全量通过）：
+  - `TestDomainNavigateSameDomainAndCrossDomainRedirect`：同域重定向成功；越域 302 在 `navigate` 当次返回 `domain_not_allowed`、会话 `domain_blocked`、后续 9 类读取/动作均被拒且运行时零调用、响应无哨兵页面内容/无内容字段、`session_close` 安全关闭且 `finish` 恰一次。
+  - `TestDomainDelayedRedirectBlocksReadsAndWait`：空闲延迟跳转后首次读取（`page_info`/`snapshot`/`extract`）即触发阻断且不泄露，后续读取不再触达运行时；`wait_for` 等待期间跳转当次失败并阻断。
+  - `TestDomainNewTabAndBatchNavigationRedirects`：新标签越域 302 被拒且不持久化 `SelectedTab`/不返回 `tab_id`，同域新标签成功；批量导航越域时当次失败、后续 `extract` 记为 skipped 且未调用运行时、审计步骤 `denied/domain_not_allowed` + `skipped`，同域批量成功。
+  - `TestDomainRedirectAuditNoLeakAndSafeClose`（真实 `/mcp` HTTP + 审计）：`navigate` 与后续 `page_info/snapshot/extract/tabs_list/click` 审计行均为 `decision=deny`/`result_status=denied`/`error_code=domain_not_allowed`，`result_summary` 仅错误码、无哨兵页面内容；`session_close` 审计 `success/allow`、`finish` 一次、关闭后读取 `session_closed` 且无内容。

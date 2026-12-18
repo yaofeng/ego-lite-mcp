@@ -141,6 +141,13 @@ func (r *Registry) toolFileDownload(ctx context.Context, call Call, lease *sessi
 			"request_canceled": true, "underlying_transfer": "completed", "delivered": false,
 		})
 	}
+	if terr := lease.VerifyDomainsAfterAction(ctx); terr != nil {
+		_ = os.RemoveAll(stagingDir)
+		files.ScheduleCleanup(stagingDir, r.deps.CleanupDelay)
+		return errorResultWith(terr.Code, terr.Message, map[string]any{
+			"request_canceled": false, "underlying_transfer": "completed", "delivered": false,
+		})
+	}
 
 	suggested := "download.bin"
 	if len(res.Data) > 0 {

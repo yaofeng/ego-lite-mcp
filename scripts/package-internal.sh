@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Reproducible internal (unsigned) package builder for EgoLite MCP 0.1.0-internal.1.
+# Reproducible internal (unsigned) package builder for EgoLite MCP 0.1.0-internal.2.
 #
 # macOS host:
 #   scripts/package-internal.sh [--arch x86_64|arm64|universal]... [--all-arches] [--no-dmg]
@@ -27,7 +27,7 @@ cd "$ROOT"
 # shellcheck source=scripts/lib/arch.sh
 . "$ROOT/scripts/lib/arch.sh"
 
-VERSION="${VERSION:-0.1.0-internal.1}"
+VERSION="${VERSION:-0.1.0-internal.2}"
 ALL_ARCHES=0
 NO_DMG=0
 ARCHES=""
