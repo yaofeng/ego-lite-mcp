@@ -62,10 +62,129 @@ const scriptTemplate = `// Fixed EgoLite MCP adapter template. Arguments arrive 
       return fn;
     };
     const taskByName = async (name) => await api('useTaskSpace')(name);
+    const findSpace = (spaces, name) => (spaces || []).find((s) => s && (s.name === name || s.spaceName === name || String(s.spaceId ?? s.id ?? '') === String(name))) || {};
     const currentOwnership = async (name) => {
       const spaces = await api('listTaskSpaces')();
-      const cur = (spaces || []).find((s) => s && (s.name === name || s.spaceName === name)) || {};
-      return cur.ownership || '';
+      return findSpace(spaces, name).ownership || '';
+    };
+    const activePage = async (task) => {
+      if (!task) return null;
+      if (typeof task.pages === 'function') {
+        const pages = await task.pages();
+        if (Array.isArray(pages) && pages.length > 0) return pages[0];
+      }
+      if (task.page) return task.page;
+      return null;
+    };
+    const pageUrl = async (page) => {
+      if (!page) return '';
+      try {
+        return typeof page.url === 'function' ? String(await page.url()) : String(page.url || '');
+      } catch (e) {
+        return '';
+      }
+    };
+    const resolveTarget = async (page, args) => {
+      if (args.selector) return args.selector;
+      let ref = String(args.ref || '').trim();
+      if (!ref) return ref;
+      if (ref.startsWith('@')) ref = ref.slice(1);
+      if (/^[0-9]+$/.test(ref)) {
+        try {
+          const snap = String(await page.snapshot());
+          const marker = '[ref=' + ref + ', loc=';
+          const idx = snap.indexOf(marker);
+          if (idx >= 0) {
+            const rest = snap.slice(idx + marker.length);
+            const end = rest.indexOf(']');
+            if (end > 0) return rest.slice(0, end);
+          }
+        } catch (e) {}
+        return '@' + ref;
+      }
+      return args.ref;
+    };
+    const clickOn = async (page, target, timeoutMs) => {
+      if (typeof timeoutMs === 'number' && timeoutMs > 0) {
+        return await page.click(target, { timeout: timeoutMs });
+      }
+      return await page.click(target);
+    };
+    // CDP helpers: node ids are call-local; selectors are re-resolved inside
+    // this CLI call by reading DOM.getDocument and walking the returned tree
+    // (no cached node ids; DOM.querySelector is not part of the whitelist).
+    const cdpAttrs = (node) => {
+      const out = {};
+      const arr = node && node.attributes;
+      if (Array.isArray(arr)) {
+        for (let i = 0; i + 1 < arr.length; i += 2) out[String(arr[i])] = String(arr[i + 1]);
+      }
+      return out;
+    };
+    const matchesSimpleSelector = (node, selector) => {
+      if (!node || (node.nodeType !== undefined && node.nodeType !== 1)) return false;
+      const s = String(selector || '').trim();
+      if (!s) return false;
+      const attrs = cdpAttrs(node);
+      const attrM = /^\[([A-Za-z0-9_-]+)=["']?([^"'\]]*)["']?\]$/.exec(s);
+      if (attrM) {
+        const v = attrs[attrM[1]];
+        return v !== undefined && v === attrM[2];
+      }
+      if (/[\s>+~,:]/.test(s)) return false;
+      let rest = s;
+      let tag = '';
+      const tagM = /^([A-Za-z][A-Za-z0-9-]*)/.exec(rest);
+      if (tagM) { tag = tagM[1].toLowerCase(); rest = rest.slice(tagM[1].length); }
+      let wantId = '';
+      const wantClasses = [];
+      while (rest.length > 0) {
+        if (rest[0] === '#') {
+          const m = /^#([A-Za-z0-9_-]+)/.exec(rest);
+          if (!m) return false;
+          wantId = m[1]; rest = rest.slice(m[0].length);
+        } else if (rest[0] === '.') {
+          const m = /^\.([A-Za-z0-9_-]+)/.exec(rest);
+          if (!m) return false;
+          wantClasses.push(m[1]); rest = rest.slice(m[0].length);
+        } else {
+          return false;
+        }
+      }
+      if (tag && String(node.nodeName || '').toLowerCase() !== tag) return false;
+      if (wantId && attrs.id !== wantId) return false;
+      if (wantClasses.length > 0) {
+        const cls = (attrs.class || '').split(/\s+/).filter(Boolean);
+        for (const c of wantClasses) if (!cls.includes(c)) return false;
+      }
+      return true;
+    };
+    const findNodeBySelector = (node, selector) => {
+      if (!node) return null;
+      if (matchesSimpleSelector(node, selector)) return node;
+      const children = node.children || [];
+      for (const child of children) {
+        const found = findNodeBySelector(child, selector);
+        if (found) return found;
+      }
+      return null;
+    };
+    const resolveCdpNodeId = async (page, selector, depth) => {
+      const d = Math.min(10, Math.max(4, Number(depth) || 4));
+      const doc = await page.cdp('DOM.getDocument', { depth: d, pierce: false });
+      const root = (doc && (doc.root || doc)) || null;
+      const node = findNodeBySelector(root, selector);
+      if (!node || typeof node.nodeId !== 'number') {
+        const e = new Error('selector did not match any node: ' + selector);
+        e.code = 'element_not_found';
+        throw e;
+      }
+      return node.nodeId;
+    };
+    const enableCdpDomain = async (page, domain) => {
+      if (domain === 'DOM') await page.cdp('DOM.enable', {});
+      else if (domain === 'CSS') { await page.cdp('DOM.enable', {}); await page.cdp('CSS.enable', {}); }
+      else if (domain === 'Performance') await page.cdp('Performance.enable', {});
     };
     const op = __EGOMCP_OP;
     const args = __EGOMCP_ARGS || {};
@@ -75,8 +194,13 @@ const scriptTemplate = `// Fixed EgoLite MCP adapter template. Arguments arrive 
         data = { probe: true };
         break;
       case 'session_create': {
-        const task = await api('createTaskSpace')(args.space_name, args.profile ? { profile: args.profile } : undefined);
-        data = { space_id: (task && (task.spaceId ?? task.id)) ?? args.space_id ?? '' };
+        const opts = args.profile_id ? { profileId: args.profile_id } : undefined;
+        const task = await api('createTaskSpace')(args.space_name, opts);
+        data = {
+          space_id: (task && (task.spaceId ?? task.id ?? task.spaceID ?? task.space_id)) ?? args.space_id ?? '',
+          profile_id: (task && (task.profileId ?? task.profile_id)) ?? args.profile_id ?? '',
+          ownership: (task && task.ownership) || ''
+        };
         break;
       }
       case 'session_use': {
@@ -113,8 +237,7 @@ const scriptTemplate = `// Fixed EgoLite MCP adapter template. Arguments arrive 
       }
       default: {
         const task = await taskByName(args.space_name);
-        const pages = (task && typeof task.pages === 'function') ? task.pages() : [];
-        const page = pages[0];
+        const page = await activePage(task);
         if (!page) {
           const e = new Error('no active page in task space');
           e.code = 'upstream_error';
@@ -125,23 +248,43 @@ const scriptTemplate = `// Fixed EgoLite MCP adapter template. Arguments arrive 
             await page.goto(args.url);
             data = { url: args.url };
             break;
-          case 'page_info':
-            data = {
-              url: page.url ? page.url() : '',
-              title: page.title ? await page.title() : '',
-            };
+          case 'page_info': {
+            const info = { url: await pageUrl(page), title: '' };
+            if (typeof page.title === 'function') info.title = await page.title();
+            data = info;
             break;
+          }
           case 'tabs_list':
             data = await task.tabs();
             break;
-          case 'tab_new':
-            await page.goto(args.url || 'about:blank');
+          case 'tab_new': {
+            if (typeof task.newPage === 'function') await task.newPage(args.url || 'about:blank');
+            else if (typeof task.newTab === 'function') await task.newTab(args.url || 'about:blank');
+            else await page.goto(args.url || 'about:blank');
             data = {};
             break;
-          case 'tab_select':
-            await page.bringToFront();
-            data = {};
+          }
+          case 'tab_select': {
+            const tabs = (typeof task.tabs === 'function') ? await task.tabs() : [];
+            const tabId = String(args.tab_id);
+            const tab = (Array.isArray(tabs) ? tabs : []).find((t) => t && String(t.id ?? t.tabId ?? t.pageId ?? t.index ?? '') === tabId);
+            let selected = false;
+            if (tab) {
+              if (typeof tab.activate === 'function') { await tab.activate(); selected = true; }
+              else if (typeof tab.select === 'function') { await tab.select(); selected = true; }
+              else if (typeof tab.focus === 'function') { await tab.focus(); selected = true; }
+              else if (typeof task.selectPage === 'function') { await task.selectPage(tab); selected = true; }
+            }
+            if (!selected && typeof task.activateTab === 'function') { await task.activateTab(tabId); selected = true; }
+            if (!selected && typeof page.activate === 'function') { await page.activate(); selected = true; }
+            if (!selected) {
+              const e = new Error('this ego-browser runtime exposes no tab activation API');
+              e.code = 'unsupported_operation';
+              throw e;
+            }
+            data = { tab_id: args.tab_id, selected: true };
             break;
+          }
           case 'tab_close':
             await page.close();
             data = {};
@@ -149,14 +292,29 @@ const scriptTemplate = `// Fixed EgoLite MCP adapter template. Arguments arrive 
           case 'snapshot':
             data = await page.snapshot(args.scope ? { scope: args.scope, root: args.root } : {});
             break;
-          case 'click':
-            data = await page.click(args.selector || args.ref, { timeout: args.timeout_ms });
+          case 'click': {
+            const target = await resolveTarget(page, args);
+            data = await clickOn(page, target, args.timeout_ms);
             break;
-          case 'fill':
-            data = await page.fill(args.selector || args.ref, args.value, { submit: !!args.submit });
+          }
+          case 'fill': {
+            const target = await resolveTarget(page, args);
+            // Real runtime page.fill(selector, value) rejects unknown options such as submit.
+            await page.fill(target, args.value);
+            if (args.submit) {
+              if (typeof page.press === 'function') await page.press(target, 'Enter');
+              else if (page.keyboard && typeof page.keyboard.press === 'function') await page.keyboard.press('Enter');
+              else {
+                const e = new Error('submit is not supported by this ego-browser runtime');
+                e.code = 'unsupported_operation';
+                throw e;
+              }
+            }
+            data = { filled: true, submitted: !!args.submit };
             break;
+          }
           case 'wait_for': {
-            const timeout = args.timeout_ms || 30000;
+            const timeout = (typeof args.timeout_ms === 'number' && args.timeout_ms > 0) ? args.timeout_ms : 30000;
             if (args.selector) await page.waitForSelector(args.selector, { timeout });
             else if (args.text) await page.waitForFunction((t) => document.body && document.body.innerText.includes(t), args.text, { timeout });
             else if (args.url_contains) await page.waitForURL((u) => String(u).includes(args.url_contains), { timeout });
@@ -174,34 +332,54 @@ const scriptTemplate = `// Fixed EgoLite MCP adapter template. Arguments arrive 
             }, { mode: args.mode, selector: args.selector || '' });
             break;
           }
-          case 'screenshot':
-            data = await page.screenshot({ fullPage: !!args.full_page });
+          case 'screenshot': {
+            let shot;
+            if (args.selector || args.full_page) {
+              const o = {};
+              if (args.full_page) o.fullPage = true;
+              if (args.selector) o.selector = args.selector;
+              shot = await page.screenshot(o);
+            } else {
+              shot = await page.screenshot();
+            }
+            data = (typeof shot === 'string') ? { path: shot } : shot;
             break;
+          }
           case 'page_evaluate':
-            data = await page.evaluate(args.expression, { awaitPromise: !!args.await_promise });
+            // Real runtime rejects a second argument for string expressions.
+            data = await page.evaluate(args.expression);
             break;
           case 'cdp': {
             if (Array.isArray(args.steps)) {
               const results = [];
               for (const step of args.steps) {
                 const method = String(step.method || '');
+                if (step.enable) {
+                  await enableCdpDomain(page, String(step.enable));
+                  results.push({ ok: true, enabled: step.enable });
+                  continue;
+                }
+                if (Array.isArray(step.domains)) {
+                  for (const d of step.domains) await enableCdpDomain(page, String(d));
+                  results.push({ ok: true, enabled: step.domains });
+                  continue;
+                }
                 if (method.endsWith('.enable')) {
-                  await page.cdp(method, {});
+                  await enableCdpDomain(page, method.slice(0, -'.enable'.length));
                   results.push({ ok: true, method });
                   continue;
                 }
+                if (!method) {
+                  const e = new Error('cdp method must be a non-empty string');
+                  e.code = 'upstream_error';
+                  throw e;
+                }
                 const p = {};
-                if (step.selector) p.selector = step.selector;
-                if (typeof step.depth === 'number') p.depth = step.depth;
                 if (step.selector) {
-                  // Re-resolve the selector to a node id inside this same call
-                  // (node ids are not reusable across CLI calls).
-                  try {
-                    const doc = await page.cdp('DOM.getDocument', { depth: step.depth || 10, pierce: false });
-                    const rootId = doc && doc.root ? doc.root.nodeId : 1;
-                    const found = await page.cdp('DOM.querySelector', { nodeId: rootId, selector: step.selector });
-                    if (found && found.nodeId) { p.nodeId = found.nodeId; delete p.selector; }
-                  } catch (err) { /* runtime may natively accept selector */ }
+                  p.nodeId = await resolveCdpNodeId(page, step.selector, step.depth);
+                  if (typeof step.depth === 'number') p.depth = step.depth;
+                } else if (typeof step.depth === 'number') {
+                  p.depth = step.depth;
                 }
                 const out = await page.cdp(method, p);
                 results.push(Object.assign({ ok: true, method, selector: step.selector || null }, out || {}));
@@ -209,9 +387,7 @@ const scriptTemplate = `// Fixed EgoLite MCP adapter template. Arguments arrive 
               data = { steps: results };
             } else {
               const domains = Array.isArray(args.enable_domains) ? args.enable_domains : [];
-              if (domains.includes('DOM')) await page.cdp('DOM.enable');
-              if (domains.includes('CSS')) { await page.cdp('DOM.enable'); await page.cdp('CSS.enable'); }
-              if (domains.includes('Performance')) await page.cdp('Performance.enable');
+              for (const d of domains) await enableCdpDomain(page, String(d));
               data = await page.cdp(args.method, args.params || {});
             }
             break;
@@ -227,13 +403,26 @@ const scriptTemplate = `// Fixed EgoLite MCP adapter template. Arguments arrive 
             break;
           }
           case 'download': {
-            const dlPromise = page.waitForEvent('download', { timeout: args.timeout_ms || 120000 });
-            if (args.selector) await page.click(args.selector);
+            const timeoutMs = (typeof args.timeout_ms === 'number' && args.timeout_ms > 0) ? args.timeout_ms : 120000;
+            const dlPromise = page.waitForEvent('download', { timeout: timeoutMs });
+            if (args.selector || args.ref) {
+              const target = await resolveTarget(page, args);
+              await clickOn(page, target, args.timeout_ms);
+            } else if (args.url) {
+              try { await page.goto(args.url); } catch (e) {}
+            }
             const dl = await dlPromise;
-            if (args.save_to && typeof dl.saveAs === 'function') await dl.saveAs(args.save_to);
+            if (args.save_to) {
+              if (typeof dl.saveAs === 'function') await dl.saveAs(args.save_to);
+              else {
+                const e = new Error('runtime download does not support saveAs');
+                e.code = 'upstream_error';
+                throw e;
+              }
+            }
             data = {
               suggested_name: dl.suggestedFilename ? dl.suggestedFilename() : '',
-              source_path: dl.path ? await dl.path() : '',
+              source_path: dl.path ? await dl.path() : ''
             };
             break;
           }

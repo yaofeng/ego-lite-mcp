@@ -36,6 +36,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -238,9 +239,37 @@ func fakeProfilesData() json.RawMessage {
 	}
 	profiles := make([]map[string]any, 0, len(names))
 	for i, n := range names {
-		profiles = append(profiles, map[string]any{"name": n, "is_default": i == 0})
+		profiles = append(profiles, map[string]any{"id": n, "name": n, "isDefault": i == 0})
 	}
 	b, _ := json.Marshal(map[string]any{"profiles": profiles})
+	return b
+}
+
+// fakeHandleDownload emulates a runtime download: write the payload into the
+// adapter-provided save_to staging path and return the suggested filename.
+func fakeHandleDownload(rawArgs json.RawMessage) json.RawMessage {
+	var args struct {
+		SaveTo string `json:"save_to"`
+	}
+	_ = json.Unmarshal(rawArgs, &args)
+	if args.SaveTo == "" {
+		return nil
+	}
+	content := os.Getenv("FAKEGO_DOWNLOAD_CONTENT")
+	if content == "" {
+		content = "egomcp-fake-download\n"
+	}
+	if err := os.MkdirAll(filepath.Dir(args.SaveTo), 0o700); err != nil {
+		return nil
+	}
+	if err := os.WriteFile(args.SaveTo, []byte(content), 0o600); err != nil {
+		return nil
+	}
+	name := strings.TrimSpace(os.Getenv("FAKEGO_DOWNLOAD_NAME"))
+	if name == "" {
+		name = "fake-download.txt"
+	}
+	b, _ := json.Marshal(map[string]any{"suggested_name": name})
 	return b
 }
 
@@ -314,6 +343,12 @@ func main() {
 		}
 		if data == nil && sc.Op == "profiles" {
 			data = fakeProfilesData()
+		}
+		if data == nil && sc.Op == "screenshot" {
+			data = json.RawMessage(`{"data_base64":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="}`)
+		}
+		if data == nil && sc.Op == "download" {
+			data = fakeHandleDownload(sc.Args)
 		}
 		emitResult(sc.Marker, resultEnvelope{OK: true, Op: sc.Op, Args: sc.Args, Data: data})
 	case "ownership_user":

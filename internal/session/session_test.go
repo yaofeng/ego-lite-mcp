@@ -31,6 +31,7 @@ type stubEgo struct {
 	takeoverErr   *ego.OpError
 	ownership     string // default "agent"
 	finishCount   int32
+	profilesData  json.RawMessage
 }
 
 func (s *stubEgo) RunOp(ctx context.Context, op string, args map[string]any, timeout time.Duration, env []string) (ego.OpResult, *ego.OpError) {
@@ -52,6 +53,9 @@ func (s *stubEgo) RunOp(ctx context.Context, op string, args map[string]any, tim
 	}
 	switch op {
 	case "profiles":
+		if len(s.profilesData) > 0 {
+			return ego.OpResult{Data: s.profilesData}, nil
+		}
 		return ego.OpResult{Data: json.RawMessage(`{"profiles":[{"name":"Default","is_default":true},{"name":"ProfileB","is_default":false}]}`)}, nil
 	case "session_create":
 		return ego.OpResult{Data: json.RawMessage(`{"space_id":"space_from_runtime"}`)}, nil
@@ -208,7 +212,7 @@ func TestSessionLifecycleAndIsolation(t *testing.T) {
 	if _, terr := env.mgr.Create(ctx, env.keyID, env.keyName, env.perm); terr == nil || terr.Code != "session_limit_reached" {
 		t.Errorf("5th session err = %v, want session_limit_reached", terr)
 	}
-	if call, ok := env.ego.lastCall("session_create"); !ok || call.Args["space_name"] != sessions[len(sessions)-1].SpaceName || call.Args["profile"] != "Default" {
+	if call, ok := env.ego.lastCall("session_create"); !ok || call.Args["space_name"] != sessions[len(sessions)-1].SpaceName || call.Args["profile_id"] != "Default" {
 		t.Errorf("session_create call = %+v", call)
 	}
 
@@ -647,4 +651,122 @@ func TestOnlyDecideApprovalCallsTakeOver(t *testing.T) {
 	if len(hits) != 1 || !strings.HasSuffix(hits[0], "internal/session/approvals.go") {
 		t.Errorf("TakeOverTaskSpace call sites = %v, want only internal/session/approvals.go", hits)
 	}
+}
+
+func TestParseProfilesAndResolve(t *testing.T) {
+	realShape := json.RawMessage(`{"profiles":[{"id":"Default","name":"Desk User","isDefault":true},{"id":"Work","name":"Work","isDefault":false}]}`)
+	profiles, err := ParseProfiles(realShape)
+	if err != nil {
+		t.Fatalf("ParseProfiles: %v", err)
+	}
+	if len(profiles) != 2 || profiles[0].ID != "Default" || profiles[0].Name != "Desk User" || !profiles[0].IsDefault || profiles[1].ID != "Work" || profiles[1].IsDefault {
+		t.Errorf("profiles = %+v", profiles)
+	}
+	if id, migrated, amb := ResolveProfile(profiles, "Default"); id != "Default" || migrated || amb {
+		t.Errorf("resolve id = %q %v %v", id, migrated, amb)
+	}
+	if id, migrated, amb := ResolveProfile(profiles, "Desk User"); id != "Default" || !migrated || amb {
+		t.Errorf("resolve unique display name = %q %v %v", id, migrated, amb)
+	}
+	if id, _, amb := ResolveProfile(profiles, "Missing"); id != "" || amb {
+		t.Errorf("resolve missing = %q amb=%v", id, amb)
+	}
+	ambProfiles := []Profile{{ID: "P1", Name: "Same", IsDefault: true}, {ID: "P2", Name: "Same"}}
+	if id, migrated, amb := ResolveProfile(ambProfiles, "Same"); id != "" || migrated || !amb {
+		t.Errorf("resolve ambiguous = %q %v %v", id, migrated, amb)
+	}
+	for _, raw := range []string{
+		`{"profiles":["A","B"]}`,
+		`[{"id":"A","name":"Alpha","is_default":true}]`,
+		`["Solo"]`,
+	} {
+		if _, err := ParseProfiles(json.RawMessage(raw)); err != nil {
+			t.Errorf("ParseProfiles(%s) failed: %v", raw, err)
+		}
+	}
+}
+
+func TestProfileResolutionAndMigration(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+	env.ego.profilesData = json.RawMessage(`{"profiles":[{"id":"Default","name":"Desk User","isDefault":true},{"id":"Work","name":"Work","isDefault":false}]}`)
+
+	// Direct runtime ID binding works and passes profile_id (not display name).
+	s1, terr := env.mgr.Create(ctx, env.keyID, env.keyName, env.perm)
+	if terr != nil {
+		t.Fatalf("Create with Default id: %v", terr)
+	}
+	call, _ := env.ego.lastCall("session_create")
+	if call.Args["profile_id"] != "Default" {
+		t.Errorf("session_create profile_id = %v, want Default", call.Args["profile_id"])
+	}
+	if _, hasProfileKey := call.Args["profile"]; hasProfileKey {
+		t.Errorf("session_create must not send legacy profile option: %v", call.Args)
+	}
+	if s1.Profile != "Default" {
+		t.Errorf("session profile = %q", s1.Profile)
+	}
+
+	// Legacy display-name binding that maps uniquely is migrated to the
+	// runtime profile id (and audited).
+	legacyID, _, _, _ := auth.NewToken()
+	scopes, adv, domains, _ := policy.MarshalPermission(policy.Permission{Scopes: policy.StandardScopes(), Profile: "Desk User"})
+	if err := env.st.CreateKey(store.Key{ID: legacyID, Name: "legacy", SecretHash: []byte{1}, Profile: "Desk User",
+		ScopesJSON: scopes, AdvancedJSON: adv, AllowedDomainsJSON: domains, CreatedAt: env.now, UpdatedAt: env.now}); err != nil {
+		t.Fatal(err)
+	}
+	legacyPerm := policy.Permission{Scopes: policy.StandardScopes(), Profile: "Desk User"}
+	s2, terr := env.mgr.Create(ctx, legacyID, "legacy", legacyPerm)
+	if terr != nil {
+		t.Fatalf("Create with unique legacy display name: %v", terr)
+	}
+	if s2.Profile != "Default" {
+		t.Errorf("legacy session profile = %q, want Default after migration", s2.Profile)
+	}
+	k, _ := env.st.GetKey(legacyID)
+	if k.Profile != "Default" {
+		t.Errorf("legacy key not migrated: %q", k.Profile)
+	}
+	params, auditKeyID := env.migratedAudit(t)
+	if !strings.Contains(params, "Desk User") || !strings.Contains(params, "Default") || auditKeyID != legacyID {
+		t.Errorf("missing/invalid key.profile_migrated audit: key=%q params=%q", auditKeyID, params)
+	}
+	call2, _ := env.ego.lastCall("session_create")
+	if call2.Args["profile_id"] != "Default" {
+		t.Errorf("migrated session_create profile_id = %v", call2.Args["profile_id"])
+	}
+
+	// Ambiguous display name is NOT migrated and is rejected explicitly.
+	env.ego.profilesData = json.RawMessage(`{"profiles":[{"id":"P1","name":"Same","isDefault":true},{"id":"P2","name":"Same","isDefault":false}]}`)
+	ambID, _, _, _ := auth.NewToken()
+	scopesA, advA, domainsA, _ := policy.MarshalPermission(policy.Permission{Scopes: policy.StandardScopes(), Profile: "Same"})
+	_ = env.st.CreateKey(store.Key{ID: ambID, Name: "amb", SecretHash: []byte{1}, Profile: "Same",
+		ScopesJSON: scopesA, AdvancedJSON: advA, AllowedDomainsJSON: domainsA, CreatedAt: env.now, UpdatedAt: env.now})
+	createsBefore := env.ego.callCount("session_create")
+	_, terr = env.mgr.Create(ctx, ambID, "amb", policy.Permission{Scopes: policy.StandardScopes(), Profile: "Same"})
+	if terr == nil || terr.Code != "profile_ambiguous" {
+		t.Errorf("ambiguous binding err = %v, want profile_ambiguous", terr)
+	}
+	if env.ego.callCount("session_create") != createsBefore {
+		t.Errorf("ambiguous binding must not call runtime session_create")
+	}
+	kAmb, _ := env.st.GetKey(ambID)
+	if kAmb.Profile != "Same" {
+		t.Errorf("ambiguous binding was migrated to %q", kAmb.Profile)
+	}
+
+	// Missing profile is rejected.
+	_, terr = env.mgr.Create(ctx, legacyID, "legacy", policy.Permission{Scopes: policy.StandardScopes(), Profile: "Missing"})
+	if terr == nil || terr.Code != "profile_not_found" {
+		t.Errorf("missing binding err = %v, want profile_not_found", terr)
+	}
+}
+
+func (e *testEnv) migratedAudit(t *testing.T) (string, string) {
+	t.Helper()
+	page, err := e.rec.Query(store.AuditFilter{Tool: "key.profile_migrated", Limit: 10})
+	if err != nil || len(page.Items) == 0 {
+		return "", ""
+	}
+	return page.Items[0].ParamsRedacted, page.Items[0].KeyID
 }

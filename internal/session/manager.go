@@ -382,21 +382,33 @@ func (m *Manager) Create(ctx context.Context, keyID, keyName string, perm policy
 		return store.Session{}, policy.ToolErr("session_limit_reached", "browser session limit reached")
 	}
 	// Verify the key's Profile binding against the live runtime profile list
-	// before creating any task space. A stale/invalid binding is rejected
-	// explicitly and no runtime session is created.
+	// before creating any task space. Runtime IDs (e.g. "Default") are the
+	// binding identity; a legacy display-name binding is migrated only when it
+	// maps uniquely to one runtime profile. Ambiguous/stale bindings are
+	// rejected explicitly and no runtime session is created.
 	profiles, terr := m.Profiles(ctx)
 	if terr != nil {
 		return store.Session{}, terr
 	}
-	profileOK := false
-	for _, name := range profiles {
-		if name == perm.Profile {
-			profileOK = true
-			break
-		}
+	resolvedProfile, migrated, ambiguous := ResolveProfile(profiles, perm.Profile)
+	if ambiguous {
+		return store.Session{}, policy.ToolErr("profile_ambiguous", fmt.Sprintf("profile binding %q matches multiple runtime profiles; update the key binding explicitly", perm.Profile))
 	}
-	if !profileOK {
+	if resolvedProfile == "" {
 		return store.Session{}, policy.ToolErr("profile_not_found", fmt.Sprintf("profile %q is not available in the ego-lite runtime", perm.Profile))
+	}
+	if migrated {
+		// Persist the uniquely verified migration (display name -> runtime id).
+		if k, err := m.st.GetKey(keyID); err == nil && k.Profile != resolvedProfile {
+			before := k.Profile
+			k.Profile = resolvedProfile
+			k.UpdatedAt = m.now()
+			if err := m.st.UpdateKey(k); err == nil && m.audit != nil {
+				_ = m.audit.RecordEvent("key.profile_migrated", keyID, k.Name, "allow", "",
+					fmt.Sprintf(`{"actor":"local_user","before":%q,"after":%q}`, before, resolvedProfile))
+			}
+		}
+		perm.Profile = resolvedProfile
 	}
 	sid := newID("sess_")
 	spaceName := "egomcp-" + sid
@@ -411,7 +423,7 @@ func (m *Manager) Create(ctx context.Context, keyID, keyName string, perm policy
 	res, opErr := m.ego.RunOp(ctx, "session_create", map[string]any{
 		"space_name": spaceName,
 		"space_id":   sid,
-		"profile":    perm.Profile,
+		"profile_id": perm.Profile,
 	}, m.egoTimeout, nil)
 	if opErr != nil {
 		sess.State = StateClosed
@@ -493,69 +505,25 @@ func (m *Manager) RevokeKeySessions(ctx context.Context, keyID string) {
 	}
 }
 
-// ParseProfileNames extracts profile names from the runtime "profiles" op
-// payload. Accepted shapes: {"profiles":[{"name":"Default"}]},
-// {"profiles":["Default"]}, [{"name":"Default"}], ["Default"].
-func ParseProfileNames(data json.RawMessage) ([]string, error) {
-	if len(strings.TrimSpace(string(data))) == 0 {
-		return nil, errors.New("empty profiles payload")
-	}
-	var rawList []json.RawMessage
-	var wrapped struct {
-		Profiles []json.RawMessage `json:"profiles"`
-	}
-	if err := json.Unmarshal(data, &wrapped); err == nil && wrapped.Profiles != nil {
-		rawList = wrapped.Profiles
-	} else if err := json.Unmarshal(data, &rawList); err != nil {
-		return nil, errors.New("profiles payload must contain a profiles array")
-	}
-	names := make([]string, 0, len(rawList))
-	for _, item := range rawList {
-		var s string
-		if err := json.Unmarshal(item, &s); err == nil {
-			if strings.TrimSpace(s) != "" {
-				names = append(names, s)
-			}
-			continue
-		}
-		var obj struct {
-			Name string `json:"name"`
-			ID   string `json:"id"`
-		}
-		if err := json.Unmarshal(item, &obj); err == nil {
-			n := obj.Name
-			if n == "" {
-				n = obj.ID
-			}
-			if n != "" {
-				names = append(names, n)
-				continue
-			}
-		}
-		return nil, errors.New("profile entry has no name")
-	}
-	return names, nil
-}
-
 // Profiles reads the live profile list from the ego-lite runtime (no cache).
-func (m *Manager) Profiles(ctx context.Context) ([]string, *policy.ToolError) {
+func (m *Manager) Profiles(ctx context.Context) ([]Profile, *policy.ToolError) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	res, opErr := m.ego.RunOp(cctx, "profiles", map[string]any{}, 5*time.Second, nil)
+	res, opErr := m.ego.RunOp(cctx, "profiles", map[string]any{}, 15*time.Second, nil)
 	if opErr != nil {
 		return nil, MapUpstreamError(opErr)
 	}
 	if res.HandedOff() {
 		return nil, policy.ToolErr("session_handed_off", "control of this task space is with the user")
 	}
-	names, err := ParseProfileNames(res.Data)
+	profiles, err := ParseProfiles(res.Data)
 	if err != nil {
 		return nil, policy.ToolErr("upstream_protocol_error", "runtime profiles payload invalid: "+err.Error())
 	}
-	return names, nil
+	return profiles, nil
 }
 
 func containsFold(s, sub string) bool {

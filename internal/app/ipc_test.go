@@ -36,6 +36,7 @@ type stubEgo struct {
 	blockOp       string
 	entered       chan struct{}
 	profiles      []string
+	profilesData  json.RawMessage
 	handler       func(op string, args map[string]any) (ego.OpResult, *ego.OpError, bool)
 }
 
@@ -48,6 +49,7 @@ func (s *stubEgo) RunOp(ctx context.Context, op string, args map[string]any, tim
 	entered := s.entered
 	handler := s.handler
 	profiles := append([]string(nil), s.profiles...)
+	profilesData := s.profilesData
 	s.mu.Unlock()
 	if op == "finish" {
 		atomic.AddInt32(&s.finishCount, 1)
@@ -72,15 +74,20 @@ func (s *stubEgo) RunOp(ctx context.Context, op string, args map[string]any, tim
 	}
 	switch op {
 	case "profiles":
+		if len(profilesData) > 0 {
+			return ego.OpResult{Data: profilesData}, nil
+		}
 		if profiles == nil {
 			profiles = []string{"Default"}
 		}
 		list := make([]map[string]any, 0, len(profiles))
-		for _, n := range profiles {
-			list = append(list, map[string]any{"name": n, "is_default": n == "Default"})
+		for i, n := range profiles {
+			list = append(list, map[string]any{"id": n, "name": n, "isDefault": i == 0})
 		}
 		b, _ := json.Marshal(map[string]any{"profiles": list})
 		return ego.OpResult{Data: b}, nil
+	case "screenshot":
+		return ego.OpResult{Data: json.RawMessage(`{"data_base64":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="}`)}, nil
 	case "session_create":
 		return ego.OpResult{Data: json.RawMessage(`{"space_id":"space_1"}`)}, nil
 	case "ownership":
@@ -104,6 +111,13 @@ func (s *stubEgo) TakeOverTaskSpace(ctx context.Context, spaceName string, timeo
 func (s *stubEgo) setProfiles(names ...string) {
 	s.mu.Lock()
 	s.profiles = names
+	s.profilesData = nil
+	s.mu.Unlock()
+}
+
+func (s *stubEgo) setProfilesData(raw string) {
+	s.mu.Lock()
+	s.profilesData = json.RawMessage(raw)
 	s.mu.Unlock()
 }
 
