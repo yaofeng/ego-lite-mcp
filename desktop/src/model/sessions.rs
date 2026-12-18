@@ -42,13 +42,46 @@ pub struct SessionRecord {
     pub closed_at: Option<String>,
 }
 
+/// List-row highlight label shown for sessions that are waiting for the user.
+pub const WAITING_HIGHLIGHT_LABEL: &str = "等待用户授权（高亮）";
+/// Detail notice shown for sessions that are actively waiting for the user.
+pub const WAITING_DETAIL_NOTICE: &str =
+    "此会话正在等待用户授权恢复（waiting_user）；Agent 调用被阻断，必须由用户显式批准。";
+
 impl SessionRecord {
+    /// Terminal session state (`closed` / `revoked`) always wins over stale
+    /// `ownership` values. The real browser ownership value is preserved in
+    /// `ownership` for audit/display, but it must not make a terminal session
+    /// look like it is waiting for user authorization.
     pub fn is_waiting_user(&self) -> bool {
+        if self.is_terminal() {
+            return false;
+        }
         self.state == "waiting_user" || self.ownership == "agentDelegatedToUser"
     }
 
     pub fn is_terminal(&self) -> bool {
-        self.state == "closed" || self.state == "revoked"
+        matches!(self.state.as_str(), "closed" | "revoked")
+    }
+
+    /// Unified list indicator: Some("等待用户授权（高亮）") only when the
+    /// session is actually waiting for the user; None for closed/revoked even
+    /// if the preserved ownership field says `agentDelegatedToUser`.
+    pub fn waiting_indicator(&self) -> Option<&'static str> {
+        if self.is_waiting_user() {
+            Some(WAITING_HIGHLIGHT_LABEL)
+        } else {
+            None
+        }
+    }
+
+    /// Unified detail notice; None for terminal sessions.
+    pub fn waiting_detail_notice(&self) -> Option<&'static str> {
+        if self.is_waiting_user() {
+            Some(WAITING_DETAIL_NOTICE)
+        } else {
+            None
+        }
     }
 
     pub fn state_label(&self) -> &str {
@@ -517,4 +550,91 @@ mod tests {
         state.apply_close_result(&json!({"session": {"id": "s1", "state": "closed"}})).unwrap();
         assert_eq!(state.selected_session.as_ref().unwrap().state, "closed");
     }
+
+    #[test]
+    fn test_terminal_states_override_stale_ownership_for_waiting_display() {
+        let mk = |state: &str, ownership: &str| SessionRecord {
+            id: "s1".into(),
+            state: state.into(),
+            ownership: ownership.into(),
+            ..SessionRecord::default()
+        };
+
+        // closed + stale user-ownership record: terminal wins, ownership kept.
+        let closed = mk("closed", "agentDelegatedToUser");
+        assert!(!closed.is_waiting_user());
+        assert!(closed.is_terminal());
+        assert_eq!(closed.ownership, "agentDelegatedToUser");
+        assert_eq!(closed.waiting_indicator(), None);
+        assert_eq!(closed.waiting_detail_notice(), None);
+
+        // revoked + stale user-ownership record: terminal wins, ownership kept.
+        let revoked = mk("revoked", "agentDelegatedToUser");
+        assert!(!revoked.is_waiting_user());
+        assert!(revoked.is_terminal());
+        assert_eq!(revoked.ownership, "agentDelegatedToUser");
+        assert_eq!(revoked.waiting_indicator(), None);
+        assert_eq!(revoked.waiting_detail_notice(), None);
+
+        // closed with agent ownership is obviously not waiting.
+        assert!(!mk("closed", "agent").is_waiting_user());
+
+        // waiting_user still highlights/notices with either ownership value
+        // (and with the stale ownership record preserved).
+        for ownership in ["agentDelegatedToUser", "agent", ""] {
+            let waiting = mk("waiting_user", ownership);
+            assert!(waiting.is_waiting_user(), "ownership={ownership}");
+            assert_eq!(waiting.waiting_indicator(), Some(WAITING_HIGHLIGHT_LABEL));
+            assert_eq!(waiting.waiting_detail_notice(), Some(WAITING_DETAIL_NOTICE));
+            assert_eq!(waiting.ownership, ownership, "ownership record preserved");
+        }
+        // Non-terminal stale user ownership still counts as handed off.
+        assert!(mk("active", "agentDelegatedToUser").is_waiting_user());
+
+        // Unified state lists (used by list + detail panels) agree.
+        let mut state = SessionsState::new();
+        state
+            .apply_sessions_list(&json!({"sessions": [
+                {"id": "c", "state": "closed", "ownership": "agentDelegatedToUser"},
+                {"id": "r", "state": "revoked", "ownership": "agentDelegatedToUser"},
+                {"id": "w", "state": "waiting_user", "ownership": "agentDelegatedToUser"}
+            ]}))
+            .expect("sessions list");
+        let waiting_ids: Vec<&str> = state
+            .waiting_user_sessions()
+            .iter()
+            .map(|s| s.id.as_str())
+            .collect();
+        assert_eq!(waiting_ids, vec!["w"]);
+        let closed = state.sessions.iter().find(|s| s.id == "c").unwrap();
+        assert_eq!(closed.ownership, "agentDelegatedToUser");
+        assert_eq!(closed.waiting_indicator(), None);
+        let revoked = state.sessions.iter().find(|s| s.id == "r").unwrap();
+        assert_eq!(revoked.ownership, "agentDelegatedToUser");
+        assert_eq!(revoked.waiting_detail_notice(), None);
+        let waiting = state.sessions.iter().find(|s| s.id == "w").unwrap();
+        assert_eq!(waiting.waiting_indicator(), Some(WAITING_HIGHLIGHT_LABEL));
+        assert_eq!(waiting.waiting_detail_notice(), Some(WAITING_DETAIL_NOTICE));
+
+        // Detail path preserves ownership and hides the waiting notice for a
+        // terminal session even when the list carried stale ownership.
+        state
+            .apply_session_detail(&json!({"session": {
+                "id": "c2", "state": "closed", "ownership": "agentDelegatedToUser"
+            }}))
+            .expect("detail closed");
+        let detail = state.selected_session.as_ref().unwrap();
+        assert_eq!(detail.ownership, "agentDelegatedToUser");
+        assert_eq!(detail.waiting_detail_notice(), None);
+        assert_eq!(detail.waiting_indicator(), None);
+        state
+            .apply_session_detail(&json!({"session": {
+                "id": "w2", "state": "waiting_user", "ownership": "agentDelegatedToUser"
+            }}))
+            .expect("detail waiting");
+        let detail = state.selected_session.as_ref().unwrap();
+        assert_eq!(detail.waiting_detail_notice(), Some(WAITING_DETAIL_NOTICE));
+        assert_eq!(detail.waiting_indicator(), Some(WAITING_HIGHLIGHT_LABEL));
+    }
+
 }

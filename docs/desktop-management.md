@@ -135,3 +135,16 @@ EGOMCP_EGO_BROWSER_PATH="$PWD/bin/fakeego" \
   - Rust 模型单测 `test_feedback_survives_background_refresh_and_late_responses`（恢复/关闭/授权反馈不被后台刷新覆盖；新 User 响应先到、旧 User 成功/错误迟到回退被拒；本地校验失败后旧响应被拒；概览刷新/暂停/设置保存反馈保留；后台错误不覆盖用户反馈）、`test_background_specs_for_events_and_remote_close_sync`（事件→后台刷新映射及远程关闭同步列表/详情/审批/对话框）、`test_one_time_secret_survives_late_response_after_background_keys_refresh`。
   - Go `TestLifecycleEventsEmittedAndPendingApprovalCanceledOnClose`：覆盖 MCP 与 IPC 两类关闭、审批取消、授权/拒绝事件。
   - 真实 Go sidecar 集成测试 `four_workspaces_drive_real_go_sidecar` 新增真实 MCP→桌面联动段：MCP `session_create`/`handoff`/`resume_request`/`session_close` 产生的事件经 `background_specs_for_event` + 真实 IPC 刷新后，自动同步会话列表、选中详情、待审批（关闭后清空且审批 `canceled`）与打开的审批确认框，同时断言最近的用户操作反馈（`已加载会话详情`/`已授权恢复…`/`已关闭会话…`）保持显示。
+
+
+## 7. G2 定向修复：等待授权判定（会话终态优先）
+
+针对 Intel Mac 复测中 `closed` / `revoked` 会话仍显示等待授权高亮与说明的问题：
+
+- **统一判定**：`SessionRecord::is_waiting_user()` 先检查终态（`closed` / `revoked`），终态直接返回 `false`；非终态才按 `state == waiting_user` 或 `ownership == agentDelegatedToUser` 判定。
+- **列表与详情共用展示辅助**：新增 `waiting_indicator()`（列表行高亮标签）与 `waiting_detail_notice()`（详情说明框文案），`views/sessions.rs` 列表行与详情均改用这两个方法；`closed` / `revoked` 即使仍保留旧 `ownership=agentDelegatedToUser`，高亮（橙色背景/边框）、“等待用户授权（高亮）”标签和详情说明框均清除。
+- **保留真实控制权记录**：Go 关闭（MCP `Lease.Close` / IPC `CloseSession`）与撤销 Key（`RevokeKeySessions`）保持原 `ownership` 字段不变（如 `agentDelegatedToUser`）；桌面 `SessionRecord.ownership` 原样展示在列表/详情元数据中，仅不参与终态会话的等待授权展示判定。
+- **测试**：
+  - Rust `test_terminal_states_override_stale_ownership_for_waiting_display`：覆盖 `closed`/`revoked` + `agentDelegatedToUser` 清除 indicator/notice、保留 ownership；`waiting_user`（含不同 ownership）仍显示高亮与说明；`waiting_user_sessions()` 列表过滤一致；详情路径同样生效。
+  - Go `TestLifecycleEventsEmittedAndPendingApprovalCanceledOnClose` 增补断言：MCP 关闭、IPC 关闭与 Key 撤销后 `ownership` 保持 `agentDelegatedToUser`，同时发出 `state=closed/revoked` 事件并取消待审批。
+  - 真实 sidecar 集成测试远程 MCP `session_close` 段断言：列表与详情 `state=closed` 且 `ownership=agentDelegatedToUser` 保留、`is_waiting_user()==false`、列表高亮与详情说明清除、`waiting_user_sessions()` 为空。

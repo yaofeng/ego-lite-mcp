@@ -857,6 +857,11 @@ func TestLifecycleEventsEmittedAndPendingApprovalCanceledOnClose(t *testing.T) {
 	if evs := find("session.updated", "id", s1.ID); len(evs) != 1 || evs[0].data["state"] != StateClosed {
 		t.Errorf("close events = %+v", evs)
 	}
+	// Closing preserves the real browser ownership record (stale user ownership
+	// stays in the stored row; display logic gives terminal state priority).
+	if s1After, _ := env.st.GetSession(s1.ID); s1After.State != StateClosed || s1After.Ownership != "agentDelegatedToUser" {
+		t.Errorf("closed session should keep ownership record: %+v", s1After)
+	}
 	events = nil
 
 	// IPC-style CloseSession cancels pending approvals and emits events too.
@@ -883,6 +888,9 @@ func TestLifecycleEventsEmittedAndPendingApprovalCanceledOnClose(t *testing.T) {
 	if evs := find("session.updated", "id", s2.ID); len(evs) != 1 || evs[0].data["state"] != StateClosed {
 		t.Errorf("IPC close session events = %+v", evs)
 	}
+	if s2After, _ := env.st.GetSession(s2.ID); s2After.State != StateClosed || s2After.Ownership != "agentDelegatedToUser" {
+		t.Errorf("IPC closed session should keep ownership record: %+v", s2After)
+	}
 	events = nil
 
 	// approve/reject decisions emit approval.decided (+ session.updated on approve).
@@ -908,5 +916,33 @@ func TestLifecycleEventsEmittedAndPendingApprovalCanceledOnClose(t *testing.T) {
 	}
 	if evs := find("session.updated", "id", s3.ID); len(evs) != 1 || evs[0].data["state"] != StateActive {
 		t.Errorf("approve session events = %+v", evs)
+	}
+
+	// Key revocation on a waiting_user session marks it revoked, cancels its
+	// pending approval and preserves the browser ownership record.
+	s4, terr := env.mgr.Create(ctx, env.keyID, env.keyName, env.perm)
+	if terr != nil {
+		t.Fatal(terr)
+	}
+	lease, _ = env.mgr.Acquire(ctx, env.keyID, s4.ID)
+	_ = lease.Handoff(ctx, "user")
+	lease.Release()
+	lease, _ = env.mgr.Acquire(ctx, env.keyID, s4.ID)
+	appr4, terr := lease.RequestResume(ctx, "revoke")
+	if terr != nil {
+		t.Fatal(terr)
+	}
+	lease.Release()
+	events = nil
+	env.mgr.RevokeKeySessions(ctx, env.keyID)
+	s4After, _ := env.st.GetSession(s4.ID)
+	if s4After.State != StateRevoked || s4After.Ownership != "agentDelegatedToUser" {
+		t.Errorf("revoked session should keep ownership record: %+v", s4After)
+	}
+	if evs := find("session.updated", "id", s4.ID); len(evs) != 1 || evs[0].data["state"] != StateRevoked {
+		t.Errorf("revoke session events = %+v", evs)
+	}
+	if evs := find("approval.updated", "id", appr4.ID); len(evs) != 1 || evs[0].data["status"] != "canceled" {
+		t.Errorf("revoke approval events = %+v", evs)
 	}
 }

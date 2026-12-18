@@ -537,15 +537,50 @@ fn four_workspaces_drive_real_go_sidecar() {
     assert_eq!(remote_close["state"], "closed");
     let ev = drain_events(&ts, &mut model, &sidecar);
     assert!(ev.iter().any(|n| n == "session.updated"), "{ev:?}");
+    let s2rec = model
+        .sessions
+        .sessions
+        .iter()
+        .find(|s| s.id == sid2)
+        .expect("second session in list");
     assert_eq!(
-        model.sessions.sessions.iter().find(|s| s.id == sid2).unwrap().state,
-        "closed",
+        s2rec.state, "closed",
         "remote MCP close must auto-sync desktop session list"
     );
     assert_eq!(
-        model.sessions.selected_session.as_ref().map(|s| s.state.as_str()),
-        Some("closed"),
+        s2rec.ownership, "agentDelegatedToUser",
+        "closing must preserve the real browser ownership record"
+    );
+    assert!(
+        !s2rec.is_waiting_user(),
+        "closed session with stale user ownership must not be treated as waiting_user"
+    );
+    assert_eq!(s2rec.waiting_indicator(), None, "closed row highlight must be cleared");
+    let s2detail = model
+        .sessions
+        .selected_session
+        .as_ref()
+        .expect("second session selected");
+    assert_eq!(
+        s2detail.state, "closed",
         "remote MCP close must auto-sync selected session detail"
+    );
+    assert_eq!(
+        s2detail.ownership, "agentDelegatedToUser",
+        "detail keeps the real browser ownership record"
+    );
+    assert!(
+        !s2detail.is_waiting_user(),
+        "closed detail with stale user ownership must not be treated as waiting_user"
+    );
+    assert_eq!(
+        s2detail.waiting_detail_notice(),
+        None,
+        "closed detail waiting explanation must be cleared"
+    );
+    assert!(
+        model.sessions.waiting_user_sessions().is_empty(),
+        "no session should be considered waiting after both sessions are closed"
     );
     assert!(
         model.sessions.pending_approvals().is_empty(),

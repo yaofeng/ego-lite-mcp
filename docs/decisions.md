@@ -86,3 +86,8 @@ Athena 要求在当前 M0 测试夹具中加入两类场景，并据此约束 Ta
 - **反馈与状态分离**：请求区分 User/Background 并带单调 seq；Background 只静默更新状态，恢复反馈字段；User 反馈按 `last_feedback_seq` 只接受不早于已应用反馈的结果；状态按域 `domain_seq` 忽略迟到旧响应；一次性 secret 等关键用户副作用在迟到响应中仍保留。
 - **事件驱动的跨入口同步**：Go 会话管理器在所有入口（MCP 工具、IPC）统一发出会话/审批事件；关闭/撤销取消待处理审批；桌面按统一事件映射进行后台刷新（含选中会话详情与审计），远程 MCP 关闭后列表/详情/待审批/确认框自动同步。
 - **回归方式**：模型级乱序/后台刷新测试 + Go 事件单测 + 真实 Go sidecar/MCP 到桌面事件映射集成测试。
+
+
+## G2 定向修复决策（2026-12-19）
+
+- **终态优先的等待授权展示**：列表与详情统一调用 `SessionRecord::is_waiting_user()`（终态 `closed`/`revoked` 直接 false）及 `waiting_indicator()/waiting_detail_notice()`；Go 与桌面均保留真实 `ownership` 历史记录，不再用其把终态会话显示为等待用户。

@@ -19,7 +19,8 @@ pub use keys::{
     KeysState, OneTimeSecret, ProfileInfo,
 };
 pub use sessions::{
-    ApprovalDialog, ApprovalRecord, SessionRecord, SessionsState, parse_rfc3339_utc,
+    ApprovalDialog, ApprovalRecord, SessionRecord, SessionsState, WAITING_DETAIL_NOTICE,
+    WAITING_HIGHLIGHT_LABEL, parse_rfc3339_utc,
 };
 pub use settings::{
     NETWORK_MODES, NetworkRisk, RiskLevel, Settings, SettingsForm, SettingsState,

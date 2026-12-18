@@ -134,11 +134,11 @@ pub(crate) fn render(_view: &AppView, model: &AppModel, cx: &mut Context<AppView
                                 .on_click(cx.listener(move |view, _, _, cx| view.session_open(cx, &sid)))
                                 .child(format!("{} · {}", sess.id, sess.state_label())),
                         )
-                        .child(div().text_color(rgb(state_color(&sess.state))).child(if waiting {
-                            "等待用户授权（高亮）"
-                        } else {
-                            ""
-                        }))
+                        .child(
+                            div()
+                                .text_color(rgb(state_color(&sess.state)))
+                                .child(sess.waiting_indicator().unwrap_or("")),
+                        )
                         .child(muted(format!(
                             "profile={} ownership={} fresh_read={}",
                             sess.profile, sess.ownership, sess.fresh_read_required
@@ -203,8 +203,8 @@ pub(crate) fn render(_view: &AppView, model: &AppModel, cx: &mut Context<AppView
                 detail.updated_at,
                 detail.closed_at.as_deref().unwrap_or("-")
             )));
-        if detail.is_waiting_user() {
-            d = d.child(info_box("此会话正在等待用户授权恢复（waiting_user）；Agent 调用被阻断，必须由用户显式批准。"));
+        if let Some(notice) = detail.waiting_detail_notice() {
+            d = d.child(info_box(notice));
         }
         d = d.child(subheading(format!(
             "会话审计记录（{} 条，脱敏参数）",
