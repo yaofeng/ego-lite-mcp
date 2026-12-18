@@ -185,6 +185,7 @@ func Open(opts Options) (*App, error) {
 		Store: st, Ego: egoForSession, Audit: a.recorder, Now: opts.Now,
 		MaxPerKey: settings.MaxSessionsPerKey, MaxTotal: settings.MaxSessionsTotal,
 		ApprovalTTL: time.Duration(settings.HandoffApprovalTTLSeconds) * time.Second,
+		OnEvent:     func(name string, data any) { a.emitEvent(name, data) },
 	})
 	a.sessions.OnSessionClosed = func(id string) { a.screenshots.RemoveSession(id) }
 	a.registry = tools.NewRegistry(tools.Deps{

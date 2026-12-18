@@ -48,6 +48,9 @@ type Options struct {
 	MaxTotal    int
 	ApprovalTTL time.Duration
 	EgoTimeout  time.Duration
+	// OnEvent receives local IPC events for session/approval lifecycle changes
+	// from every entry point (MCP tools and IPC methods alike).
+	OnEvent func(name string, data any)
 }
 
 // Manager coordinates sessions over the store and ego adapter.
@@ -60,6 +63,7 @@ type Manager struct {
 	maxTotal    int
 	approvalTTL time.Duration
 	egoTimeout  time.Duration
+	onEvent     func(name string, data any)
 
 	locksMu sync.Mutex
 	locks   map[string]*ctxLock
@@ -119,6 +123,7 @@ func NewManager(opts Options) *Manager {
 		maxTotal:    opts.MaxTotal,
 		approvalTTL: opts.ApprovalTTL,
 		egoTimeout:  opts.EgoTimeout,
+		onEvent:     opts.OnEvent,
 		locks:       map[string]*ctxLock{},
 		active:      map[string]map[*callToken]struct{}{},
 	}
@@ -316,12 +321,22 @@ func (l *Lease) Release() {
 		return
 	}
 	l.released = true
+	var changed *store.Session
 	if l.Session != nil && *l.Session != l.initial {
 		l.Session.UpdatedAt = l.m.now()
-		_ = l.m.st.UpdateSession(*l.Session)
+		if err := l.m.st.UpdateSession(*l.Session); err == nil && lifecycleChanged(l.initial, *l.Session) {
+			snap := *l.Session
+			changed = &snap
+		}
 	}
 	l.lock.release()
 	l.m.unregisterCall(l.KeyID, l.token)
+	if changed != nil {
+		if changed.State == StateClosed {
+			l.m.expirePendingApprovals(changed.ID, l.m.now())
+		}
+		l.m.emitSessionUpdated(*changed)
+	}
 }
 
 // CheckToolFresh reloads the key from the store and re-checks tool permission
@@ -454,6 +469,7 @@ func (m *Manager) Create(ctx context.Context, keyID, keyName string, perm policy
 	if err := m.st.UpdateSession(sess); err != nil {
 		return store.Session{}, policy.ToolErr("internal_error", "failed to persist session")
 	}
+	m.emitSessionUpdated(sess)
 	return sess, nil
 }
 
@@ -490,7 +506,10 @@ func (m *Manager) RevokeKeySessions(ctx context.Context, keyID string) {
 			s.State = StateRevoked
 			s.SnapshotID = ""
 			s.UpdatedAt = m.now()
-			_ = m.st.UpdateSession(s)
+			if err := m.st.UpdateSession(s); err == nil {
+				m.expirePendingApprovals(s.ID, m.now())
+				m.emitSessionUpdated(s)
+			}
 		default:
 			if s.SpaceName != "" && m.ego != nil {
 				cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
@@ -500,7 +519,10 @@ func (m *Manager) RevokeKeySessions(ctx context.Context, keyID string) {
 			s.State = StateRevoked
 			s.SnapshotID = ""
 			s.UpdatedAt = m.now()
-			_ = m.st.UpdateSession(s)
+			if err := m.st.UpdateSession(s); err == nil {
+				m.expirePendingApprovals(s.ID, m.now())
+				m.emitSessionUpdated(s)
+			}
 		}
 	}
 }
@@ -524,6 +546,57 @@ func (m *Manager) Profiles(ctx context.Context) ([]Profile, *policy.ToolError) {
 		return nil, policy.ToolErr("upstream_protocol_error", "runtime profiles payload invalid: "+err.Error())
 	}
 	return profiles, nil
+}
+
+// SetOnEvent registers the IPC event callback after construction (tests and
+// embedders that build a Manager directly).
+func (m *Manager) SetOnEvent(fn func(name string, data any)) {
+	m.onEvent = fn
+}
+
+func (m *Manager) emitEvent(name string, data any) {
+	if m.onEvent != nil {
+		m.onEvent(name, data)
+	}
+}
+
+func (m *Manager) emitSessionUpdated(s store.Session) {
+	m.emitEvent("session.updated", map[string]any{
+		"id":                  s.ID,
+		"state":               s.State,
+		"ownership":           s.Ownership,
+		"fresh_read_required": s.FreshReadRequired,
+	})
+}
+
+func (m *Manager) emitApprovalEvent(name string, a store.Approval) {
+	m.emitEvent(name, map[string]any{
+		"id":         a.ID,
+		"session_id": a.SessionID,
+		"status":     a.Status,
+	})
+}
+
+// expirePendingApprovals cancels any pending resume approval for a session
+// that is being closed/revoked so the GUI never shows an actionable approval
+// for a dead session.
+func (m *Manager) expirePendingApprovals(sessionID string, now time.Time) {
+	a, err := m.st.FindPendingApproval(sessionID)
+	if err != nil {
+		return
+	}
+	a.Status = "canceled"
+	a.DecidedAt = &now
+	if err := m.st.UpdateApproval(a); err == nil {
+		m.emitApprovalEvent("approval.updated", a)
+	}
+}
+
+func lifecycleChanged(before, after store.Session) bool {
+	if before.State != after.State || before.Ownership != after.Ownership || before.FreshReadRequired != after.FreshReadRequired {
+		return true
+	}
+	return (before.ClosedAt == nil) != (after.ClosedAt == nil)
 }
 
 func containsFold(s, sub string) bool {
@@ -575,6 +648,8 @@ func (m *Manager) CloseSession(ctx context.Context, sessionID string) (store.Ses
 	if err := m.st.UpdateSession(sess); err != nil {
 		return sess, policy.ToolErr("internal_error", "failed to persist closed session")
 	}
+	m.expirePendingApprovals(sess.ID, now)
+	m.emitSessionUpdated(sess)
 	if m.OnSessionClosed != nil {
 		m.OnSessionClosed(sess.ID)
 	}

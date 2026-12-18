@@ -55,7 +55,9 @@ func (m *Manager) DecideApproval(ctx context.Context, approvalID string, approve
 	if !now.Before(approval.ExpiresAt) {
 		approval.Status = "expired"
 		approval.DecidedAt = &now
-		_ = m.st.UpdateApproval(approval)
+		if err := m.st.UpdateApproval(approval); err == nil {
+			m.emitApprovalEvent("approval.decided", approval)
+		}
 		return approval, sess, policy.ToolErr("approval_expired", "approval has expired")
 	}
 
@@ -68,6 +70,7 @@ func (m *Manager) DecideApproval(ctx context.Context, approvalID string, approve
 		m.auditEvent("session.resume_rejected", approval.KeyID, "deny", "user rejected resume", map[string]any{
 			"approval_id": approval.ID, "session_id": sess.ID, "actor": "local_user",
 		})
+		m.emitApprovalEvent("approval.decided", approval)
 		return approval, sess, nil
 	}
 
@@ -90,7 +93,9 @@ func (m *Manager) DecideApproval(ctx context.Context, approvalID string, approve
 	if sess.State != StateWaitingUser {
 		approval.Status = "failed"
 		approval.DecidedAt = &now
-		_ = m.st.UpdateApproval(approval)
+		if err := m.st.UpdateApproval(approval); err == nil {
+			m.emitApprovalEvent("approval.decided", approval)
+		}
 		return approval, sess, policy.ToolErr("not_waiting_user", "session is not waiting for the user")
 	}
 
@@ -98,7 +103,9 @@ func (m *Manager) DecideApproval(ctx context.Context, approvalID string, approve
 	if _, opErr := m.ego.TakeOverTaskSpace(ctx, sess.SpaceName, m.egoTimeout); opErr != nil {
 		approval.Status = "failed"
 		approval.DecidedAt = &now
-		_ = m.st.UpdateApproval(approval)
+		if err := m.st.UpdateApproval(approval); err == nil {
+			m.emitApprovalEvent("approval.decided", approval)
+		}
 		m.auditEvent("session.resume_failed", approval.KeyID, "deny", opErr.Message, map[string]any{
 			"approval_id": approval.ID, "session_id": sess.ID, "actor": "local_user",
 		})
@@ -109,7 +116,9 @@ func (m *Manager) DecideApproval(ctx context.Context, approvalID string, approve
 	if opErr != nil || ownership.HandedOff() || !isAgentOwnership(ownership.Ownership) {
 		approval.Status = "failed"
 		approval.DecidedAt = &now
-		_ = m.st.UpdateApproval(approval)
+		if err := m.st.UpdateApproval(approval); err == nil {
+			m.emitApprovalEvent("approval.decided", approval)
+		}
 		m.auditEvent("session.resume_failed", approval.KeyID, "deny", "ownership not confirmed as agent", map[string]any{
 			"approval_id": approval.ID, "session_id": sess.ID, "actor": "local_user",
 		})
@@ -133,6 +142,8 @@ func (m *Manager) DecideApproval(ctx context.Context, approvalID string, approve
 		"approval_id": approval.ID, "session_id": sess.ID, "actor": "local_user",
 		"before": StateWaitingUser, "after": StateActive,
 	})
+	m.emitApprovalEvent("approval.decided", approval)
+	m.emitSessionUpdated(sess)
 	return approval, sess, nil
 }
 
@@ -208,5 +219,6 @@ func (m *Manager) Recover(ctx context.Context, sessionID string) (store.Session,
 	if err := m.st.UpdateSession(sess); err != nil {
 		return sess, policy.ToolErr("internal_error", "failed to persist recovered session")
 	}
+	m.emitSessionUpdated(sess)
 	return sess, nil
 }

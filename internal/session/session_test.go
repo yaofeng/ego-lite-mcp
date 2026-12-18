@@ -770,3 +770,143 @@ func (e *testEnv) migratedAudit(t *testing.T) (string, string) {
 	}
 	return page.Items[0].ParamsRedacted, page.Items[0].KeyID
 }
+
+type capturedEvent struct {
+	name string
+	data map[string]any
+}
+
+func TestLifecycleEventsEmittedAndPendingApprovalCanceledOnClose(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+	var events []capturedEvent
+	env.mgr.SetOnEvent(func(name string, data any) {
+		m, _ := data.(map[string]any)
+		cp := map[string]any{}
+		for k, v := range m {
+			cp[k] = v
+		}
+		events = append(events, capturedEvent{name: name, data: cp})
+	})
+	find := func(name, idKey, id string) []capturedEvent {
+		var out []capturedEvent
+		for _, ev := range events {
+			if ev.name == name && ev.data[idKey] == id {
+				out = append(out, ev)
+			}
+		}
+		return out
+	}
+
+	// session_create emits session.updated.
+	s1, terr := env.mgr.Create(ctx, env.keyID, env.keyName, env.perm)
+	if terr != nil {
+		t.Fatalf("Create: %v", terr)
+	}
+	if evs := find("session.updated", "id", s1.ID); len(evs) != 1 || evs[0].data["state"] != StateActive {
+		t.Fatalf("create events = %+v", evs)
+	}
+	events = nil
+
+	// handoff via Lease emits waiting_user after Release persists it.
+	lease, terr := env.mgr.Acquire(ctx, env.keyID, s1.ID)
+	if terr != nil {
+		t.Fatal(terr)
+	}
+	if terr := lease.Handoff(ctx, "user"); terr != nil {
+		t.Fatal(terr)
+	}
+	lease.Release()
+	evs := find("session.updated", "id", s1.ID)
+	if len(evs) != 1 || evs[0].data["state"] != StateWaitingUser || evs[0].data["ownership"] != "agentDelegatedToUser" {
+		t.Fatalf("handoff events = %+v", evs)
+	}
+	events = nil
+
+	// resume_request emits approval.created.
+	lease, terr = env.mgr.Acquire(ctx, env.keyID, s1.ID)
+	if terr != nil {
+		t.Fatal(terr)
+	}
+	appr, terr := lease.RequestResume(ctx, "please")
+	if terr != nil {
+		t.Fatal(terr)
+	}
+	lease.Release()
+	created := find("approval.created", "id", appr.ID)
+	if len(created) != 1 || created[0].data["status"] != "awaiting_user_approval" {
+		t.Fatalf("approval.created events = %+v", created)
+	}
+	events = nil
+
+	// MCP-tool-style close on waiting_user cancels pending approval + emits events.
+	lease, terr = env.mgr.Acquire(ctx, env.keyID, s1.ID)
+	if terr != nil {
+		t.Fatal(terr)
+	}
+	if terr := lease.Close(ctx); terr != nil {
+		t.Fatal(terr)
+	}
+	lease.Release()
+	if got, _ := env.st.FindPendingApproval(s1.ID); got.ID != "" {
+		t.Errorf("pending approval not canceled after close: %+v", got)
+	}
+	if evs := find("approval.updated", "id", appr.ID); len(evs) != 1 || evs[0].data["status"] != "canceled" {
+		t.Errorf("approval cancel events = %+v", evs)
+	}
+	if evs := find("session.updated", "id", s1.ID); len(evs) != 1 || evs[0].data["state"] != StateClosed {
+		t.Errorf("close events = %+v", evs)
+	}
+	events = nil
+
+	// IPC-style CloseSession cancels pending approvals and emits events too.
+	s2, terr := env.mgr.Create(ctx, env.keyID, env.keyName, env.perm)
+	if terr != nil {
+		t.Fatal(terr)
+	}
+	lease, _ = env.mgr.Acquire(ctx, env.keyID, s2.ID)
+	_ = lease.Handoff(ctx, "user")
+	lease.Release()
+	lease, _ = env.mgr.Acquire(ctx, env.keyID, s2.ID)
+	appr2, terr := lease.RequestResume(ctx, "again")
+	if terr != nil {
+		t.Fatal(terr)
+	}
+	lease.Release()
+	events = nil
+	if _, terr := env.mgr.CloseSession(ctx, s2.ID); terr != nil {
+		t.Fatal(terr)
+	}
+	if evs := find("approval.updated", "id", appr2.ID); len(evs) != 1 || evs[0].data["status"] != "canceled" {
+		t.Errorf("IPC close approval events = %+v", evs)
+	}
+	if evs := find("session.updated", "id", s2.ID); len(evs) != 1 || evs[0].data["state"] != StateClosed {
+		t.Errorf("IPC close session events = %+v", evs)
+	}
+	events = nil
+
+	// approve/reject decisions emit approval.decided (+ session.updated on approve).
+	s3, terr := env.mgr.Create(ctx, env.keyID, env.keyName, env.perm)
+	if terr != nil {
+		t.Fatal(terr)
+	}
+	lease, _ = env.mgr.Acquire(ctx, env.keyID, s3.ID)
+	_ = lease.Handoff(ctx, "user")
+	lease.Release()
+	lease, _ = env.mgr.Acquire(ctx, env.keyID, s3.ID)
+	appr3, terr := lease.RequestResume(ctx, "approve")
+	if terr != nil {
+		t.Fatal(terr)
+	}
+	lease.Release()
+	events = nil
+	if _, _, terr := env.mgr.DecideApproval(ctx, appr3.ID, true); terr != nil {
+		t.Fatal(terr)
+	}
+	if evs := find("approval.decided", "id", appr3.ID); len(evs) != 1 || evs[0].data["status"] != "approved" {
+		t.Errorf("approve events = %+v", evs)
+	}
+	if evs := find("session.updated", "id", s3.ID); len(evs) != 1 || evs[0].data["state"] != StateActive {
+		t.Errorf("approve session events = %+v", evs)
+	}
+}

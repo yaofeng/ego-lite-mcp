@@ -168,6 +168,7 @@ func (l *Lease) RequestResume(ctx context.Context, reason string) (store.Approva
 	now := l.m.now()
 	if existing, err := l.m.st.FindPendingApproval(l.Session.ID); err == nil {
 		if now.Before(existing.ExpiresAt) {
+			l.m.emitApprovalEvent("approval.updated", existing)
 			return existing, nil
 		}
 		existing.Status = "expired"
@@ -175,6 +176,7 @@ func (l *Lease) RequestResume(ctx context.Context, reason string) (store.Approva
 		if err := l.m.st.UpdateApproval(existing); err != nil {
 			return store.Approval{}, policy.ToolErr("internal_error", "failed to expire old approval")
 		}
+		l.m.emitApprovalEvent("approval.updated", existing)
 	}
 	approval := store.Approval{
 		ID:        newID("appr_"),
@@ -188,11 +190,13 @@ func (l *Lease) RequestResume(ctx context.Context, reason string) (store.Approva
 	if err := l.m.st.CreateApproval(approval); err != nil {
 		if errors.Is(err, store.ErrPendingApprovalExists) {
 			if existing, e := l.m.st.FindPendingApproval(l.Session.ID); e == nil {
+				l.m.emitApprovalEvent("approval.updated", existing)
 				return existing, nil
 			}
 		}
 		return store.Approval{}, policy.ToolErr("internal_error", "failed to create approval")
 	}
+	l.m.emitApprovalEvent("approval.created", approval)
 	return approval, nil
 }
 

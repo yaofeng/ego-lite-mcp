@@ -132,7 +132,6 @@ func (a *App) DispatchIPC(ctx context.Context, method string, params json.RawMes
 		if terr != nil {
 			return nil, toolErrToIPC(terr)
 		}
-		a.emitEvent("session.updated", map[string]any{"id": s.ID, "state": s.State})
 		return map[string]any{"session": sessionMetadata(s)}, nil
 	case "sessions.recover":
 		var p struct {
@@ -143,7 +142,6 @@ func (a *App) DispatchIPC(ctx context.Context, method string, params json.RawMes
 		if terr != nil {
 			return nil, toolErrToIPC(terr)
 		}
-		a.emitEvent("session.updated", map[string]any{"id": s.ID, "state": s.State})
 		return map[string]any{"session": sessionMetadata(s)}, nil
 	case "approvals.list":
 		list, err := a.st.ListApprovals()
@@ -176,8 +174,6 @@ func (a *App) DispatchIPC(ctx context.Context, method string, params json.RawMes
 		if terr != nil {
 			return nil, toolErrToIPC(terr)
 		}
-		a.emitEvent("approval.decided", map[string]any{"id": ap.ID, "status": ap.Status, "session_id": ap.SessionID})
-		a.emitEvent("session.updated", map[string]any{"id": sess.ID, "state": sess.State})
 		return map[string]any{"approval": approvalMetadata(ap), "session": sessionMetadata(sess)}, nil
 	case "audit.query":
 		var f store.AuditFilter
