@@ -646,3 +646,97 @@ func TestSettingsAndKeyConfigFailureRollback(t *testing.T) {
 		t.Errorf("failed key creates left rows: %d -> %d", keyCountBefore, got)
 	}
 }
+
+func TestIPCProfilesLiveIDsAndLegacyMigration(t *testing.T) {
+	stub := newStubEgo()
+	stub.setProfilesData(`{"profiles":[{"id":"Default","name":"Desk User","isDefault":true},{"id":"Work","name":"Work","isDefault":false}]}`)
+	a := openTestApp(t, stub)
+
+	prof, ierr := callIPC(t, a, "profiles.list", nil)
+	if ierr != nil {
+		t.Fatalf("profiles.list: %v", ierr)
+	}
+	list, _ := prof["profiles"].([]any)
+	if len(list) != 2 {
+		t.Fatalf("profiles.list = %+v", prof)
+	}
+	first, _ := list[0].(map[string]any)
+	second, _ := list[1].(map[string]any)
+	if first["id"] != "Default" || first["name"] != "Desk User" || first["is_default"] != true {
+		t.Errorf("profile[0] = %+v, want id=Default name=Desk User is_default=true", first)
+	}
+	if second["id"] != "Work" || second["name"] != "Work" || second["is_default"] != false {
+		t.Errorf("profile[1] = %+v", second)
+	}
+
+	// Default binding "Default" is the runtime ID and works.
+	keyID, _, _ := createKeyViaIPC(t, a, "default-key", nil)
+	k, _ := a.Store().GetKey(keyID)
+	if k.Profile != "Default" {
+		t.Errorf("default key profile = %q", k.Profile)
+	}
+
+	// New key given the unique display name resolves to the runtime ID.
+	res, ierr := callIPC(t, a, "keys.create", map[string]any{"name": "display-key", "profile": "Desk User"})
+	if ierr != nil {
+		t.Fatalf("keys.create display name: %v", ierr)
+	}
+	dkMap, _ := res["key"].(map[string]any)
+	dkID, _ := dkMap["id"].(string)
+	dk, _ := a.Store().GetKey(dkID)
+	if dk.Profile != "Default" {
+		t.Errorf("display-name key stored profile = %q, want resolved ID Default", dk.Profile)
+	}
+
+	// Ambiguous display names are rejected and never migrated.
+	stub.setProfilesData(`{"profiles":[{"id":"P1","name":"Same","isDefault":true},{"id":"P2","name":"Same","isDefault":false}]}`)
+	keysBefore := len(mustKeys(t, a))
+	if _, ierr := callIPC(t, a, "keys.create", map[string]any{"name": "amb-key", "profile": "Same"}); ierr == nil || ierr.Code != "profile_ambiguous" {
+		t.Errorf("ambiguous keys.create err = %v, want profile_ambiguous", ierr)
+	}
+	if got := len(mustKeys(t, a)); got != keysBefore {
+		t.Errorf("ambiguous create left rows: %d -> %d", keysBefore, got)
+	}
+
+	// Old stored display-name binding migrates only when unique on session creation.
+	stub.setProfilesData(`{"profiles":[{"id":"Default","name":"Desk User","isDefault":true},{"id":"Work","name":"Work","isDefault":false}]}`)
+	if _, ierr := callIPC(t, a, "keys.update", map[string]any{"id": keyID, "profile": "Desk User"}); ierr != nil {
+		t.Fatalf("keys.update display name: %v", ierr)
+	}
+	k, _ = a.Store().GetKey(keyID)
+	if k.Profile != "Default" {
+		t.Errorf("keys.update display name stored = %q, want Default", k.Profile)
+	}
+	// Force a legacy stored binding, then verify session_create migrates it.
+	k.Profile = "Desk User"
+	if err := a.Store().UpdateKey(k); err != nil {
+		t.Fatal(err)
+	}
+	sres := toolCall(a, nil, keyID, "default-key", "session_create", map[string]any{})
+	if sres.IsError {
+		t.Fatalf("session_create legacy binding: %+v", sres.StructuredContent)
+	}
+	k, _ = a.Store().GetKey(keyID)
+	if k.Profile != "Default" {
+		t.Errorf("legacy key profile after session_create = %q, want Default", k.Profile)
+	}
+	mig, _ := a.Recorder().Query(store.AuditFilter{Tool: "key.profile_migrated", Limit: 10})
+	if len(mig.Items) != 1 || mig.Items[0].KeyID != keyID || !strings.Contains(mig.Items[0].ParamsRedacted, "Desk User") {
+		t.Errorf("migration audit = %+v", mig.Items)
+	}
+
+	// Ambiguous old binding is rejected on session_create without migration.
+	stub.setProfilesData(`{"profiles":[{"id":"P1","name":"Same","isDefault":true},{"id":"P2","name":"Same","isDefault":false}]}`)
+	k.Profile = "Same"
+	if err := a.Store().UpdateKey(k); err != nil {
+		t.Fatal(err)
+	}
+	sres2 := toolCall(a, nil, keyID, "default-key", "session_create", map[string]any{})
+	if !sres2.IsError || sres2.ErrorCode != "profile_ambiguous" {
+		t.Errorf("ambiguous session_create = %+v, want profile_ambiguous", sres2.StructuredContent)
+	}
+	k, _ = a.Store().GetKey(keyID)
+	if k.Profile != "Same" {
+		t.Errorf("ambiguous binding was mutated to %q", k.Profile)
+	}
+}

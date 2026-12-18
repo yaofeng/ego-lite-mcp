@@ -13,7 +13,8 @@ cmd/egomcp/           Go sidecar（MCP Streamable HTTP 服务 + NDJSON IPC）
 cmd/testpage/         本机回环测试页服务
 internal/             M1 Go 控制面（config/store/auth/policy/audit/ego/session/files/tools/mcpapi/ipc/app/buildinfo）
 testdata/fakeego/     可控 fake ego-browser（场景、输出通道、hang/孙进程、延迟写入、节点复用）
-testdata/testpage/    测试页（计数按钮、表单、iframe、page2、重定向、外链）
+testdata/testpage/    测试页（计数按钮、表单、文件上传/下载、iframe、page2、重定向、外链）
+testdata/egoruntime/  脱敏真机 API 夹具（harness.js + sample.png，执行生成的适配脚本校验参数/返回值）
 desktop/              Rust 桌面端（gpui 0.3.0 + gpui_platform 0.3.0 + tray-icon 0.28.0）
 docs/                 实现/验证报告与决策（docs/m1-implementation.md、docs/spikes/s1-gpui-ipc.md、docs/decisions.md）
 scripts/verify-s1.sh  S1 可复现验证脚本
@@ -32,11 +33,13 @@ cargo test --manifest-path desktop/Cargo.toml
 # 一键 S1 验证（macOS 上额外验证 kill -9 GUI 后 sidecar 2s 内退出）
 ./scripts/verify-s1.sh
 
-# M1 端到端（构建 bin/ 后运行；可用 --ego-browser 指向真实 ego-browser）
+# M1 端到端（构建 bin/ 后运行；真机复测：--ego-browser "$(command -v ego-browser)"）
 CGO_ENABLED=0 go build -trimpath -o bin/egomcp ./cmd/egomcp
 CGO_ENABLED=0 go build -trimpath -o bin/testpage ./cmd/testpage
 CGO_ENABLED=0 go build -trimpath -o bin/fakeego ./testdata/fakeego
 python3 scripts/e2e_m1.py
+# 真实 ego-browser（仅自建临时 Space/回环测试页，结束关闭 Space）：
+python3 scripts/e2e_m1.py --ego-browser "$(command -v ego-browser)"
 ```
 
 S1 真机托盘/窗口复测步骤与已知风险见 `docs/spikes/s1-gpui-ipc.md`；已确认的决策见 `docs/decisions.md`。

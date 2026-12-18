@@ -116,3 +116,22 @@ curl -sS http://127.0.0.1:38471/mcp \
 - **下载交付前复核**：运行时完成写入后，在原子交付前再次检查请求上下文与最新 Key 权限（`file_download` 仍启用、Key 未撤销/禁用），并执行每文件上限与每会话配额；任一不满足即删除暂存、不交付，并在结构化结果/审计摘要中如实给出 `request_canceled`、`underlying_transfer`、`delivered` 字段。
 - **配置失败回滚**：`settings.update` 先绑定新地址（不启动）→ 持久化 → 再切换监听并关闭旧监听；绑定或持久化失败时保持旧设置、旧监听、旧持久化内容与旧截图/文件策略不变且不发送更新事件。Key 创建/更新在 scope、域名、profile 绑定、`advanced_ack` 等校验失败时不修改数据库、不写权限审计。
 - **新增回归测试**：`TestIPCProfilesListAndProfileBinding`、`TestIPCSettingsLiveFileAndScreenshotPolicy`、`TestQueuedUploadAfterRootRemoved`（设置移除根与目录被删除两种排队场景）、`TestDownloadDeliveryRecheck`（权限撤销/Key 撤销/请求取消三种交付前复核）、`TestSettingsAndKeyConfigFailureRollback`。
+
+## 7. G1 复测整改（第二轮，2026-12-18）
+
+针对 Intel Mac 真机报告（`e6dcf97`）的适配与测试问题：
+
+- **Profile 模型与 `createTaskSpace`**：
+  - 运行时 `profiles()` 的 `{id, name, isDefault}` 被分别解析；`profiles.list` 返回 `id`、`name`、`is_default`（默认 Profile 正确标记）。Key 绑定与 `session_create` 使用运行时 **Profile ID**（如 `Default`），适配模板向 `createTaskSpace(name, { profileId })` 传参（不再传旧 `profile` 选项）。
+  - 旧绑定的显示名仅在唯一匹配一个运行时 Profile 时迁移为 ID（写 `key.profile_migrated` 审计）；多个 Profile 共用同一显示名时返回 `profile_ambiguous`、不迁移；找不到返回 `profile_not_found`。
+  - Profile 读取超时放宽到 15s，避免冷启动被误判为失败。
+- **脚本适配（`internal/ego/script.go`）**：
+  - `await task.pages()`、`await page.url()`；`page.fill(target, value)` 不再传 `submit` 选项（`submit=true` 改走 `page.press`/Enter）；`click` 仅在 `timeout_ms>0` 时传 `{timeout}`；`page.evaluate(string)` 只传一个参数。
+  - `tab_select` 使用 `tab.activate()/select()/focus()` 等回退，不再依赖不存在的 `page.bringToFront`；`tab_new` 优先 `task.newPage/newTab`。
+  - `cdp` 步骤支持 `{enable}`/`{domains}` 启用；节点查询在同一次调用内 `DOM.getDocument` 后遍历节点树解析 selector（不调用白名单外的 `DOM.querySelector`，不复用跨调用 nodeId）。
+  - `screenshot` 返回运行时 PNG 路径（`{path}` 或字符串）；Go 侧读取真实文件字节或 base64，**移除生产路径 tinyPNG 占位回退**；缺失/不可读/非法负载明确返回 `screenshot_read_failed`，超限返回 `screenshot_too_large`；`none` 模式在调用运行时前即返回 `screenshot_storage_disabled`。
+  - 快照 ref `[ref=N, loc=...]` 在 ref 点击时按行提取 `loc` 解析（支持 `@N` 输入），定位支持嵌套方括号。
+- **macOS 路径断言与冷启动超时**：`TestResolveUploadPath/allowed_inside_root` 使用 `filepath.EvalSymlinks` 后的真实路径比较（修复 macOS `/var` → `/private/var`）；适配器测试运行超时 30s、Doctor 探针 15s/版本命令 10s、Profile 读取 15s。
+- **脱敏真机样本回归（实际执行生成的脚本）**：新增 `testdata/egoruntime/harness.js`（按报告复刻官方运行时 API 形状与严格参数校验：`profiles()`、`createTaskSpace({profileId})`、异步 `task.pages()/page.url()`、`fill` 两参数、`click` 正 timeout、`evaluate` 单参数、无 `bringToFront`、DOM/CSS/Performance 启用顺序、无 `DOM.querySelector` 的节点树遍历、`screenshot()` 返回真实 PNG 路径、`waitForEvent('download')+saveAs`、`handOff/takeOverTaskSpace/finish`）与 `testdata/egoruntime/sample.png`。Go 测试 `TestGeneratedScriptsAgainstSanitizedRuntimeSamples` 通过真实适配器执行生成的脚本，校验调用参数与返回值：`createTaskSpace` 收到 `{profileId:"Default"}`、page_info 返回真实 URL/title、ref 解析、click/fill/页面评估参数形状、CDP 启用顺序与 nodeId 解析、截图字节等于样本 PNG、上传/下载暂存与交付、handoff→resume→approval→takeover→fresh snapshot→finish。
+- **新增/补充测试**：`TestParseProfilesAndResolve`、`TestProfileResolutionAndMigration`、`TestIPCProfilesLiveIDsAndLegacyMigration`、`TestScreenshotReadsRuntimePathAndFailsExplicitly`、`TestGeneratedScriptsAgainstSanitizedRuntimeSamples`。fakeego `profiles` 返回 `{id,name,isDefault}`，`ok` 场景为 `screenshot` 返回有效 PNG、`download` 写入 `save_to` 暂存文件。
+- **真实 MCP 验收脚本**：`scripts/e2e_m1.py` 更新为 12 步：`profiles.list` + 默认 Key 18 工具；`session_create`/navigate/snapshot/selector click/fill/真实截图（经 `screenshots.get` 校验 PNG 签名、IHDR 尺寸；真机要求 ≥1000B 且 ≥100×100，拒绝占位图）；启用四项高级权限（22 工具）并调用 `page_evaluate`、`cdp_command(Browser.getVersion)`、`file_upload(#file-input)`、`file_download(#download-link)`（真机校验内容与 testpage/sample.txt 一致）；handoff 阻断（含高级工具）→ `resume_request` → IPC 批准接管 → `snapshot_required` → 新快照点击 → `session_close`；旧版 stateful；审计一致性与脱敏核对（非 IPC 行数 = `/mcp` HTTP 请求数、每工具行、stale 拒绝行、fill/评估/CDP/文件脱敏、无 token/明文泄漏、stats 对账）。fakeego 运行 `ALL PASS (12 steps)`；测试页新增 `#file-input`、`#download-link` 与 `sample.txt`。

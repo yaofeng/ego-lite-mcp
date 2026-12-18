@@ -53,3 +53,12 @@ Athena 要求在当前 M0 测试夹具中加入两类场景，并据此约束 Ta
   - `file_download` 在原子交付前再次复核上下文与最新权限；`file_upload` 根目录解析顺序调整为先检查根目录可用性（目录被删 → `file_root_unavailable`）、包含关系，再检查大小。
   - `settings.update` 改为“绑定→持久化→切换监听”顺序，任一失败全部回滚（旧监听/旧设置/旧持久内容/无事件）；Key 配置校验失败不改库、不写审计。
   - 已知限制：真实 ego-lite API 调用需 Task 19 真机校准（见 `docs/m1-implementation.md` §5）；Windows 仅交叉编译。
+
+
+## G1 复测整改决策（2026-12-18 第二轮）
+
+- **Profile ID 为准**：`profiles()` 的 `id` 是绑定与 `createTaskSpace({profileId})` 的唯一身份；`name` 仅作显示。旧显示名绑定只在唯一匹配一个运行时 Profile 时迁移并写 `key.profile_migrated` 审计；歧义返回 `profile_ambiguous` 且不迁移。
+- **适配脚本按真机 API 校准**：`await task.pages()/page.url()`；`fill(target,value)` 不传选项；`click` 仅正数 timeout；`page.evaluate(string)` 单参数；`tab_select` 不依赖 `bringToFront`；CDP 节点查询用 `DOM.getDocument` 节点树遍历避免白名单外的 `DOM.querySelector`；截图返回路径由 Go 读取。
+- **截图无占位回退**：生产路径删除 tinyPNG 回退；读取失败必须显式报错（`screenshot_read_failed`/`screenshot_too_large`）。测试替身与测试环境自行提供有效 PNG。
+- **回归测试执行生成脚本**：以脱敏真机样本复刻的 Node 运行时夹具实际执行 `RenderScript` 输出并校验调用参数与返回值；`go test` 在无 node 环境自动跳过该用例。
+- **验收脚本为门禁**：`scripts/e2e_m1.py` 覆盖核心流、接管恢复、四项高级能力、真实截图内容与审计一致性/脱敏核对，fakeego 与真机 `--ego-browser` 共用；真机额外校验真实截图尺寸与下载内容。

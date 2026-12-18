@@ -96,8 +96,11 @@ const scriptTemplate = `// Fixed EgoLite MCP adapter template. Arguments arrive 
           const idx = snap.indexOf(marker);
           if (idx >= 0) {
             const rest = snap.slice(idx + marker.length);
-            const end = rest.indexOf(']');
-            if (end > 0) return rest.slice(0, end);
+            const nl = rest.indexOf('\n');
+            let line = nl >= 0 ? rest.slice(0, nl) : rest;
+            line = line.trim();
+            if (line.endsWith(']')) line = line.slice(0, -1).trim();
+            if (line) return line;
           }
         } catch (e) {}
         return '@' + ref;
