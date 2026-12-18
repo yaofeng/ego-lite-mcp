@@ -17,8 +17,9 @@ import (
 //     queries must resolve a selector in the same call and then query; passing
 //     a node id issued by a previous call fails with `stale_node_id`.
 //   - DOM.* requires DOM enabled in the same call, CSS.* requires DOM and CSS
-//     enabled, Performance.* requires Performance enabled. Enabling happens on
-//     demand inside the invocation (steps `DOM.enable`, `CSS.enable`,
+//     enabled, Performance.* requires Performance enabled. `CSS.enable` itself
+//     requires DOM enabled first (matches the real runtime). Enabling happens
+//     on demand inside the invocation (steps `DOM.enable`, `CSS.enable`,
 //     `Performance.enable`, or `{"enable":"DOM"}`, or `{"domains":[...]}`).
 //   - Passing both a selector and a node_id checks they agree; a cached id
 //     that now belongs to another selector fails with `node_id_mismatch`.
@@ -222,6 +223,9 @@ func (c *nodeReuseCall) runStep(step cdpStep) cdpStepResult {
 		if !validDomain(domain) {
 			return c.errorResult(method, "unknown_domain", "unknown domain "+domain)
 		}
+		if domain == "CSS" && !c.enabled["DOM"] {
+			return c.errorResult(method, "domain_not_enabled", "enable DOM in the same call before CSS.enable")
+		}
 		c.enabled[domain] = true
 		return cdpStepResult{OK: true, Method: method, CallIndex: c.callIndex}
 	}
@@ -293,6 +297,9 @@ func (c *nodeReuseCall) enableStep(step cdpStep) cdpStepResult {
 	for _, domain := range domains {
 		if !validDomain(domain) {
 			return c.errorResult("enable", "unknown_domain", "unknown domain "+domain)
+		}
+		if domain == "CSS" && !c.enabled["DOM"] {
+			return c.errorResult("enable", "domain_not_enabled", "enable DOM in the same call before CSS.enable")
 		}
 		c.enabled[domain] = true
 	}

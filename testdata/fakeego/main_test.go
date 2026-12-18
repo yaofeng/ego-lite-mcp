@@ -402,4 +402,14 @@ func TestFakeEgoNodeReuseAcrossCalls(t *testing.T) {
 	if r8.OK || r8.Error == nil || r8.Error.Code != "domain_not_enabled" {
 		t.Errorf("call 8 = %+v, want domain_not_enabled", r8)
 	}
+
+	// Call 9: CSS.enable itself requires DOM.enable first (real runtime behavior).
+	r9 := runNodeReuse(t, bin, stateFile,
+		`{"steps":[{"method":"CSS.enable"}]}`)
+	if r9.OK || r9.Error == nil || r9.Error.Code != "domain_not_enabled" {
+		t.Errorf("call 9 = %+v, want domain_not_enabled", r9)
+	}
+	if !strings.Contains(r9.Error.Message, "DOM") {
+		t.Errorf("call 9 error should mention DOM dependency: %+v", r9.Error)
+	}
 }

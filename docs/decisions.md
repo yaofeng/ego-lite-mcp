@@ -26,3 +26,11 @@ Athena 要求在当前 M0 测试夹具中加入两类场景，并据此约束 Ta
   - `node_reuse`：跨 CLI 调用复用 node_id（每次调用从 1 重新分配），要求同调用内按需启用 `DOM`/`CSS`/`Performance`、按 selector 重新解析节点；旧编号返回 `stale_node_id`，与 selector 不一致返回 `node_id_mismatch`。
 - **下载（Task 14）**：先写入每请求独立的暂存目录；只有 CLI 成功**且** Key/会话授权仍然有效时才原子交付到 `download_root`；取消后即使迟到写入发生也不得交付；底层结果未知时在审计中如实记录（如 `interrupted_unknown`）并安排清理（失败/取消/超时清理暂存目录与半成品，迟到写入由清理/授权检查兜底拦截）。
 - **节点查询（Task 13）**：对外保持九项白名单（`Network.getCookies` 已移除），节点类查询改用选择器；在同一次 CLI 调用内按需启用 `DOM`/`CSS`/`Performance`，用当前调用重新解析节点后再查询，禁止跨调用缓存 node_id。
+
+## S2 实测后确认的适配规则（Athena `01a288c8` + 测试智能体 S2 报告 `01a288a9`/`01a288d3`）
+
+- **CDP 路由**：适配层统一走 `page.cdp()`（`Browser.getVersion` 在 `task.cdp()` 不可用）；不开放 `Target.*`；官方运行时**不执行白名单**（`page.cdp("Runtime.evaluate")` 可直接成功），服务端必须严格拦截。对外保留九项白名单；`CSS.enable` / `Performance.enable` 仅在服务端适配层内部按需启用（不暴露给 Agent）：`CSS.enable` 前必须先 `DOM.enable`（实测全新 CLI 直接 `CSS.enable` 报 `DOM agent needs to be enabled first`），`Performance.enable` 可独立启用；启用状态不跨 CLI 调用保留，每次调用按需启用。
+- **节点 ID**：前端 `nodeId` 不能跨 CLI 调用复用，旧 ID 在未重新 `DOM.getDocument` 时调用 `DOM.describeNode`/`DOM.getBoxModel` 报 `Could not find node with given id`；重新取文档后编号按会话内遍历重新分配，数值可能指向不同节点。适配层每次调用内重新解析节点（白名单无 `DOM.querySelector`，用 `DOM.getDocument` depth≤10 遍历或按实现需要重新解析），不跨调用缓存 `nodeId`；`backendNodeId` 同为保守策略（仅同文档且 CSS 查询不接受）。
+- **上传**：运行时对不存在文件/目录不报错（缺失变 0 字节、目录按文件处理）、相对路径抛 TypeError，因此服务端必须先做路径边界、普通文件、大小校验并复制到每请求独立暂存目录，再把暂存路径交给运行时，调用后清理。
+- **导航等待**：先 `click` 再 `waitForURL` 并核对 URL（并发 `waitForURL` + `click` 存在超时竞态）。
+- **下载与取消**：`download.cancel()` 不可用；杀 CLI 不会中止浏览器侧传输，迟到写入会在 CLI 退出后继续发生（S2 实测 SIGKILL 后约 5.9s 才完成 `saveAs`）。处理规则：文件先写入每请求独立暂存目录；仅当 CLI 成功**且**请求未被取消/Key 仍获授权时才原子交付到 `download_root`；取消后迟到写入不得交付；审计分别记录“请求取消”与“底层传输结果”（completed / canceled / failed / unknown），底层结果未知时如实记录并安排清理。清理安全时机：等待传输进入终态、临时 `.crdownload` 与 waiter 自动消失/心跳停止后再删除暂存文件；不在传输中手动删除 `waiters/<helper-pid>`。

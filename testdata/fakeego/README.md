@@ -57,8 +57,8 @@
 - 同时传 `selector` 与 `node_id`：若编号与本次调用解析结果不一致，返回 `node_id_mismatch`，并在 `resolved_selector` 给出该编号当前指向的 selector（用于发现“用旧编号查到别的节点”）。
 - 域启用要求（都在**同一次调用**内检查）：
   - `DOM.*` 需要先 `DOM.enable`；
-  - `CSS.*` 需要先 `DOM.enable` + `CSS.enable`；
-  - `Performance.*` 需要先 `Performance.enable`；
+  - `CSS.*` 需要先 `DOM.enable` + `CSS.enable`（直接 `CSS.enable` 而本调用尚未启用 DOM 会报 `domain_not_enabled`，与实机 `DOM agent needs to be enabled first` 一致）；
+  - `Performance.*` 需要先 `Performance.enable`（可独立启用，不依赖 DOM）；
   - 否则该步返回 `domain_not_enabled`（消息注明缺少的域）。
 - 结果行：`{"ok":true,"op":"cdp","call_index":N,"steps":[{...}]}`；任一步失败时整体 `ok:false`，顶层 `error` 为首个错误，`steps` 仍保留逐步结果。进程退出码为 0（结构化结果错误）。
 
