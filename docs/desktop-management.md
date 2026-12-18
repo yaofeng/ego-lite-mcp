@@ -115,3 +115,23 @@ EGOMCP_EGO_BROWSER_PATH="$PWD/bin/fakeego" \
 - `c0d49ea` `feat(desktop): single-instance lock, restartable sidecar slot and tray shell`
 - `e64e5ac` `feat(desktop): management state models, approval flow and real sidecar tests`
 - 视图/壳整合提交（本文件所在提交）：`feat(desktop): management views and approval flow`
+
+## 6. G2 复测整改（Intel Mac 验收后）
+
+针对 `ff89336` G2 独立验收报告的问题 1–3：
+
+- **统一用户操作反馈与乱序/迟到响应保护**：
+  - `RequestSpec` 增加 `origin`（User/Background）和由 `AppModel::issue_request` 分配的单调整数 `seq`；所有用户点击动作产生的请求为 User，事件/轮询/初始加载/附属刷新为 Background。
+  - `AppModel` 维护 `last_feedback_seq` 与按状态域的 `domain_seq`：Background 结果只静默更新状态（应用后恢复全局与各工作区的 `last_action/last_error/last_result/error`，不覆盖最近一次用户操作反馈）；User 结果仅在 `seq >= last_feedback_seq` 时更新反馈，迟到的旧 User 响应既不能覆盖新反馈，也不能让对应状态域回退；状态域过期但反馈仍为最新时通过 `derive_feedback` 保留操作结果文案（如恢复/关闭/审批/保存结果）。
+  - Key 创建/轮换的一次性 secret 即使在 Background `keys.list` 刷新先到达、User 响应迟到时也会保留并仅显示一次。
+  - 概览“刷新状态”发 status(User)+doctor(Background)，反馈保持 `已刷新状态：…`；“运行 Doctor”为 User；暂停/恢复为 User，`service.updated` 触发的 status/settings 后台刷新不覆盖 `服务已全局暂停…/服务已恢复运行`；设置保存为 User，`settings.updated`/`service.updated` 触发的后台 `settings.get` 不覆盖 `已保存并生效：{url}（监听 {addr}）`。
+  - 会话恢复/关闭/取消与审批授权/拒绝为 User；事件触发的 `sessions.list/approvals.list/session detail/audit` 后台刷新不再覆盖 `已恢复会话…/已关闭会话…/已取消会话…/已授权恢复…/已拒绝恢复…`。本地校验失败（`record_local_failure`）同样推进反馈序号，防止旧响应覆盖本地错误。
+  - 概览状态轮询保留 `overview.last_result/error`，不会清除用户反馈。
+- **远程 MCP 关闭会话自动同步**：
+  - Go 侧 `session.Manager` 增加统一 `OnEvent` 回调并接入 IPC 事件输出；`session_create`、`handoff`、外部接管检测、`resume_request`（`approval.created`）、`approvals.decide`、`recover`、key 撤销以及 MCP `session_close`（`Lease.Close`）均发出 `session.updated`/`approval.*` 事件。
+  - 关闭/撤销会话时取消该会话的待处理审批（状态 `canceled` 并发出 `approval.updated`），避免已关闭会话保留可操作审批。
+  - 桌面 `AppModel::background_specs_for_event` 将事件映射为后台刷新：`session.updated` → sessions.list + approvals.list，且当事件属于当前选中会话时追加 sessions.get + audit.session；`approval.*` → approvals.list + sessions.list（选中会话时追加详情/审计）；`keys.updated` → keys.list；`settings.updated`/`service.updated` → status + settings.get。`AppView` 事件转发直接使用该映射，因此远程 MCP 关闭后列表、详情、待审批与已打开确认框自动同步且不覆盖最近用户反馈。
+- **新增回归**：
+  - Rust 模型单测 `test_feedback_survives_background_refresh_and_late_responses`（恢复/关闭/授权反馈不被后台刷新覆盖；新 User 响应先到、旧 User 成功/错误迟到回退被拒；本地校验失败后旧响应被拒；概览刷新/暂停/设置保存反馈保留；后台错误不覆盖用户反馈）、`test_background_specs_for_events_and_remote_close_sync`（事件→后台刷新映射及远程关闭同步列表/详情/审批/对话框）、`test_one_time_secret_survives_late_response_after_background_keys_refresh`。
+  - Go `TestLifecycleEventsEmittedAndPendingApprovalCanceledOnClose`：覆盖 MCP 与 IPC 两类关闭、审批取消、授权/拒绝事件。
+  - 真实 Go sidecar 集成测试 `four_workspaces_drive_real_go_sidecar` 新增真实 MCP→桌面联动段：MCP `session_create`/`handoff`/`resume_request`/`session_close` 产生的事件经 `background_specs_for_event` + 真实 IPC 刷新后，自动同步会话列表、选中详情、待审批（关闭后清空且审批 `canceled`）与打开的审批确认框，同时断言最近的用户操作反馈（`已加载会话详情`/`已授权恢复…`/`已关闭会话…`）保持显示。

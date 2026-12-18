@@ -8,7 +8,7 @@ pub mod settings;
 
 pub use app::{
     ActionId, AppModel, DoctorReport, EventEntry, EventLog, OverviewState, RequestKind,
-    RequestSpec, StatusInfo, TextFieldId, Workspace,
+    RequestOrigin, RequestSpec, StatusInfo, TextFieldId, Workspace,
 };
 pub use audit::{
     AuditFilter, AuditFilterForm, AuditPageState, AuditRecord, AuditState, AuditStats,

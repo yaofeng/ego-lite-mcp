@@ -14,6 +14,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use ego_lite_mcp_desktop::model::{
     ActionId, AdvancedCap, AppModel, RequestKind, RequestSpec, Settings, Workspace,
 };
+use ego_lite_mcp_desktop::ipc::Event;
 use ego_lite_mcp_desktop::sidecar::{Sidecar, SidecarConfig, SidecarState};
 use serde_json::{Value, json};
 
@@ -34,15 +35,17 @@ fn run_spec(
     model: &mut AppModel,
     spec: RequestSpec,
 ) -> Result<Value, String> {
-    let RequestSpec { method, params, kind } = spec;
+    let spec = model.issue_request(spec);
+    let method = spec.method;
+    let params = spec.params.clone();
     let result = sidecar.request(method, params);
     match result {
         Ok(value) => {
-            model.apply_result(kind, Ok(value.clone()));
+            model.apply_response(&spec, Ok(value.clone()));
             Ok(value)
         }
         Err(err) => {
-            model.apply_result(kind, Err(err.clone()));
+            model.apply_response(&spec, Err(err.clone()));
             Err(err.to_string())
         }
     }
@@ -146,6 +149,30 @@ struct TestSidecar {
     sidecar: Arc<Sidecar>,
     port: u16,
     data_dir: PathBuf,
+    events: std::sync::mpsc::Receiver<Event>,
+}
+
+/// Drain real sidecar events into the desktop model and execute the same
+/// event -> background refresh mapping used by the GPUI app. Returns the
+/// event names observed. Stops after a short idle period (250ms).
+fn drain_events(ts: &TestSidecar, model: &mut AppModel, sidecar: &Sidecar) -> Vec<String> {
+    let mut names = Vec::new();
+    loop {
+        match ts.events.recv_timeout(Duration::from_millis(250)) {
+            Ok(ev) => {
+                names.push(ev.event.clone());
+                let pushed = model.push_event(&ev);
+                if pushed {
+                    let specs = model.background_specs_for_event(&ev);
+                    for spec in specs {
+                        let _ = run_spec(sidecar, model, spec);
+                    }
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    names
 }
 
 impl Drop for TestSidecar {
@@ -200,6 +227,7 @@ fn start_sidecar() -> Result<TestSidecar, String> {
         sidecar,
         port,
         data_dir,
+        events,
     })
 }
 
@@ -340,6 +368,12 @@ fn four_workspaces_drive_real_go_sidecar() {
     model.workspace = Workspace::History;
     let created = mcp_tool(port, &token, "session_create", json!({})).expect("MCP session_create");
     let sid = created["session_id"].as_str().expect("session id").to_string();
+    let _ = drain_events(&ts, &mut model, &sidecar);
+    assert!(
+        model.sessions.sessions.iter().any(|s| s.id == sid && s.state == "active"),
+        "MCP session_create must auto-sync desktop session list: {:?}",
+        model.sessions.sessions
+    );
 
     // Session list/detail and audit before approval.
     run_spec(&sidecar, &mut model, AppModel::sessions_list_request()).expect("sessions.list");
@@ -378,9 +412,27 @@ fn four_workspaces_drive_real_go_sidecar() {
     let h = mcp_tool(port, &token, "handoff", json!({"browser_session_id": sid, "reason": "desktop test"}))
         .expect("MCP handoff");
     assert_eq!(h["state"], "waiting_user");
+    // Remote MCP handoff auto-syncs desktop session list/detail via events.
+    let _ = drain_events(&ts, &mut model, &sidecar);
+    assert_eq!(
+        model.sessions.sessions.iter().find(|s| s.id == sid).map(|s| s.state.as_str()),
+        Some("waiting_user"),
+        "MCP handoff must auto-sync desktop session list"
+    );
+    assert_eq!(
+        model.sessions.selected_session.as_ref().map(|s| s.state.as_str()),
+        Some("waiting_user"),
+        "MCP handoff must auto-sync selected session detail"
+    );
     let rr = mcp_tool(port, &token, "resume_request", json!({"browser_session_id": sid, "reason": "please resume"}))
         .expect("MCP resume_request");
     let approval_id = rr["approval_id"].as_str().expect("approval id").to_string();
+    let _ = drain_events(&ts, &mut model, &sidecar);
+    assert!(
+        model.sessions.pending_approvals().iter().any(|a| a.id == approval_id),
+        "MCP resume_request must auto-sync desktop pending approval: {:?}",
+        model.sessions.approvals
+    );
     run_spec(&sidecar, &mut model, AppModel::approvals_list_request()).expect("approvals.list");
     run_spec(&sidecar, &mut model, AppModel::sessions_list_request()).expect("sessions.list waiting");
     assert_eq!(model.sessions.waiting_user_sessions().len(), 1);
@@ -397,6 +449,20 @@ fn four_workspaces_drive_real_go_sidecar() {
         .approval_decision_request(true)
         .expect("explicit approve request");
     run_spec(&sidecar, &mut model, decide).expect("approvals.decide approve");
+    let approve_feedback = model.last_action.clone().expect("approve feedback");
+    assert!(approve_feedback.contains("已授权恢复"), "{approve_feedback}");
+    let ev_names = drain_events(&ts, &mut model, &sidecar);
+    assert!(ev_names.iter().any(|n| n == "approval.decided"), "{ev_names:?}");
+    assert_eq!(
+        model.last_action.as_deref(),
+        Some(approve_feedback.as_str()),
+        "background approval events must not overwrite the user decision feedback"
+    );
+    assert_eq!(
+        model.sessions.last_result.as_deref(),
+        Some(approve_feedback.as_str()),
+        "background session refresh must not overwrite sessions.last_result"
+    );
     assert!(model.sessions.dialog.is_none());
     assert_eq!(
         model.sessions.approvals.iter().find(|a| a.id == approval_id).unwrap().status,
@@ -415,8 +481,90 @@ fn four_workspaces_drive_real_go_sidecar() {
     assert!(model.sessions.last_result.as_deref().unwrap().contains("取消"));
     let close_spec = AppModel::session_close_request(&sid);
     run_spec(&sidecar, &mut model, close_spec).expect("sessions.close");
+    let close_feedback = model.last_action.clone().expect("close feedback");
+    assert!(close_feedback.contains("已关闭会话"), "{close_feedback}");
+    let _ = drain_events(&ts, &mut model, &sidecar);
+    assert_eq!(
+        model.last_action.as_deref(),
+        Some(close_feedback.as_str()),
+        "event refresh must not overwrite close feedback"
+    );
     assert_eq!(model.sessions.sessions.iter().find(|s| s.id == sid).unwrap().state, "closed");
+
+    // ---- Real MCP remote close -> desktop auto-sync (list/detail/approvals/dialog) ----
+    let created2 = mcp_tool(port, &token, "session_create", json!({})).expect("second session_create");
+    let sid2 = created2["session_id"].as_str().expect("second session id").to_string();
+    let _ = drain_events(&ts, &mut model, &sidecar);
+    assert!(model.sessions.sessions.iter().any(|s| s.id == sid2 && s.state == "active"));
+    // User selects the second session (explicit detail load).
+    run_spec(&sidecar, &mut model, AppModel::session_detail_request(&sid2)).expect("select second session");
+    let select_feedback = model.last_action.clone().expect("select feedback");
+    assert_eq!(select_feedback, "已加载会话详情");
+    assert_eq!(model.sessions.selected_session_id.as_deref(), Some(sid2.as_str()));
+    // Remote handoff -> selected session detail auto-syncs to waiting_user.
+    let h2 = mcp_tool(port, &token, "handoff", json!({"browser_session_id": sid2, "reason": "remote close test"}))
+        .expect("second handoff");
+    assert_eq!(h2["state"], "waiting_user");
+    let ev = drain_events(&ts, &mut model, &sidecar);
+    assert!(ev.iter().any(|n| n == "session.updated"), "{ev:?}");
+    assert_eq!(
+        model.sessions.sessions.iter().find(|s| s.id == sid2).unwrap().state,
+        "waiting_user"
+    );
+    assert_eq!(
+        model.sessions.selected_session.as_ref().map(|s| s.state.as_str()),
+        Some("waiting_user")
+    );
+    assert_eq!(model.last_action.as_deref(), Some(select_feedback.as_str()));
+    // Remote resume_request -> pending approval auto-syncs.
+    let rr2 = mcp_tool(port, &token, "resume_request", json!({"browser_session_id": sid2, "reason": "remote approval"}))
+        .expect("second resume_request");
+    let appr2 = rr2["approval_id"].as_str().expect("second approval id").to_string();
+    let ev = drain_events(&ts, &mut model, &sidecar);
+    assert!(ev.iter().any(|n| n == "approval.created"), "{ev:?}");
+    assert!(
+        model.sessions.pending_approvals().iter().any(|a| a.id == appr2),
+        "remote resume_request must auto-sync pending approvals: {:?}",
+        model.sessions.approvals
+    );
+    assert_eq!(model.last_action.as_deref(), Some(select_feedback.as_str()));
+    // Open the approval dialog, then close the session remotely via MCP.
+    let now2 = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
+    model.sessions.open_approval_dialog(&appr2, now2).expect("open second approval dialog");
+    assert!(model.sessions.dialog.is_some());
+    let remote_close = mcp_tool(port, &token, "session_close", json!({"browser_session_id": sid2}))
+        .expect("remote MCP session_close");
+    assert_eq!(remote_close["state"], "closed");
+    let ev = drain_events(&ts, &mut model, &sidecar);
+    assert!(ev.iter().any(|n| n == "session.updated"), "{ev:?}");
+    assert_eq!(
+        model.sessions.sessions.iter().find(|s| s.id == sid2).unwrap().state,
+        "closed",
+        "remote MCP close must auto-sync desktop session list"
+    );
+    assert_eq!(
+        model.sessions.selected_session.as_ref().map(|s| s.state.as_str()),
+        Some("closed"),
+        "remote MCP close must auto-sync selected session detail"
+    );
+    assert!(
+        model.sessions.pending_approvals().is_empty(),
+        "remote close must clear pending approvals: {:?}",
+        model.sessions.approvals
+    );
+    assert!(
+        model.sessions.approvals.iter().any(|a| a.id == appr2 && a.status == "canceled"),
+        "approval must be canceled on close: {:?}",
+        model.sessions.approvals
+    );
+    assert!(model.sessions.dialog.is_none(), "approval dialog must close on remote session close");
+    assert_eq!(
+        model.last_action.as_deref(),
+        Some(select_feedback.as_str()),
+        "remote close sync must not overwrite latest user feedback"
+    );
     eprintln!("PASS workspace.history_sessions: MCP session/approval dialog/takeover/screenshot preview/cancel/close/audit detail");
+    eprintln!("PASS real_mcp_desktop_sync: MCP handoff/resume/close events auto-sync list/detail/pending approval/dialog; feedback preserved");
 
     // Audit pagination and stats over real sidecar data.
     model.audit.filter_form.tool = "key.created".into();

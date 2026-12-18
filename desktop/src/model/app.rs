@@ -151,11 +151,37 @@ pub enum RequestKind {
     SessionRecover { id: String },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestOrigin {
+    /// Explicit user action: its latest success/error feedback must remain
+    /// visible even when background refreshes or older responses arrive later.
+    User,
+    /// Background refresh triggered by events/polling/initial load: updates
+    /// state silently without overwriting recent user operation feedback.
+    Background,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct RequestSpec {
     pub method: &'static str,
     pub params: Value,
     pub kind: RequestKind,
+    pub origin: RequestOrigin,
+    /// Monotonic request sequence assigned by `AppModel::issue_request`.
+    /// Zero means an unsequenced direct call (legacy/tests).
+    pub seq: u64,
+}
+
+impl RequestSpec {
+    pub fn background(mut self) -> Self {
+        self.origin = RequestOrigin::Background;
+        self
+    }
+
+    pub fn user(mut self) -> Self {
+        self.origin = RequestOrigin::User;
+        self
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -344,6 +370,22 @@ impl OverviewState {
     }
 }
 
+#[derive(Debug, Clone)]
+struct FeedbackSnapshot {
+    last_action: Option<String>,
+    last_error: Option<String>,
+    overview_last_result: Option<String>,
+    overview_error: Option<String>,
+    keys_last_result: Option<String>,
+    keys_error: Option<String>,
+    settings_last_result: Option<String>,
+    settings_error: Option<String>,
+    audit_last_result: Option<String>,
+    audit_error: Option<String>,
+    sessions_last_result: Option<String>,
+    sessions_error: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct AppModel {
     pub workspace: Workspace,
@@ -362,6 +404,14 @@ pub struct AppModel {
     pub clipboard_notice: Option<String>,
     pub last_action: Option<String>,
     pub last_error: Option<String>,
+    /// Monotonic request sequence counter (user + background requests).
+    pub next_request_seq: u64,
+    /// Sequence of the latest applied user-operation feedback. Older user
+    /// responses arriving late cannot overwrite it.
+    pub last_feedback_seq: u64,
+    /// Per-domain latest applied state sequence: older responses for the same
+    /// domain are ignored so state never regresses on out-of-order replies.
+    pub domain_seq: std::collections::BTreeMap<&'static str, u64>,
 }
 
 impl Default for AppModel {
@@ -389,6 +439,9 @@ impl AppModel {
             clipboard_notice: None,
             last_action: None,
             last_error: None,
+            next_request_seq: 0,
+            last_feedback_seq: 0,
+            domain_seq: std::collections::BTreeMap::new(),
         }
     }
 
@@ -497,7 +550,13 @@ impl AppModel {
     }
 
     fn apply_status_value_quiet(&mut self, value: &Value) -> Result<(), String> {
+        // Background polling updates live status without clearing user-facing
+        // feedback fields (overview.last_result/error are preserved).
+        let last_result = self.overview.last_result.clone();
+        let error = self.overview.error.clone();
         let status = self.overview.apply_status_value(value)?;
+        self.overview.last_result = last_result;
+        self.overview.error = error;
         self.status_line = self.overview.summary_line.clone();
         if !status.url.is_empty() && self.settings.url.is_empty() {
             self.connection_url = status.url.clone();
@@ -585,6 +644,8 @@ impl AppModel {
     pub fn status_request() -> RequestSpec {
         RequestSpec {
             method: "system.status",
+            origin: RequestOrigin::User,
+            seq: 0,
             params: json!({}),
             kind: RequestKind::Status,
         }
@@ -593,6 +654,8 @@ impl AppModel {
     pub fn doctor_request() -> RequestSpec {
         RequestSpec {
             method: "system.doctor",
+            origin: RequestOrigin::User,
+            seq: 0,
             params: json!({}),
             kind: RequestKind::Doctor,
         }
@@ -601,6 +664,8 @@ impl AppModel {
     pub fn pause_request(paused: bool) -> RequestSpec {
         RequestSpec {
             method: "system.pause",
+            origin: RequestOrigin::User,
+            seq: 0,
             params: json!({"paused": paused}),
             kind: RequestKind::Pause,
         }
@@ -609,6 +674,8 @@ impl AppModel {
     pub fn keys_list_request() -> RequestSpec {
         RequestSpec {
             method: "keys.list",
+            origin: RequestOrigin::User,
+            seq: 0,
             params: json!({}),
             kind: RequestKind::KeysList,
         }
@@ -617,6 +684,8 @@ impl AppModel {
     pub fn profiles_request() -> RequestSpec {
         RequestSpec {
             method: "profiles.list",
+            origin: RequestOrigin::User,
+            seq: 0,
             params: json!({}),
             kind: RequestKind::ProfilesList,
         }
@@ -625,6 +694,8 @@ impl AppModel {
     pub fn key_create_request(&self) -> Result<RequestSpec, String> {
         Ok(RequestSpec {
             method: "keys.create",
+            origin: RequestOrigin::User,
+            seq: 0,
             params: self.keys.build_create_params()?,
             kind: RequestKind::KeyCreate,
         })
@@ -633,6 +704,8 @@ impl AppModel {
     pub fn key_rotate_request(id: &str) -> RequestSpec {
         RequestSpec {
             method: "keys.rotate",
+            origin: RequestOrigin::User,
+            seq: 0,
             params: json!({"id": id}),
             kind: RequestKind::KeyRotate { id: id.to_string() },
         }
@@ -641,6 +714,8 @@ impl AppModel {
     pub fn key_toggle_disabled_request(id: &str, disabled: bool) -> RequestSpec {
         RequestSpec {
             method: "keys.update",
+            origin: RequestOrigin::User,
+            seq: 0,
             params: json!({"id": id, "disabled": disabled}),
             kind: RequestKind::KeySetDisabled {
                 id: id.to_string(),
@@ -652,6 +727,8 @@ impl AppModel {
     pub fn key_update_request(&self) -> Result<RequestSpec, String> {
         Ok(RequestSpec {
             method: "keys.update",
+            origin: RequestOrigin::User,
+            seq: 0,
             params: self.keys.build_update_params()?,
             kind: RequestKind::KeyUpdate,
         })
@@ -660,6 +737,8 @@ impl AppModel {
     pub fn key_revoke_request(id: &str) -> RequestSpec {
         RequestSpec {
             method: "keys.revoke",
+            origin: RequestOrigin::User,
+            seq: 0,
             params: json!({"id": id}),
             kind: RequestKind::KeyRevoke { id: id.to_string() },
         }
@@ -668,6 +747,8 @@ impl AppModel {
     pub fn settings_get_request() -> RequestSpec {
         RequestSpec {
             method: "settings.get",
+            origin: RequestOrigin::User,
+            seq: 0,
             params: json!({}),
             kind: RequestKind::SettingsGet,
         }
@@ -676,6 +757,8 @@ impl AppModel {
     pub fn settings_update_request(&self) -> Result<RequestSpec, String> {
         Ok(RequestSpec {
             method: "settings.update",
+            origin: RequestOrigin::User,
+            seq: 0,
             params: self.settings.build_update_params()?,
             kind: RequestKind::SettingsUpdate,
         })
@@ -685,6 +768,8 @@ impl AppModel {
         let params = self.audit.begin_query();
         RequestSpec {
             method: "audit.query",
+            origin: RequestOrigin::User,
+            seq: 0,
             params,
             kind: RequestKind::AuditQuery,
         }
@@ -693,6 +778,8 @@ impl AppModel {
     pub fn audit_next_request(&mut self) -> Result<RequestSpec, String> {
         Ok(RequestSpec {
             method: "audit.query",
+            origin: RequestOrigin::User,
+            seq: 0,
             params: self.audit.prepare_next()?,
             kind: RequestKind::AuditNextPage,
         })
@@ -701,6 +788,8 @@ impl AppModel {
     pub fn audit_prev_request(&mut self) -> Result<RequestSpec, String> {
         Ok(RequestSpec {
             method: "audit.query",
+            origin: RequestOrigin::User,
+            seq: 0,
             params: self.audit.prepare_prev()?,
             kind: RequestKind::AuditPrevPage,
         })
@@ -709,6 +798,8 @@ impl AppModel {
     pub fn audit_stats_request(&self) -> RequestSpec {
         RequestSpec {
             method: "audit.stats",
+            origin: RequestOrigin::User,
+            seq: 0,
             params: self.audit.stats_params(&self.audit.filter),
             kind: RequestKind::AuditStats,
         }
@@ -717,6 +808,8 @@ impl AppModel {
     pub fn screenshot_request(id: &str) -> RequestSpec {
         RequestSpec {
             method: "screenshots.get",
+            origin: RequestOrigin::User,
+            seq: 0,
             params: json!({"id": id}),
             kind: RequestKind::Screenshot { id: id.to_string() },
         }
@@ -725,6 +818,8 @@ impl AppModel {
     pub fn sessions_list_request() -> RequestSpec {
         RequestSpec {
             method: "sessions.list",
+            origin: RequestOrigin::User,
+            seq: 0,
             params: json!({}),
             kind: RequestKind::SessionsList,
         }
@@ -733,6 +828,8 @@ impl AppModel {
     pub fn approvals_list_request() -> RequestSpec {
         RequestSpec {
             method: "approvals.list",
+            origin: RequestOrigin::User,
+            seq: 0,
             params: json!({}),
             kind: RequestKind::ApprovalsList,
         }
@@ -741,6 +838,8 @@ impl AppModel {
     pub fn session_detail_request(id: &str) -> RequestSpec {
         RequestSpec {
             method: "sessions.get",
+            origin: RequestOrigin::User,
+            seq: 0,
             params: json!({"id": id}),
             kind: RequestKind::SessionDetail { id: id.to_string() },
         }
@@ -749,6 +848,8 @@ impl AppModel {
     pub fn session_audit_request(id: &str) -> RequestSpec {
         RequestSpec {
             method: "audit.session",
+            origin: RequestOrigin::User,
+            seq: 0,
             params: json!({"session_id": id, "limit": 50}),
             kind: RequestKind::SessionAudit { id: id.to_string() },
         }
@@ -757,6 +858,8 @@ impl AppModel {
     pub fn session_cancel_request(id: &str) -> RequestSpec {
         RequestSpec {
             method: "sessions.cancel",
+            origin: RequestOrigin::User,
+            seq: 0,
             params: json!({"id": id}),
             kind: RequestKind::SessionCancel { id: id.to_string() },
         }
@@ -765,6 +868,8 @@ impl AppModel {
     pub fn session_close_request(id: &str) -> RequestSpec {
         RequestSpec {
             method: "sessions.close",
+            origin: RequestOrigin::User,
+            seq: 0,
             params: json!({"id": id}),
             kind: RequestKind::SessionClose { id: id.to_string() },
         }
@@ -773,6 +878,8 @@ impl AppModel {
     pub fn session_recover_request(id: &str) -> RequestSpec {
         RequestSpec {
             method: "sessions.recover",
+            origin: RequestOrigin::User,
+            seq: 0,
             params: json!({"id": id}),
             kind: RequestKind::SessionRecover { id: id.to_string() },
         }
@@ -787,6 +894,8 @@ impl AppModel {
             .to_string();
         Ok(RequestSpec {
             method: "approvals.decide",
+            origin: RequestOrigin::User,
+            seq: 0,
             params,
             kind: RequestKind::ApprovalDecide { id, approve },
         })
@@ -794,16 +903,87 @@ impl AppModel {
 
     pub fn initial_refresh_requests(&mut self) -> Vec<RequestSpec> {
         let mut out = vec![
-            Self::doctor_request(),
-            Self::settings_get_request(),
-            Self::keys_list_request(),
-            Self::profiles_request(),
-            Self::sessions_list_request(),
-            Self::approvals_list_request(),
+            Self::doctor_request().background(),
+            Self::settings_get_request().background(),
+            Self::keys_list_request().background(),
+            Self::profiles_request().background(),
+            Self::sessions_list_request().background(),
+            Self::approvals_list_request().background(),
         ];
-        out.push(self.audit_query_request());
-        out.push(self.audit_stats_request());
+        out.push(self.audit_query_request().background());
+        out.push(self.audit_stats_request().background());
         out
+    }
+
+    /// Assign a monotonic sequence to a request before dispatch. User actions
+    /// keep origin User; background refreshes must carry Background.
+    pub fn issue_request(&mut self, mut spec: RequestSpec) -> RequestSpec {
+        self.next_request_seq += 1;
+        spec.seq = self.next_request_seq;
+        spec
+    }
+
+    /// Background refresh requests triggered by a sidecar event. They are
+    /// always marked Background so they update state without overwriting the
+    /// most recent user operation feedback.
+    pub fn background_specs_for_event(&self, event: &Event) -> Vec<RequestSpec> {
+        let mut specs = Vec::new();
+        let data = event.data.as_ref();
+        let id = data
+            .and_then(|d| d.get("id"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let session_id = data
+            .and_then(|d| d.get("session_id"))
+            .and_then(Value::as_str)
+            .unwrap_or(id);
+        let selected = self
+            .sessions
+            .selected_session_id
+            .as_deref()
+            .unwrap_or("");
+        if event.event == "session.updated" {
+            specs.push(Self::sessions_list_request().background());
+            specs.push(Self::approvals_list_request().background());
+            if !id.is_empty() && selected == id {
+                specs.push(Self::session_detail_request(id).background());
+                specs.push(Self::session_audit_request(id).background());
+            }
+        } else if event.event.starts_with("approval.") {
+            specs.push(Self::approvals_list_request().background());
+            specs.push(Self::sessions_list_request().background());
+            if !session_id.is_empty() && selected == session_id {
+                specs.push(Self::session_detail_request(session_id).background());
+                specs.push(Self::session_audit_request(session_id).background());
+            }
+        } else if event.event == "keys.updated" {
+            specs.push(Self::keys_list_request().background());
+        } else if event.event == "settings.updated" || event.event == "service.updated" {
+            specs.push(Self::status_request().background());
+            specs.push(Self::settings_get_request().background());
+        }
+        specs
+    }
+
+    /// Record a local validation/error failure as the latest user feedback.
+    /// Bumps the sequence guard so late responses from earlier requests cannot
+    /// overwrite it.
+    pub fn record_local_failure(&mut self, workspace: Workspace, message: impl Into<String>) {
+        self.next_request_seq += 1;
+        let seq = self.next_request_seq;
+        self.last_feedback_seq = seq;
+        let message = message.into();
+        self.last_action = Some(format!("操作失败：{message}"));
+        self.last_error = Some(message.clone());
+        match workspace {
+            Workspace::Overview => self.overview.set_error(message),
+            Workspace::Keys => self.keys.set_error(message),
+            Workspace::Settings => self.settings.set_error(message),
+            Workspace::History => {
+                self.audit.set_error(message.clone());
+                self.sessions.set_error(message);
+            }
+        }
     }
 
     // ---- result application -------------------------------------------------
@@ -851,11 +1031,12 @@ impl AppModel {
             RequestKind::Status => {
                 let status = self.overview.apply_status_value(value)?;
                 self.overview.status = Some(status.clone());
-                self.overview.last_result = Some("已刷新运行状态".into());
+                let msg = format!("已刷新状态：{}", self.overview.summary_line);
+                self.overview.last_result = Some(msg.clone());
                 if !status.url.is_empty() {
                     self.connection_url = status.url.clone();
                 }
-                Ok(Some(format!("已刷新状态：{}", self.overview.summary_line)))
+                Ok(Some(msg))
             }
             RequestKind::Doctor => {
                 let report = self.overview.apply_doctor_value(value)?;
@@ -989,20 +1170,331 @@ impl AppModel {
         }
     }
 
-    /// Apply an IPC result for the request kind produced by a builder above.
-    pub fn apply_result(&mut self, kind: RequestKind, result: Result<Value, SidecarError>) {
-        match result {
-            Ok(value) => match self.apply_inner(&kind, &value) {
-                Ok(message) => {
-                    if let Some(msg) = message {
-                        self.succeed(msg);
+    fn capture_feedback(&self) -> FeedbackSnapshot {
+        FeedbackSnapshot {
+            last_action: self.last_action.clone(),
+            last_error: self.last_error.clone(),
+            overview_last_result: self.overview.last_result.clone(),
+            overview_error: self.overview.error.clone(),
+            keys_last_result: self.keys.last_result.clone(),
+            keys_error: self.keys.error.clone(),
+            settings_last_result: self.settings.last_result.clone(),
+            settings_error: self.settings.error.clone(),
+            audit_last_result: self.audit.last_result.clone(),
+            audit_error: self.audit.error.clone(),
+            sessions_last_result: self.sessions.last_result.clone(),
+            sessions_error: self.sessions.error.clone(),
+        }
+    }
+
+    fn restore_feedback(&mut self, snap: FeedbackSnapshot) {
+        self.last_action = snap.last_action;
+        self.last_error = snap.last_error;
+        self.overview.last_result = snap.overview_last_result;
+        self.overview.error = snap.overview_error;
+        self.keys.last_result = snap.keys_last_result;
+        self.keys.error = snap.keys_error;
+        self.settings.last_result = snap.settings_last_result;
+        self.settings.error = snap.settings_error;
+        self.audit.last_result = snap.audit_last_result;
+        self.audit.error = snap.audit_error;
+        self.sessions.last_result = snap.sessions_last_result;
+        self.sessions.error = snap.sessions_error;
+    }
+
+    fn domains_for(kind: &RequestKind) -> Vec<&'static str> {
+        match kind {
+            RequestKind::Status | RequestKind::Pause => vec!["overview_status"],
+            RequestKind::Doctor => vec!["overview_doctor"],
+            RequestKind::KeysList
+            | RequestKind::KeyCreate
+            | RequestKind::KeyRotate { .. }
+            | RequestKind::KeySetDisabled { .. }
+            | RequestKind::KeyUpdate
+            | RequestKind::KeyRevoke { .. } => vec!["keys"],
+            RequestKind::ProfilesList => vec!["keys_profiles"],
+            RequestKind::SettingsGet | RequestKind::SettingsUpdate => vec!["settings"],
+            RequestKind::AuditQuery
+            | RequestKind::AuditNextPage
+            | RequestKind::AuditPrevPage => vec!["audit_page"],
+            RequestKind::AuditStats => vec!["audit_stats"],
+            RequestKind::Screenshot { .. } => vec!["screenshot"],
+            RequestKind::SessionsList | RequestKind::SessionCancel { .. } => {
+                vec!["sessions_list"]
+            }
+            RequestKind::SessionClose { .. } | RequestKind::SessionRecover { .. } => {
+                vec!["sessions_list", "session_detail"]
+            }
+            RequestKind::SessionDetail { .. } => vec!["session_detail"],
+            RequestKind::SessionAudit { .. } => vec!["session_audit"],
+            RequestKind::ApprovalsList => vec!["approvals"],
+            RequestKind::ApprovalDecide { .. } => {
+                vec!["approvals", "sessions_list", "session_detail"]
+            }
+        }
+    }
+
+    /// Feedback text derived from a result payload without mutating state. Used
+    /// when a user response is newer than the last feedback but its state is
+    /// stale (a newer background refresh already applied newer state).
+    fn derive_feedback(&self, kind: &RequestKind, value: &Value) -> Option<String> {
+        match kind {
+            RequestKind::Status => {
+                let st: StatusInfo = serde_json::from_value(value.clone()).ok()?;
+                Some(format!(
+                    "已刷新状态：版本 {} · pid {} · 活跃子进程 {} · ego-browser: {}",
+                    if st.version.is_empty() { "?" } else { &st.version },
+                    st.pid,
+                    st.active_children,
+                    if st.ego_browser_path.is_empty() {
+                        "(未配置)"
                     } else {
-                        self.last_error = None;
+                        &st.ego_browser_path
+                    }
+                ))
+            }
+            RequestKind::Doctor => {
+                let doc: DoctorReport = serde_json::from_value(value.clone()).ok()?;
+                Some(doc.summary())
+            }
+            RequestKind::Pause => {
+                let st: StatusInfo = serde_json::from_value(value.clone()).ok()?;
+                Some(if st.paused {
+                    "服务已全局暂停：新调用将被拒绝，在途调用已取消".into()
+                } else {
+                    "服务已恢复运行".into()
+                })
+            }
+            RequestKind::KeysList => Some(format!(
+                "已加载 Key：{} 个",
+                value.get("keys").and_then(Value::as_array).map(|a| a.len()).unwrap_or(0)
+            )),
+            RequestKind::ProfilesList => Some(format!(
+                "已加载运行时 Profile：{} 个",
+                value.get("profiles").and_then(Value::as_array).map(|a| a.len()).unwrap_or(0)
+            )),
+            RequestKind::KeyCreate | RequestKind::KeyRotate { .. } => {
+                let key: super::keys::KeyRecord = serde_json::from_value(value.get("key")?.clone()).ok()?;
+                let title = if matches!(kind, RequestKind::KeyCreate) {
+                    "已创建 Key"
+                } else {
+                    "已轮换 Key"
+                };
+                Some(format!("{title}：{}（{}）", key.name, key.id))
+            }
+            RequestKind::KeyUpdate => {
+                let key: super::keys::KeyRecord = serde_json::from_value(value.get("key")?.clone()).ok()?;
+                Some(format!("已更新 Key：{}（{}）", key.name, key.id))
+            }
+            RequestKind::KeySetDisabled { id, disabled } => Some(format!(
+                "已{} Key：{}",
+                if *disabled { "禁用" } else { "启用" },
+                id
+            )),
+            RequestKind::KeyRevoke { .. } => {
+                let key: super::keys::KeyRecord = serde_json::from_value(value.get("key")?.clone()).ok()?;
+                Some(format!("已撤销 Key：{}（{}）", key.name, key.id))
+            }
+            RequestKind::SettingsGet => {
+                let url = value.get("url").and_then(Value::as_str).unwrap_or_default();
+                Some(format!("已加载监听与数据设置：{url}"))
+            }
+            RequestKind::SettingsUpdate => {
+                let url = value.get("url").and_then(Value::as_str).unwrap_or_default();
+                let addr = value
+                    .get("listen_addr")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                Some(format!("已保存并生效：{url}（监听 {addr}）"))
+            }
+            RequestKind::AuditQuery
+            | RequestKind::AuditNextPage
+            | RequestKind::AuditPrevPage => {
+                let items = value.get("items").and_then(Value::as_array).map(|a| a.len()).unwrap_or(0);
+                let total = value.get("total").and_then(Value::as_u64).unwrap_or(items as u64);
+                Some(format!("已加载活动历史：{items} 条（总计 {total}）"))
+            }
+            RequestKind::AuditStats => {
+                let stats = super::audit::AuditStats::from_value(value).ok()?;
+                Some(format!(
+                    "统计已更新：总计 {}，错误 {}，拒绝 {}",
+                    stats.total, stats.error_count, stats.denied_count
+                ))
+            }
+            RequestKind::Screenshot { id } => {
+                let size = value.get("size_bytes").and_then(Value::as_u64).unwrap_or(0);
+                Some(format!("已加载截图 {id}（{size} 字节）"))
+            }
+            RequestKind::SessionsList => Some(format!(
+                "已加载会话：{} 个",
+                value.get("sessions").and_then(Value::as_array).map(|a| a.len()).unwrap_or(0)
+            )),
+            RequestKind::ApprovalsList => {
+                let pending = value
+                    .get("approvals")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter(|a| a.get("status").and_then(Value::as_str) == Some("awaiting_user_approval"))
+                            .count()
+                    })
+                    .unwrap_or(0);
+                Some(format!("已加载授权请求：{pending} 个待处理"))
+            }
+            RequestKind::SessionDetail { .. } => Some("已加载会话详情".into()),
+            RequestKind::SessionAudit { .. } => Some(format!(
+                "已加载会话审计记录：{} 条",
+                value.get("items").and_then(Value::as_array).map(|a| a.len()).unwrap_or(0)
+            )),
+            RequestKind::ApprovalDecide { approve, id } => Some(if *approve {
+                format!("已授权恢复（approval {id}），Agent 需重新 snapshot 后继续")
+            } else {
+                format!("已拒绝恢复（approval {id}）")
+            }),
+            RequestKind::SessionCancel { id } => {
+                let canceled = value.get("canceled").and_then(Value::as_u64).unwrap_or(0);
+                Some(format!("已取消会话 {id} 的在途调用（{canceled} 个）"))
+            }
+            RequestKind::SessionClose { .. } => {
+                let id = value
+                    .get("session")
+                    .and_then(|s| s.get("id"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                Some(format!("已关闭会话 {id}"))
+            }
+            RequestKind::SessionRecover { .. } => {
+                let sess = value.get("session")?;
+                let id = sess.get("id").and_then(Value::as_str).unwrap_or_default();
+                let state = sess.get("state").and_then(Value::as_str).unwrap_or("unknown");
+                Some(format!("已恢复会话 {id}（state={state}）"))
+            }
+        }
+    }
+
+    /// Apply a sequenced response (UI path). Background responses update state
+    /// silently; user responses keep their latest success/error feedback and
+    /// stale/out-of-order responses never overwrite newer feedback or state.
+    pub fn apply_response(
+        &mut self,
+        spec: &RequestSpec,
+        result: Result<Value, SidecarError>,
+    ) {
+        self.apply_meta(spec.kind.clone(), spec.origin, spec.seq, result);
+    }
+
+    /// Unsequenced direct apply (legacy/tests): behaves like the latest user
+    /// operation without ordering checks.
+    pub fn apply_result(&mut self, kind: RequestKind, result: Result<Value, SidecarError>) {
+        self.apply_meta(kind, RequestOrigin::User, 0, result);
+    }
+
+    fn apply_meta(
+        &mut self,
+        kind: RequestKind,
+        origin: RequestOrigin,
+        seq: u64,
+        result: Result<Value, SidecarError>,
+    ) {
+        let domains = Self::domains_for(&kind);
+        let stale_state = seq != 0
+            && domains.iter().any(|d| self.domain_seq.get(d).copied().unwrap_or(0) > seq);
+        let feedback_allowed = match origin {
+            RequestOrigin::Background => false,
+            RequestOrigin::User => seq == 0 || seq >= self.last_feedback_seq,
+        };
+        let before = self.capture_feedback();
+        match result {
+            Ok(value) => {
+                if stale_state {
+                    if feedback_allowed {
+                        // Key create/rotate carry the one-time secret; preserve
+                        // that user-visible side effect even if a background
+                        // list refresh (triggered by keys.updated) already
+                        // applied newer key metadata.
+                        let msg = match kind {
+                            RequestKind::KeyCreate | RequestKind::KeyRotate { .. } => {
+                                match self.apply_inner(&kind, &value) {
+                                    Ok(message) => message.or_else(|| self.derive_feedback(&kind, &value)),
+                                    Err(err) => {
+                                        self.restore_feedback(before);
+                                        self.fail(&kind, err);
+                                        Some(String::new())
+                                    }
+                                }
+                            }
+                            _ => self.derive_feedback(&kind, &value),
+                        };
+                        if let Some(msg) = msg {
+                            if msg.is_empty() {
+                                // failure already recorded
+                            } else {
+                                self.succeed(msg);
+                            }
+                        } else {
+                            self.succeed("操作已完成");
+                        }
+                        if seq > 0 {
+                            self.last_feedback_seq = seq;
+                        }
+                    } else {
+                        self.restore_feedback(before);
+                    }
+                } else {
+                    match self.apply_inner(&kind, &value) {
+                        Ok(message) => {
+                            if feedback_allowed {
+                                if let Some(msg) = message {
+                                    self.succeed(msg);
+                                } else {
+                                    self.last_error = None;
+                                }
+                                if seq > 0 {
+                                    self.last_feedback_seq = seq;
+                                }
+                            } else {
+                                self.restore_feedback(before);
+                            }
+                        }
+                        Err(err) => {
+                            if feedback_allowed {
+                                self.fail(&kind, err);
+                                if seq > 0 {
+                                    self.last_feedback_seq = seq;
+                                }
+                            } else {
+                                self.restore_feedback(before);
+                            }
+                        }
                     }
                 }
-                Err(err) => self.fail(&kind, err),
-            },
-            Err(err) => self.fail(&kind, err.to_string()),
+                if seq > 0 {
+                    for d in domains {
+                        let entry = self.domain_seq.entry(d).or_insert(0);
+                        if *entry < seq {
+                            *entry = seq;
+                        }
+                    }
+                }
+            }
+            Err(err) => {
+                if feedback_allowed {
+                    self.fail(&kind, err.to_string());
+                    if seq > 0 {
+                        self.last_feedback_seq = seq;
+                    }
+                } else {
+                    self.restore_feedback(before);
+                }
+                if seq > 0 {
+                    for d in domains {
+                        let entry = self.domain_seq.entry(d).or_insert(0);
+                        if *entry < seq {
+                            *entry = seq;
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -1175,4 +1667,291 @@ mod tests {
         assert!(!model.apply_text_key(TextFieldId::KeyName, "enter", None));
         assert_eq!(model.field_text(TextFieldId::KeyName), "d");
     }
+
+    fn ok_session(id: &str, state: &str) -> Value {
+        json!({"session": {"id": id, "state": state, "ownership": if state == "waiting_user" { "agentDelegatedToUser" } else { "agent" }}})
+    }
+
+    #[test]
+    fn test_feedback_survives_background_refresh_and_late_responses() {
+        let mut model = AppModel::default();
+        model.apply_result(
+            RequestKind::SessionsList,
+            Ok(json!({"sessions": [{"id": "s1", "state": "waiting_user", "ownership": "agentDelegatedToUser", "profile": "Default"}]})),
+        );
+        model.apply_result(
+            RequestKind::SessionDetail { id: "s1".into() },
+            Ok(ok_session("s1", "waiting_user")),
+        );
+        model.apply_result(
+            RequestKind::ApprovalsList,
+            Ok(json!({"approvals": [{"id": "appr_1", "session_id": "s1", "status": "awaiting_user_approval", "expires_at": "2026-12-18T15:02:00Z"}]})),
+        );
+
+        // 1) User recover then background event-triggered sessions list.
+        let recover = model.issue_request(AppModel::session_recover_request("s1"));
+        let bg_list = model.issue_request(AppModel::sessions_list_request().background());
+        model.apply_response(&recover, Ok(ok_session("s1", "active")));
+        assert_eq!(
+            model.sessions.last_result.as_deref(),
+            Some("已恢复会话 s1（state=active）")
+        );
+        assert!(model.last_action.as_deref().unwrap().contains("已恢复会话 s1"));
+        model.apply_response(
+            &bg_list,
+            Ok(json!({"sessions": [{"id": "s1", "state": "active", "profile": "Default"}]})),
+        );
+        assert_eq!(
+            model.sessions.last_result.as_deref(),
+            Some("已恢复会话 s1（state=active）"),
+            "background list must not overwrite recover feedback"
+        );
+        assert!(model.last_action.as_deref().unwrap().contains("已恢复会话 s1"));
+        assert_eq!(model.sessions.sessions[0].state, "active");
+
+        // 2) Remote close background refresh keeps prior user feedback while
+        // syncing list, selected detail and pending approvals.
+        let bg_list2 = model.issue_request(AppModel::sessions_list_request().background());
+        let bg_detail = model.issue_request(AppModel::session_detail_request("s1").background());
+        let bg_appr = model.issue_request(AppModel::approvals_list_request().background());
+        model.apply_response(&bg_list2, Ok(json!({"sessions": [{"id": "s1", "state": "closed"}]})));
+        model.apply_response(&bg_detail, Ok(ok_session("s1", "closed")));
+        model.apply_response(
+            &bg_appr,
+            Ok(json!({"approvals": [{"id": "appr_1", "session_id": "s1", "status": "canceled"}]})),
+        );
+        assert_eq!(model.sessions.sessions[0].state, "closed");
+        assert_eq!(model.sessions.selected_session.as_ref().unwrap().state, "closed");
+        assert!(model.sessions.pending_approvals().is_empty());
+        assert_eq!(model.sessions.approvals[0].status, "canceled");
+        assert!(model.last_action.as_deref().unwrap().contains("已恢复会话 s1"));
+
+        // 3) Out-of-order user responses: newer close applied first; late older
+        // recover must not revert state or feedback.
+        let recover = model.issue_request(AppModel::session_recover_request("s1"));
+        let close = model.issue_request(AppModel::session_close_request("s1"));
+        model.apply_response(&close, Ok(ok_session("s1", "closed")));
+        assert!(model.last_action.as_deref().unwrap().contains("已关闭会话 s1"));
+        model.apply_response(&recover, Ok(ok_session("s1", "active")));
+        assert!(model.last_action.as_deref().unwrap().contains("已关闭会话 s1"));
+        assert_eq!(model.sessions.sessions[0].state, "closed");
+        assert_eq!(model.sessions.last_result.as_deref(), Some("已关闭会话 s1"));
+
+        // 4) Older user error late after newer user success is ignored.
+        let save_err = model.issue_request(model.settings_update_request().unwrap());
+        let save_ok = model.issue_request(model.settings_update_request().unwrap());
+        model.apply_response(
+            &save_ok,
+            Ok(json!({"settings": {}, "url": "http://127.0.0.1:38471/mcp", "listen_addr": "127.0.0.1:38471"})),
+        );
+        assert!(model
+            .last_action
+            .as_deref()
+            .unwrap()
+            .contains("已保存并生效：http://127.0.0.1:38471/mcp"));
+        model.apply_response(
+            &save_err,
+            Err(SidecarError::Remote(crate::ipc::IpcError {
+                code: "listen_failed".into(),
+                message: "late failure".into(),
+            })),
+        );
+        assert!(model.last_action.as_deref().unwrap().contains("已保存并生效"));
+        assert!(model.last_error.is_none());
+        assert!(model.settings.error.is_none());
+
+        // Background settings.get after save keeps the update feedback.
+        let bg_get = model.issue_request(AppModel::settings_get_request().background());
+        model.apply_response(
+            &bg_get,
+            Ok(json!({"settings": {}, "url": "http://127.0.0.1:38471/mcp", "listen_addr": "127.0.0.1:38471"})),
+        );
+        assert!(model.settings.last_result.as_deref().unwrap().contains("已保存并生效"));
+        assert!(model.last_action.as_deref().unwrap().contains("已保存并生效"));
+
+        // 5) Overview refresh: status user + doctor background keeps status text.
+        let status = model.issue_request(AppModel::status_request());
+        let doctor = model.issue_request(AppModel::doctor_request().background());
+        model.apply_response(
+            &status,
+            Ok(json!({"version": "0.1.0-internal.1", "pid": 7, "active_children": 0, "ego_browser_path": "/bin/fakeego", "url": "http://127.0.0.1:38471/mcp"})),
+        );
+        model.apply_response(
+            &doctor,
+            Ok(json!({"compatible": true, "run_version": "0.6.5", "skill_version": "2.3.1"})),
+        );
+        assert!(model.last_action.as_deref().unwrap().contains("已刷新状态"));
+        assert!(model.overview.doctor.is_some());
+        assert!(model.overview.last_result.as_deref().unwrap().contains("已刷新状态"));
+
+        // 6) Pause feedback survives service.updated background settings/status.
+        let pause = model.issue_request(AppModel::pause_request(true));
+        let bg_get2 = model.issue_request(AppModel::settings_get_request().background());
+        model.apply_response(
+            &pause,
+            Ok(json!({"version": "0.1.0-internal.1", "pid": 7, "paused": true, "url": "http://127.0.0.1:38471/mcp"})),
+        );
+        let pause_feedback = model.last_action.clone().unwrap();
+        assert!(pause_feedback.contains("服务已全局暂停"));
+        model.apply_response(
+            &bg_get2,
+            Ok(json!({"settings": {}, "url": "http://127.0.0.1:38471/mcp", "listen_addr": "127.0.0.1:38471"})),
+        );
+        assert_eq!(model.last_action.as_deref(), Some(pause_feedback.as_str()));
+        assert!(model.overview.last_result.as_deref().unwrap().contains("服务已全局暂停"));
+        assert!(model.overview.status.as_ref().unwrap().paused);
+
+        // 7) Background error never overwrites user success feedback.
+        let user_close = model.issue_request(AppModel::session_close_request("s1"));
+        let bg_get3 = model.issue_request(AppModel::settings_get_request().background());
+        model.apply_response(&user_close, Ok(ok_session("s1", "closed")));
+        let feedback = model.last_action.clone().unwrap();
+        model.apply_response(
+            &bg_get3,
+            Err(SidecarError::Remote(crate::ipc::IpcError {
+                code: "store_unavailable".into(),
+                message: "background failure".into(),
+            })),
+        );
+        assert_eq!(model.last_action.as_deref(), Some(feedback.as_str()));
+        assert!(model.last_error.is_none());
+        assert!(model.settings.error.is_none());
+
+        // 8) Local validation failure counts as latest user feedback; a late
+        // response for an earlier request cannot replace it.
+        let older = model.issue_request(model.settings_update_request().unwrap());
+        model.record_local_failure(Workspace::Settings, "invalid_listen_port: bad port".to_string());
+        model.apply_response(
+            &older,
+            Ok(json!({"settings": {}, "url": "http://127.0.0.1:38471/mcp", "listen_addr": "127.0.0.1:38471"})),
+        );
+        assert!(model.last_action.as_deref().unwrap().contains("invalid_listen_port"));
+        assert!(model.settings.error.as_deref().unwrap().contains("invalid_listen_port"));
+        assert!(model.last_error.is_some());
+    }
+
+    #[test]
+    fn test_background_specs_for_events_and_remote_close_sync() {
+        let mut model = AppModel::default();
+        model.apply_result(
+            RequestKind::SessionsList,
+            Ok(json!({"sessions": [{"id": "s1", "state": "waiting_user", "ownership": "agentDelegatedToUser"}]})),
+        );
+        model.apply_result(
+            RequestKind::SessionDetail { id: "s1".into() },
+            Ok(ok_session("s1", "waiting_user")),
+        );
+        model.apply_result(
+            RequestKind::ApprovalsList,
+            Ok(json!({"approvals": [{"id": "appr_1", "session_id": "s1", "status": "awaiting_user_approval", "expires_at": "2026-12-18T15:02:00Z"}]})),
+        );
+        let now = crate::model::parse_rfc3339_utc("2026-12-18T15:01:00Z").unwrap();
+        model.sessions.open_approval_dialog("appr_1", now).unwrap();
+
+        // session.updated for the selected session triggers list + approvals +
+        // detail + audit background refreshes.
+        let ev = Event {
+            v: IPC_VERSION,
+            event: "session.updated".into(),
+            seq: 1,
+            data: Some(json!({"id": "s1", "state": "closed"})),
+        };
+        let specs = model.background_specs_for_event(&ev);
+        assert_eq!(specs.len(), 4);
+        assert!(specs.iter().all(|s| s.origin == RequestOrigin::Background));
+        assert_eq!(specs[0].method, "sessions.list");
+        assert_eq!(specs[1].method, "approvals.list");
+        assert_eq!(specs[2].method, "sessions.get");
+        assert_eq!(specs[3].method, "audit.session");
+
+        // Apply the background refresh responses: list/detail/pending approval
+        // and the open dialog all sync to the remote close.
+        let list_spec = model.issue_request(specs[0].clone());
+        let appr_spec = model.issue_request(specs[1].clone());
+        let detail_spec = model.issue_request(specs[2].clone());
+        let audit_spec = model.issue_request(specs[3].clone());
+        model.apply_response(&list_spec, Ok(json!({"sessions": [{"id": "s1", "state": "closed"}]})));
+        model.apply_response(
+            &appr_spec,
+            Ok(json!({"approvals": [{"id": "appr_1", "session_id": "s1", "status": "canceled"}]})),
+        );
+        model.apply_response(&detail_spec, Ok(ok_session("s1", "closed")));
+        model.apply_response(
+            &audit_spec,
+            Ok(json!({"items": [{"id": "r1", "tool": "session_close", "result_status": "success"}]})),
+        );
+        assert_eq!(model.sessions.sessions[0].state, "closed");
+        assert_eq!(model.sessions.selected_session.as_ref().unwrap().state, "closed");
+        assert!(model.sessions.pending_approvals().is_empty());
+        assert!(model.sessions.dialog.is_none());
+        assert!(model.sessions.audit_rows.iter().any(|r| r.tool == "session_close"));
+
+        // Approval events refresh approvals/sessions (and selected detail if
+        // the event belongs to the selected session).
+        let ev2 = Event {
+            v: IPC_VERSION,
+            event: "approval.decided".into(),
+            seq: 2,
+            data: Some(json!({"id": "appr_1", "session_id": "s1", "status": "approved"})),
+        };
+        let specs2 = model.background_specs_for_event(&ev2);
+        assert!(specs2.iter().any(|s| s.method == "approvals.list"));
+        assert!(specs2.iter().any(|s| s.method == "sessions.list"));
+        assert!(specs2.iter().any(|s| s.method == "sessions.get"));
+        assert!(specs2.iter().all(|s| s.origin == RequestOrigin::Background));
+
+        let keys_ev = Event { v: IPC_VERSION, event: "keys.updated".into(), seq: 3, data: Some(json!({"id": "k1", "action": "update"})) };
+        let ks = model.background_specs_for_event(&keys_ev);
+        assert_eq!(ks.len(), 1);
+        assert_eq!(ks[0].method, "keys.list");
+        assert_eq!(ks[0].origin, RequestOrigin::Background);
+
+        let settings_ev = Event { v: IPC_VERSION, event: "service.updated".into(), seq: 4, data: Some(json!({"paused": true})) };
+        let ss = model.background_specs_for_event(&settings_ev);
+        assert_eq!(ss.len(), 2);
+        assert_eq!(ss[0].method, "system.status");
+        assert_eq!(ss[1].method, "settings.get");
+        assert!(ss.iter().all(|s| s.origin == RequestOrigin::Background));
+
+        // initial refresh requests are all background.
+        let initial = model.initial_refresh_requests();
+        assert!(!initial.is_empty());
+        assert!(initial.iter().all(|s| s.origin == RequestOrigin::Background));
+    }
+
+
+    #[test]
+    fn test_one_time_secret_survives_late_response_after_background_keys_refresh() {
+        let mut model = AppModel::default();
+        let key = json!({
+            "id": "k1", "name": "desktop-key", "profile": "Default",
+            "scopes": ["session", "read", "action", "batch", "handoff"],
+            "advanced": {"page_script": false, "cdp": false, "file_upload": false, "file_download": false},
+            "allowed_domains": [], "disabled": false, "revoked": false,
+            "created_at": "2026-12-18T00:00:00Z", "updated_at": "2026-12-18T00:00:00Z"
+        });
+        // User rotates; sidecar emits keys.updated before the IPC response, so a
+        // background keys.list refresh can apply first.
+        let rotate = model.issue_request(AppModel::key_rotate_request("k1"));
+        let bg_list = model.issue_request(AppModel::keys_list_request().background());
+        model.apply_response(&bg_list, Ok(json!({"keys": [key.clone()]})));
+        assert_eq!(model.keys.secret_display(), None);
+        model.apply_response(
+            &rotate,
+            Ok(json!({"key": key, "token": "egomcp_late_rotate_secret"})),
+        );
+        assert_eq!(model.keys.secret_display(), Some("egomcp_late_rotate_secret"));
+        assert!(model.last_action.as_deref().unwrap().contains("已轮换 Key"));
+        assert!(model.keys.last_result.as_deref().unwrap().contains("已轮换 Key"));
+        // Refresh list again; secret remains until user copies/clears it.
+        model.apply_result(
+            RequestKind::KeysList,
+            Ok(json!({"keys": [key]})),
+        );
+        assert_eq!(model.keys.secret_display(), Some("egomcp_late_rotate_secret"));
+        let copied = model.keys.copy_secret_and_clear().expect("secret copy");
+        assert_eq!(copied, "egomcp_late_rotate_secret");
+        assert_eq!(model.keys.secret_display(), None);
+    }
+
 }

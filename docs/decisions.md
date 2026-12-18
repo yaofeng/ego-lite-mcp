@@ -79,3 +79,10 @@ Athena 要求在当前 M0 测试夹具中加入两类场景，并据此约束 Ta
 - **审计筛选参数**：Go `store.AuditFilter` 增加 JSON tags（`key_id`/`tool`/`status`/`decision`/`session_id`/`from_ms`/`to_ms`/`limit`/`cursor`），桌面端筛选/分页使用 sidecar 返回的游标栈。
 - **审批显式确认**：任何 sidecar 事件都不会自动创建/提交审批决定；必须打开确认框并显式点击授权/拒绝，过期不可提交。
 - **验证边界**：Linux 上以 `cargo test`（39 单测 + 真实 sidecar 四工作区集成测试）、`verify-s1.sh`、`cargo check --target x86_64-apple-darwin` 验证；Windows 交叉检查受本机缺 `llvm-rc` 限制，留给 Task 21 原生构建/实机验证。
+
+
+## G2 复测整改决策（2026-12-19）
+
+- **反馈与状态分离**：请求区分 User/Background 并带单调 seq；Background 只静默更新状态，恢复反馈字段；User 反馈按 `last_feedback_seq` 只接受不早于已应用反馈的结果；状态按域 `domain_seq` 忽略迟到旧响应；一次性 secret 等关键用户副作用在迟到响应中仍保留。
+- **事件驱动的跨入口同步**：Go 会话管理器在所有入口（MCP 工具、IPC）统一发出会话/审批事件；关闭/撤销取消待处理审批；桌面按统一事件映射进行后台刷新（含选中会话详情与审计），远程 MCP 关闭后列表/详情/待审批/确认框自动同步。
+- **回归方式**：模型级乱序/后台刷新测试 + Go 事件单测 + 真实 Go sidecar/MCP 到桌面事件映射集成测试。

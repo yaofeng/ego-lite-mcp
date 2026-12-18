@@ -163,34 +163,22 @@ impl AppView {
     }
 
     fn fail_local(&mut self, cx: &mut Context<Self>, workspace: Workspace, message: String) {
-        {
-            let mut m = self.model.borrow_mut();
-            m.last_action = Some(format!("操作失败：{message}"));
-            m.last_error = Some(message.clone());
-            match workspace {
-                Workspace::Overview => m.overview.set_error(message),
-                Workspace::Keys => m.keys.set_error(message),
-                Workspace::Settings => m.settings.set_error(message),
-                Workspace::History => m.audit.set_error(message),
-            }
-        }
+        self.model.borrow_mut().record_local_failure(workspace, message);
         cx.notify();
     }
 
     pub(crate) fn send_spec(&mut self, cx: &mut Context<Self>, spec: RequestSpec) {
+        let spec = { self.model.borrow_mut().issue_request(spec) };
         let sidecar = self.slot.current();
         cx.spawn(async move |this, cx| {
-            let RequestSpec {
-                method,
-                params,
-                kind,
-            } = spec;
+            let method = spec.method;
+            let params = spec.params.clone();
             let result = cx
                 .background_executor()
                 .spawn(async move { sidecar.request(method, params) })
                 .await;
             let _ = this.update(cx, |view, cx| {
-                view.model.borrow_mut().apply_result(kind, result);
+                view.model.borrow_mut().apply_response(&spec, result);
                 cx.notify();
             });
         })
@@ -225,7 +213,13 @@ impl AppView {
     }
 
     pub(crate) fn refresh_overview(&mut self, cx: &mut Context<Self>) {
-        self.send_specs(cx, vec![AppModel::status_request(), AppModel::doctor_request()]);
+        self.send_specs(
+            cx,
+            vec![
+                AppModel::status_request(),
+                AppModel::doctor_request().background(),
+            ],
+        );
     }
 
     pub(crate) fn run_doctor(&mut self, cx: &mut Context<Self>) {
@@ -257,7 +251,10 @@ impl AppView {
     pub(crate) fn keys_refresh(&mut self, cx: &mut Context<Self>) {
         self.send_specs(
             cx,
-            vec![AppModel::keys_list_request(), AppModel::profiles_request()],
+            vec![
+                AppModel::keys_list_request(),
+                AppModel::profiles_request().background(),
+            ],
         );
     }
 
@@ -362,7 +359,10 @@ impl AppView {
     pub(crate) fn settings_refresh(&mut self, cx: &mut Context<Self>) {
         self.send_specs(
             cx,
-            vec![AppModel::settings_get_request(), AppModel::status_request()],
+            vec![
+                AppModel::settings_get_request(),
+                AppModel::status_request().background(),
+            ],
         );
     }
 
@@ -393,7 +393,7 @@ impl AppView {
         let (query, stats) = {
             let mut m = self.model.borrow_mut();
             let q = m.audit_query_request();
-            let s = m.audit_stats_request();
+            let s = m.audit_stats_request().background();
             (q, s)
         };
         self.send_specs(cx, vec![query, stats]);
@@ -441,7 +441,7 @@ impl AppView {
             cx,
             vec![
                 AppModel::sessions_list_request(),
-                AppModel::approvals_list_request(),
+                AppModel::approvals_list_request().background(),
             ],
         );
     }
@@ -451,7 +451,7 @@ impl AppView {
             cx,
             vec![
                 AppModel::session_detail_request(id),
-                AppModel::session_audit_request(id),
+                AppModel::session_audit_request(id).background(),
             ],
         );
     }
@@ -505,25 +505,16 @@ impl AppView {
         cx.spawn(async move |this, cx| {
             while let Ok(event) = rx.recv().await {
                 let _ = this.update(cx, |view, cx| {
-                    let pushed = view.model.borrow_mut().push_event(&event);
-                    if pushed {
-                        let specs = match event.event.as_str() {
-                            "keys.updated" => vec![AppModel::keys_list_request()],
-                            "settings.updated" | "service.updated" => {
-                                vec![AppModel::status_request(), AppModel::settings_get_request()]
-                            }
-                            "session.updated" => vec![
-                                AppModel::sessions_list_request(),
-                                AppModel::approvals_list_request(),
-                            ],
-                            "approval.decided" => vec![
-                                AppModel::approvals_list_request(),
-                                AppModel::sessions_list_request(),
-                            ],
-                            _ => Vec::new(),
-                        };
-                        view.send_specs(cx, specs);
-                    }
+                    let specs = {
+                        let mut m = view.model.borrow_mut();
+                        let pushed = m.push_event(&event);
+                        if pushed {
+                            m.background_specs_for_event(&event)
+                        } else {
+                            Vec::new()
+                        }
+                    };
+                    view.send_specs(cx, specs);
                     cx.notify();
                 });
             }
