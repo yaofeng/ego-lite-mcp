@@ -16,7 +16,6 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -698,12 +697,29 @@ fn start(cx: &mut App) -> Result<(), String> {
     };
     cx.set_global(InstanceGuard { _lock: instance });
 
-    let program = resolve_sidecar_program();
+    let resolution = crate::locate::resolve_paths();
+    let program = resolution.sidecar_program.clone();
     eprintln!(
-        "ego-lite-mcp-desktop: starting sidecar from {}",
-        program.display()
+        "ego-lite-mcp-desktop: starting sidecar from {} (source: {})",
+        program.display(),
+        resolution.sidecar_source
     );
-    let config = SidecarConfig::new(program);
+    if let Some(ego) = &resolution.ego_browser {
+        eprintln!(
+            "ego-lite-mcp-desktop: resolved ego-browser {} (source: {})",
+            ego.display(),
+            resolution.ego_source
+        );
+    } else {
+        eprintln!("ego-lite-mcp-desktop: ego-browser not found automatically; configure via environment EGOMCP_EGO_BROWSER_PATH or settings");
+    }
+    let mut config = SidecarConfig::new(program);
+    if let Some(ego) = &resolution.ego_browser {
+        config = config.env(
+            "EGOMCP_EGO_BROWSER_PATH",
+            ego.to_string_lossy().to_string(),
+        );
+    }
     let sidecar =
         Arc::new(Sidecar::spawn(config.clone()).map_err(|e| format!("spawn sidecar: {e}"))?);
     let slot = Arc::new(SidecarSlot::new(config, sidecar));
@@ -761,30 +777,6 @@ fn unix_now() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
-}
-
-fn resolve_sidecar_program() -> PathBuf {
-    if let Ok(path) = std::env::var("EGOMCP_BIN") {
-        if !path.trim().is_empty() {
-            return PathBuf::from(path);
-        }
-    }
-    let exe_name = if cfg!(windows) { "egomcp.exe" } else { "egomcp" };
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let sibling = dir.join(exe_name);
-            if sibling.is_file() {
-                return sibling;
-            }
-            if cfg!(target_os = "macos") {
-                let resource = dir.join("..").join("Resources").join(exe_name);
-                if resource.is_file() {
-                    return resource;
-                }
-            }
-        }
-    }
-    PathBuf::from(exe_name)
 }
 
 fn build_tray(command_tx: async_channel::Sender<TrayCommand>) -> Result<TrayIcon, String> {

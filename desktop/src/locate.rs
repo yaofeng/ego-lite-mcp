@@ -1,0 +1,364 @@
+//! Installed-layout path resolution for the desktop app.
+//!
+//! Used both at runtime (to spawn the embedded Go sidecar and pass the local
+//! ego-browser CLI path) and by `--print-resolution` so packaging smoke tests
+//! can verify the installed directory layout without opening a window.
+
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Resolution {
+    pub sidecar_program: PathBuf,
+    pub sidecar_found: bool,
+    pub sidecar_source: &'static str,
+    pub ego_browser: Option<PathBuf>,
+    pub ego_source: &'static str,
+}
+
+fn exe_file_name(base: &str) -> String {
+    if cfg!(windows) {
+        format!("{base}.exe")
+    } else {
+        base.to_string()
+    }
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    path.is_file()
+}
+
+fn look_in_path(name: &str, path_env: Option<&str>) -> Option<PathBuf> {
+    let path_env = path_env?;
+    for dir in std::env::split_paths(path_env) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        let candidate = dir.join(name);
+        if is_executable_file(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// macOS common install locations for the official ego-browser CLI.
+#[cfg(target_os = "macos")]
+fn platform_ego_candidates() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for app in [
+        "ego-browser.app",
+        "Ego Lite.app",
+        "EgoLite.app",
+        "ego-lite.app",
+        "ego-lite-browser.app",
+    ] {
+        out.push(PathBuf::from("/Applications").join(app).join("Contents/MacOS/ego-browser"));
+        if let Ok(home) = std::env::var("HOME") {
+            out.push(
+                PathBuf::from(&home)
+                    .join("Applications")
+                    .join(app)
+                    .join("Contents/MacOS/ego-browser"),
+            );
+        }
+    }
+    for p in [
+        "/usr/local/bin/ego-browser",
+        "/opt/homebrew/bin/ego-browser",
+    ] {
+        out.push(PathBuf::from(p));
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        out.push(PathBuf::from(&home).join(".local/bin/ego-browser"));
+        out.push(PathBuf::from(&home).join("bin/ego-browser"));
+        out.push(PathBuf::from(&home).join(".volta/bin/ego-browser"));
+        // nvm-installed global CLIs (common npm global location).
+        let nvm = PathBuf::from(&home).join(".nvm/versions/node");
+        if let Ok(entries) = std::fs::read_dir(&nvm) {
+            let mut versions: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|e| e.path())).collect();
+            versions.sort();
+            for dir in versions.into_iter().rev() {
+                out.push(dir.join("bin/ego-browser"));
+            }
+        }
+    }
+    out
+}
+
+#[cfg(target_os = "windows")]
+fn platform_ego_candidates() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let names = ["ego-browser.exe"];
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        for app in ["ego-browser", "EgoLite", "Ego Lite"] {
+            for n in names {
+                out.push(PathBuf::from(&local).join("Programs").join(app).join(n));
+            }
+        }
+        out.push(PathBuf::from(&local).join("ego-browser").join("ego-browser.exe"));
+    }
+    for var in ["ProgramFiles", "ProgramFiles(x86)"] {
+        if let Ok(pf) = std::env::var(var) {
+            for app in ["ego-browser", "EgoLite", "Ego Lite"] {
+                for n in names {
+                    out.push(PathBuf::from(&pf).join(app).join(n));
+                }
+            }
+        }
+    }
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        for n in names {
+            out.push(PathBuf::from(&appdata).join("npm").join(n));
+        }
+    }
+    if let Ok(home) = std::env::var("USERPROFILE") {
+        out.push(PathBuf::from(&home).join(".local/bin/ego-browser.exe"));
+    }
+    out
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn platform_ego_candidates() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Ok(home) = std::env::var("HOME") {
+        out.push(PathBuf::from(&home).join(".local/bin/ego-browser"));
+        out.push(PathBuf::from(&home).join("bin/ego-browser"));
+    }
+    out
+}
+
+/// Resolve paths given an explicit executable path and environment values.
+/// Kept pure so unit tests can exercise installed layouts on any host.
+pub fn resolve_for_exe(
+    exe: &Path,
+    env_bin: Option<&str>,
+    env_ego: Option<&str>,
+    path_env: Option<&str>,
+    extra_ego: &[PathBuf],
+) -> Resolution {
+    let exe_dir = exe.parent().unwrap_or_else(|| Path::new("."));
+    let mut sidecar_program = exe_dir.join(exe_file_name("egomcp"));
+    let mut sidecar_found = false;
+    let mut sidecar_source = "sibling";
+
+    if let Some(bin) = env_bin.map(str::trim).filter(|s| !s.is_empty()) {
+        sidecar_program = PathBuf::from(bin);
+        sidecar_found = is_executable_file(&sidecar_program);
+        sidecar_source = "env";
+    } else {
+        let mut candidates: Vec<(PathBuf, &'static str)> = Vec::new();
+        candidates.push((exe_dir.join(exe_file_name("egomcp")), "sibling"));
+        // macOS .app bundle: Contents/MacOS/EgoLiteMCP -> Contents/Resources/egomcp
+        if let Some(contents) = exe_dir.parent() {
+            candidates.push((contents.join("Resources").join(exe_file_name("egomcp")), "bundle_resources"));
+        }
+        candidates.push((exe_dir.join("Resources").join(exe_file_name("egomcp")), "local_resources"));
+        if let Some(found) = look_in_path(&exe_file_name("egomcp"), path_env) {
+            candidates.push((found, "path"));
+        }
+        if let Some((path, source)) = candidates.into_iter().find(|(p, _)| is_executable_file(p)) {
+            sidecar_program = path;
+            sidecar_found = true;
+            sidecar_source = source;
+        }
+    }
+
+    let mut ego_browser: Option<PathBuf> = None;
+    let mut ego_source = "not_found";
+    if let Some(raw) = env_ego.map(str::trim).filter(|s| !s.is_empty()) {
+        let p = PathBuf::from(raw);
+        let resolved = if raw.contains('/') || raw.contains('\\') {
+            p
+        } else {
+            look_in_path(raw, path_env).unwrap_or(p)
+        };
+        if is_executable_file(&resolved) || !resolved.is_absolute() {
+            ego_browser = Some(resolved);
+            ego_source = "env";
+        }
+    }
+    if ego_browser.is_none() {
+        let mut candidates: Vec<(PathBuf, &'static str)> = Vec::new();
+        for p in extra_ego {
+            candidates.push((p.clone(), "extra"));
+        }
+        candidates.push((exe_dir.join(exe_file_name("ego-browser")), "sibling"));
+        if let Some(contents) = exe_dir.parent() {
+            candidates.push((contents.join("Resources").join(exe_file_name("ego-browser")), "bundle_resources"));
+        }
+        if let Some(found) = look_in_path(&exe_file_name("ego-browser"), path_env) {
+            candidates.push((found, "path"));
+        }
+        for p in platform_ego_candidates() {
+            candidates.push((p, "platform"));
+        }
+        if let Some((path, source)) = candidates.into_iter().find(|(p, _)| is_executable_file(p)) {
+            ego_browser = Some(path);
+            ego_source = source;
+        }
+    }
+
+    Resolution {
+        sidecar_program,
+        sidecar_found,
+        sidecar_source,
+        ego_browser,
+        ego_source,
+    }
+}
+
+/// Resolve using the current executable and process environment.
+pub fn resolve_paths() -> Resolution {
+    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("ego-lite-mcp-desktop"));
+    let env_bin = std::env::var("EGOMCP_BIN").ok();
+    let env_ego = std::env::var("EGOMCP_EGO_BROWSER_PATH").ok();
+    let path_env = std::env::var("PATH").ok();
+    resolve_for_exe(
+        &exe,
+        env_bin.as_deref(),
+        env_ego.as_deref(),
+        path_env.as_deref(),
+        &[],
+    )
+}
+
+/// Print machine-readable resolution lines for packaging smoke tests.
+pub fn print_resolution() {
+    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("ego-lite-mcp-desktop"));
+    let env_bin = std::env::var("EGOMCP_BIN").ok();
+    let env_ego = std::env::var("EGOMCP_EGO_BROWSER_PATH").ok();
+    let path_env = std::env::var("PATH").ok();
+    let r = resolve_for_exe(
+        &exe,
+        env_bin.as_deref(),
+        env_ego.as_deref(),
+        path_env.as_deref(),
+        &[],
+    );
+    println!("exe={}", exe.display());
+    println!("sidecar={}", r.sidecar_program.display());
+    println!("sidecar_found={}", r.sidecar_found);
+    println!("sidecar_source={}", r.sidecar_source);
+    match &r.ego_browser {
+        Some(p) => println!("ego_browser={}", p.display()),
+        None => println!("ego_browser="),
+    }
+    println!("ego_browser_found={}", r.ego_browser.is_some());
+    println!("ego_browser_source={}", r.ego_source);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn tmp_dir(name: &str) -> PathBuf {
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "egomcp-locate-{name}-{}-{}-{n}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn touch(path: &Path) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(path, b"#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    #[test]
+    fn macos_app_bundle_and_path_ego_browser_resolution() {
+        let base = tmp_dir("bundle");
+        let app = base.join("Installed").join("EgoLiteMCP.app");
+        let exe = app.join("Contents/MacOS/EgoLiteMCP");
+        let embedded = app.join("Contents/Resources/egomcp");
+        touch(&exe);
+        touch(&embedded);
+        let bindir = base.join("usr-local-bin");
+        let ego = bindir.join("ego-browser");
+        touch(&ego);
+
+        let res = resolve_for_exe(
+            &exe,
+            None,
+            None,
+            Some(bindir.to_string_lossy().as_ref()),
+            &[],
+        );
+        assert_eq!(res.sidecar_program, embedded);
+        assert!(res.sidecar_found);
+        assert_eq!(res.sidecar_source, "bundle_resources");
+        assert_eq!(res.ego_browser.as_deref(), Some(ego.as_path()));
+        assert_eq!(res.ego_source, "path");
+
+        // Env overrides win.
+        let custom_side = base.join("custom-egomcp");
+        let custom_ego = base.join("custom-ego-browser");
+        touch(&custom_side);
+        touch(&custom_ego);
+        let res = resolve_for_exe(
+            &exe,
+            Some(custom_side.to_string_lossy().as_ref()),
+            Some(custom_ego.to_string_lossy().as_ref()),
+            None,
+            &[],
+        );
+        assert_eq!(res.sidecar_program, custom_side);
+        assert_eq!(res.sidecar_source, "env");
+        assert_eq!(res.ego_browser.as_deref(), Some(custom_ego.as_path()));
+        assert_eq!(res.ego_source, "env");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn windows_package_dir_resolves_sibling_sidecar_and_path_ego() {
+        let base = tmp_dir("winlayout");
+        let pkg = base.join("EgoLiteMCP");
+        let exe_name = if cfg!(windows) { "EgoLiteMCP.exe" } else { "EgoLiteMCP" };
+        let egomcp_name = if cfg!(windows) { "egomcp.exe" } else { "egomcp" };
+        let ego_name = if cfg!(windows) { "ego-browser.exe" } else { "ego-browser" };
+        let exe = pkg.join(exe_name);
+        let sidecar = pkg.join(egomcp_name);
+        touch(&exe);
+        touch(&sidecar);
+        // Same-dir ego-browser is found as a sibling executable.
+        let ego = pkg.join(ego_name);
+        touch(&ego);
+        let res = resolve_for_exe(&exe, None, None, Some(""), &[]);
+        assert_eq!(res.sidecar_program, sidecar);
+        assert_eq!(res.sidecar_source, "sibling");
+        assert_eq!(res.ego_browser.as_deref(), Some(ego.as_path()));
+        assert_eq!(res.ego_source, "sibling");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn missing_ego_browser_is_reported_as_not_found() {
+        let base = tmp_dir("empty");
+        let exe = base.join(if cfg!(windows) { "EgoLiteMCP.exe" } else { "EgoLiteMCP" });
+        touch(&exe);
+        let res = resolve_for_exe(&exe, None, None, Some(""), &[]);
+        assert!(!res.sidecar_found);
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            assert!(res.ego_browser.is_none());
+            assert_eq!(res.ego_source, "not_found");
+        }
+        let _ = fs::remove_dir_all(&base);
+    }
+}

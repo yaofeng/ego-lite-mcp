@@ -91,3 +91,11 @@ Athena 要求在当前 M0 测试夹具中加入两类场景，并据此约束 Ta
 ## G2 定向修复决策（2026-12-19）
 
 - **终态优先的等待授权展示**：列表与详情统一调用 `SessionRecord::is_waiting_user()`（终态 `closed`/`revoked` 直接 false）及 `waiting_indicator()/waiting_detail_notice()`；Go 与桌面均保留真实 `ownership` 历史记录，不再用其把终态会话显示为等待用户。
+
+
+## M3 内部打包决策（Task 18，2026-12-19）
+
+- **安装目录定位**：桌面端新增 `locate` 模块（`EgoLiteMCP --print-resolution` 可自检）：sidecar 查找顺序 `EGOMCP_BIN` → 可执行同目录 → macOS `Contents/Resources`（`.app` 布局）→ PATH；ego-browser 查找顺序 `EGOMCP_EGO_BROWSER_PATH` → 应用目录 → PATH → 平台常见位置（/Applications 常见 ego-lite app、Homebrew/local/nvm/volta、Windows Programs/npm 等）。桌面启动时把解析到的 ego-browser 通过 `EGOMCP_EGO_BROWSER_PATH` 传给 sidecar。
+- **冒烟无外部依赖**：新增 `cmd/egosmoke`（仅 Go 标准库）：启动 sidecar、等待 `service.started`、IPC `system.status`/`profiles.list`/`keys.create`/`keys.revoke`/`system.shutdown`、HTTP `/mcp` 2026-07-28 `tools/list`（18 核心工具、无高级）与 `tools/call session_list`、错误 token 401、撤销后 403，自动清理临时数据目录；`scripts/smoke-sidecar.sh/.ps1` 先复制安装包到独立临时目录再运行桌面 `--print-resolution` 与 egosmoke（不传 `-egomcp`，验证内嵌 sidecar 自定位）。
+- **打包脚本**：`scripts/build-macos.sh` 原生构建 `.app`（Contents/MacOS/EgoLiteMCP + Contents/Resources/{egomcp,egosmoke,README.txt} + Info.plist）及 zip/dmg；`scripts/build-windows.ps1` 生成 EgoLiteMCP.exe/egomcp.exe/egosmoke.exe zip；`scripts/package-internal.sh` 在 macOS 全量编排+冒烟+SHA256SUMS，在 Linux/CI 生成明确标注的 Go sidecar staging zip 并用安装布局冒烟。未签名内部包均附信任绕过说明（macOS quarantine 移除/右键打开；Windows Unblock-File/仍要运行）；正式签名归档留待 Task 22。
+- **文档**：新增 remote-access / clients / permissions-and-audit / tool-matrix / troubleshooting / compatibility-matrix，客户端实测配置片段待 Task 20 回填，最低 macOS 版本策略 13.0 待 Task 21 实测更新。

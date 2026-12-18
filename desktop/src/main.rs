@@ -2,6 +2,10 @@
 //! other hosts `cargo test` still exercises the IPC and sidecar modules.
 
 fn main() {
+    if std::env::args().any(|arg| arg == "--print-resolution") {
+        ego_lite_mcp_desktop::locate::print_resolution();
+        return;
+    }
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     {
         ego_lite_mcp_desktop::app::run();

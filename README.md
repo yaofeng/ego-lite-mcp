@@ -2,7 +2,7 @@
 
 将本机 ego-lite 浏览器通过 Streamable HTTP MCP 提供给远程 Agent，并提供 macOS / Windows 的 GPUI 桌面管理端。
 
-当前进度：**M0 + S1 通过 G0；M1 Go 控制面通过 G1 验收（Task 2–15）**。M2 GPUI 桌面管理端（Task 16–17）已实现（单实例/托盘/重启、四个工作区接入真实 Go 服务、显式审批与审计/截图视图），等待 G2 验收；M3 打包与真机验收按计划后续推进。桌面端构建与界面验收清单见 `docs/desktop-management.md`。
+当前进度：**M0 + S1 通过 G0；M1 Go 控制面通过 G1 验收（Task 2–15）；M2 GPUI 桌面管理端（Task 16–17）通过 G2 离屏复测**。M3 内部打包（Task 18）已实现：跨平台打包/冒烟脚本、无外部依赖 `egosmoke`、安装目录内嵌 sidecar 与本机 ego-browser 自动定位、安装包 README 与运维文档；未签名内部包（sidecar 暂存包与原生构建脚本）已交付，Intel Mac 原生 `.app/.dmg` 打包复验与客户端接入（Task 19/20）按计划后续推进。桌面端构建与界面验收清单见 `docs/desktop-management.md`。
 
 M1 已包含：配置/网络校验、SQLite 存储、API Key 鉴权、22 工具权限策略、域名/CDP 白名单/文件规则、脱敏审计与保留期、ego 适配器与 doctor、双协议 Streamable HTTP `/mcp`（2026-07-28 stateless + 2025 旧版 stateful）、会话状态机与显式用户授权恢复、高级能力（page_evaluate / 9 项 CDP 白名单 / 文件上传下载）、本地 NDJSON IPC 与 sidecar 生命周期。详见 `docs/m1-implementation.md`。
 
@@ -10,13 +10,19 @@ M1 已包含：配置/网络校验、SQLite 存储、API Key 鉴权、22 工具�
 
 ```
 cmd/egomcp/           Go sidecar（MCP Streamable HTTP 服务 + NDJSON IPC）
+cmd/egosmoke/         无外部依赖冒烟工具（sidecar 启动/IPC/Key/`/mcp` 协议/清理）
 cmd/testpage/         本机回环测试页服务
 internal/             M1 Go 控制面（config/store/auth/policy/audit/ego/session/files/tools/mcpapi/ipc/app/buildinfo）
 testdata/fakeego/     可控 fake ego-browser（场景、输出通道、hang/孙进程、延迟写入、节点复用）
 testdata/testpage/    测试页（计数按钮、表单、文件上传/下载、iframe、page2、重定向、外链）
 testdata/egoruntime/  脱敏真机 API 夹具（harness.js + sample.png，执行生成的适配脚本校验参数/返回值）
-desktop/              Rust 桌面端（gpui 0.3.0 + gpui_platform 0.3.0 + tray-icon 0.28.0；管理模型/视图/单实例/重启）
-docs/                 实现/验证报告与决策（docs/m1-implementation.md、docs/desktop-management.md、docs/spikes/s1-gpui-ipc.md、docs/decisions.md）
+desktop/              Rust 桌面端（gpui 0.3.0 + gpui_platform 0.3.0 + tray-icon 0.28.0；管理模型/视图/单实例/重启/安装目录定位）
+packaging/            macOS Info.plist 与 macOS/Windows 包内 README（未签名内部包说明）
+docs/                 实现/验证报告与运维文档（m1-implementation.md、desktop-management.md、remote-access.md、clients.md、permissions-and-audit.md、tool-matrix.md、troubleshooting.md、compatibility-matrix.md、decisions.md）
+scripts/build-macos.sh        macOS .app/.zip/.dmg 原生打包
+scripts/build-windows.ps1     Windows zip 打包（PowerShell）
+scripts/package-internal.sh   内部包编排（macOS 全量构建+冒烟；Linux/CI Go sidecar 暂存+冒烟）
+scripts/smoke-sidecar.sh/.ps1 安装目录复制定位校验（--print-resolution）+ egosmoke 冒烟
 scripts/verify-s1.sh  S1 可复现验证脚本
 scripts/e2e_m1.py     M1 端到端调用脚本（IPC + MCP 2026 stateless + 旧版 stateful）
 ```
@@ -42,5 +48,31 @@ python3 scripts/e2e_m1.py
 # 真实 ego-browser（仅自建临时 Space/回环测试页，结束关闭 Space）：
 python3 scripts/e2e_m1.py --ego-browser "$(command -v ego-browser)"
 ```
+
+## 内部打包与冒烟（0.1.0-internal.1，未签名）
+
+```bash
+# 构建 egomcp / egosmoke / fakeego（本机 + 交叉编译）
+CGO_ENABLED=0 go build -trimpath -o bin/egomcp ./cmd/egomcp
+CGO_ENABLED=0 go build -trimpath -o bin/egosmoke ./cmd/egosmoke
+CGO_ENABLED=0 go build -trimpath -o bin/fakeego ./testdata/fakeego
+
+# 仓库/暂存目录冒烟（复制到独立安装目录后验证 egosmoke 定位内嵌 sidecar + IPC + /mcp）
+scripts/smoke-sidecar.sh --dir bin --ego-browser bin/fakeego
+
+# macOS 原生（Intel Mac 复验入口）：生成 EgoLiteMCP.app/.zip/.dmg + SHA256SUMS 并自动冒烟
+scripts/package-internal.sh --all-arches
+# 或单架构：scripts/build-macos.sh --arch x86_64 [--no-dmg]
+
+# Windows 原生（PowerShell）：生成 EgoLiteMCP.exe/egomcp.exe/egosmoke.exe zip + SHA256 并自动冒烟
+powershell -ExecutionPolicy Bypass -File scripts\build-windows.ps1
+
+# Linux/CI（无原生 GUI 链接器）：生成侧车暂存 zip + 安装目录解析/冒烟证据
+scripts/package-internal.sh
+```
+
+- 安装目录启动时桌面端自动定位内嵌 `egomcp`（macOS `Contents/Resources/egomcp` / Windows 同目录 `egomcp.exe`）与本机 `ego-browser`（`EGOMCP_EGO_BROWSER_PATH` → 应用目录/PATH → 常见安装位置）；可用 `EgoLiteMCP --print-resolution` 查看结果。
+- 文档：远程接入 `docs/remote-access.md`、客户端 `docs/clients.md`、权限与审计 `docs/permissions-and-audit.md`、工具矩阵 `docs/tool-matrix.md`、故障排查 `docs/troubleshooting.md`、兼容性矩阵 `docs/compatibility-matrix.md`。
+- 未签名内部包仅限内部测试：macOS `xattr -dr com.apple.quarantine ...` / 右键打开；Windows SmartScreen“仍要运行”/`Unblock-File`。正式签名与公证为 Task 22。
 
 S1 真机托盘/窗口复测步骤与已知风险见 `docs/spikes/s1-gpui-ipc.md`；已确认的决策见 `docs/decisions.md`。
