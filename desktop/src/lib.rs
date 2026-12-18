@@ -6,6 +6,7 @@
 
 pub mod instance;
 pub mod ipc;
+pub mod model;
 pub mod sidecar;
 pub mod sidecar_slot;
 pub mod tray_protocol;

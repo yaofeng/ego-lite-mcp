@@ -1043,6 +1043,7 @@ name = "ego-lite-mcp-desktop"
 version = "0.1.0-internal.1"
 dependencies = [
  "async-channel",
+ "base64",
  "gpui",
  "gpui_platform",
  "serde",

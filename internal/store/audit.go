@@ -128,15 +128,15 @@ func (s *Store) AppendAuditStep(step AuditStep) error {
 
 // AuditFilter selects audit rows.
 type AuditFilter struct {
-	KeyID     string
-	Tool      string
-	Status    string
-	Decision  string
-	SessionID string
-	FromMs    int64
-	ToMs      int64
-	Limit     int
-	Cursor    string
+	KeyID     string `json:"key_id"`
+	Tool      string `json:"tool"`
+	Status    string `json:"status"`
+	Decision  string `json:"decision"`
+	SessionID string `json:"session_id"`
+	FromMs    int64  `json:"from_ms"`
+	ToMs      int64  `json:"to_ms"`
+	Limit     int    `json:"limit"`
+	Cursor    string `json:"cursor"`
 }
 
 func auditWhere(f AuditFilter) (string, []any) {

@@ -1,0 +1,1153 @@
+//! Top-level desktop management state model (Task 17).
+//!
+//! Platform independent: unit tests and the real-sidecar integration test
+//! drive the same request builders and result appliers that the GPUI views use.
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::ipc::Event;
+use crate::sidecar::{SidecarError, SidecarState};
+
+use super::audit::{AuditState, PageApplyMode};
+use super::keys::KeysState;
+use super::sessions::SessionsState;
+use super::settings::SettingsState;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Workspace {
+    Overview,
+    Keys,
+    Settings,
+    History,
+}
+
+impl Workspace {
+    pub const ALL: [Workspace; 4] = [
+        Workspace::Overview,
+        Workspace::Keys,
+        Workspace::Settings,
+        Workspace::History,
+    ];
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Workspace::Overview => "概览",
+            Workspace::Keys => "API Key",
+            Workspace::Settings => "监听与数据",
+            Workspace::History => "活动历史与会话",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TextFieldId {
+    KeyName,
+    KeyProfile,
+    KeyDomains,
+    KeyEditProfile,
+    KeyEditDomains,
+    SettingsHost,
+    SettingsPort,
+    SettingsRetention,
+    SettingsUploadRoots,
+    SettingsDownloadRoot,
+    SettingsMaxUpload,
+    SettingsMaxDownloadFile,
+    SettingsMaxDownloadSession,
+    SettingsAllowedHosts,
+    SettingsAllowedOrigins,
+    AuditTool,
+    AuditKeyId,
+    AuditSessionId,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ActionId {
+    RefreshOverview,
+    Doctor,
+    TogglePause,
+    CopyUrl,
+    RestartSidecar,
+    KeysRefresh,
+    KeysToggleWizard,
+    KeysCreate,
+    KeysRotate,
+    KeysToggleDisabled,
+    KeysRevoke,
+    KeysSaveEdit,
+    KeysCopySecret,
+    KeysClearSecret,
+    SettingsRefresh,
+    SettingsSave,
+    AuditQuery,
+    AuditNext,
+    AuditPrev,
+    AuditStats,
+    AuditLoadScreenshot,
+    SessionsRefresh,
+    SessionOpen,
+    SessionAuditLoad,
+    SessionCancel,
+    SessionClose,
+    SessionRecover,
+    ApprovalOpen,
+    ApprovalApprove,
+    ApprovalReject,
+    ApprovalClose,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RequestKind {
+    Status,
+    Doctor,
+    Pause,
+    KeysList,
+    ProfilesList,
+    KeyCreate,
+    KeyRotate { id: String },
+    KeySetDisabled { id: String, disabled: bool },
+    KeyUpdate,
+    KeyRevoke { id: String },
+    SettingsGet,
+    SettingsUpdate,
+    AuditQuery,
+    AuditNextPage,
+    AuditPrevPage,
+    AuditStats,
+    Screenshot { id: String },
+    SessionsList,
+    ApprovalsList,
+    SessionDetail { id: String },
+    SessionAudit { id: String },
+    ApprovalDecide { id: String, approve: bool },
+    SessionCancel { id: String },
+    SessionClose { id: String },
+    SessionRecover { id: String },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RequestSpec {
+    pub method: &'static str,
+    pub params: Value,
+    pub kind: RequestKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EventEntry {
+    pub seq: u64,
+    pub name: String,
+    pub data: String,
+}
+
+/// Sidecar event log with sequence idempotency and strict ordering.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EventLog {
+    pub entries: Vec<EventEntry>,
+    pub last_seq: u64,
+    pub max: usize,
+}
+
+impl Default for EventLog {
+    fn default() -> Self {
+        Self {
+            entries: Vec::new(),
+            last_seq: 0,
+            max: 50,
+        }
+    }
+}
+
+impl EventLog {
+    pub fn new(max: usize) -> Self {
+        Self {
+            entries: Vec::new(),
+            last_seq: 0,
+            max: max.max(1),
+        }
+    }
+
+    /// Accept an event only once and only in increasing sequence order.
+    /// Returns true when the event was accepted.
+    pub fn push(&mut self, event: &Event) -> bool {
+        if event.seq == 0 || event.seq <= self.last_seq {
+            return false;
+        }
+        self.last_seq = event.seq;
+        let data = event
+            .data
+            .as_ref()
+            .map(|v| v.to_string())
+            .unwrap_or_default();
+        self.entries.push(EventEntry {
+            seq: event.seq,
+            name: event.event.clone(),
+            data,
+        });
+        if self.entries.len() > self.max {
+            let overflow = self.entries.len() - self.max;
+            self.entries.drain(0..overflow);
+        }
+        true
+    }
+
+    pub fn reset(&mut self) {
+        self.entries.clear();
+        self.last_seq = 0;
+    }
+
+    pub fn lines(&self) -> Vec<String> {
+        self.entries
+            .iter()
+            .map(|e| format!("#{} {} {}", e.seq, e.name, e.data))
+            .collect()
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Default)]
+#[serde(default)]
+pub struct StatusInfo {
+    pub version: String,
+    pub commit: String,
+    pub pid: u64,
+    pub active_children: u64,
+    pub ego_browser_path: String,
+    pub url: String,
+    pub listen_addr: String,
+    pub network_mode: String,
+    pub paused: bool,
+    pub data_dir: String,
+    pub go_version: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Default)]
+#[serde(default)]
+pub struct DoctorCheck {
+    pub name: String,
+    pub ok: bool,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Default)]
+#[serde(default)]
+pub struct DoctorReport {
+    pub cli_path: String,
+    pub cli_available: bool,
+    pub run_version: String,
+    pub disk_version: String,
+    pub skill_version: String,
+    pub skill_compatible: bool,
+    pub probe_ok: bool,
+    pub compatible: bool,
+    pub warnings: Vec<String>,
+    pub checks: Vec<DoctorCheck>,
+}
+
+impl DoctorReport {
+    pub fn issues(&self) -> Vec<String> {
+        let mut out = self.warnings.clone();
+        for check in &self.checks {
+            if !check.ok {
+                let line = format!("{}: {}", check.name, check.detail);
+                if !out.iter().any(|w| w.contains(&check.name) || w.contains(&check.detail)) {
+                    out.push(line);
+                }
+            }
+        }
+        out
+    }
+
+    pub fn summary(&self) -> String {
+        if self.compatible {
+            format!(
+                "Doctor：兼容（CLI {}，skill {}，probe 正常）",
+                if self.run_version.is_empty() { "?" } else { &self.run_version },
+                if self.skill_version.is_empty() { "?" } else { &self.skill_version }
+            )
+        } else {
+            let issues = self.issues();
+            if issues.is_empty() {
+                "Doctor：不兼容（未返回详细信息）".into()
+            } else {
+                format!("Doctor：不兼容（{} 项问题）", issues.len())
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct OverviewState {
+    pub status: Option<StatusInfo>,
+    pub doctor: Option<DoctorReport>,
+    pub summary_line: String,
+    pub last_result: Option<String>,
+    pub error: Option<String>,
+}
+
+impl OverviewState {
+    pub fn apply_status_value(&mut self, value: &Value) -> Result<StatusInfo, String> {
+        let status: StatusInfo =
+            serde_json::from_value(value.clone()).map_err(|e| format!("invalid status: {e}"))?;
+        self.summary_line = format!(
+            "版本 {} · pid {} · 活跃子进程 {} · ego-browser: {}",
+            if status.version.is_empty() { "?" } else { &status.version },
+            status.pid,
+            status.active_children,
+            if status.ego_browser_path.is_empty() {
+                "(未配置)"
+            } else {
+                &status.ego_browser_path
+            }
+        );
+        self.status = Some(status.clone());
+        self.error = None;
+        Ok(status)
+    }
+
+    pub fn apply_doctor_value(&mut self, value: &Value) -> Result<DoctorReport, String> {
+        let report: DoctorReport =
+            serde_json::from_value(value.clone()).map_err(|e| format!("invalid doctor report: {e}"))?;
+        self.summary_line = report.summary();
+        self.doctor = Some(report.clone());
+        self.error = None;
+        Ok(report)
+    }
+
+    pub fn set_error(&mut self, message: impl Into<String>) {
+        self.error = Some(message.into());
+        self.last_result = None;
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AppModel {
+    pub workspace: Workspace,
+    pub tray_line: String,
+    pub sidecar_line: String,
+    pub status_line: String,
+    pub sidecar_running: bool,
+    pub initial_loaded: bool,
+    pub events: EventLog,
+    pub overview: OverviewState,
+    pub keys: KeysState,
+    pub settings: SettingsState,
+    pub audit: AuditState,
+    pub sessions: SessionsState,
+    pub connection_url: String,
+    pub clipboard_notice: Option<String>,
+    pub last_action: Option<String>,
+    pub last_error: Option<String>,
+}
+
+impl Default for AppModel {
+    fn default() -> Self {
+        Self::new("托盘：已创建（显示窗口 / 退出）")
+    }
+}
+
+impl AppModel {
+    pub fn new(tray_line: impl Into<String>) -> Self {
+        Self {
+            workspace: Workspace::Overview,
+            tray_line: tray_line.into(),
+            sidecar_line: "sidecar: 启动中…".into(),
+            status_line: "正在通过 IPC 查询 sidecar 状态…".into(),
+            sidecar_running: false,
+            initial_loaded: false,
+            events: EventLog::default(),
+            overview: OverviewState::default(),
+            keys: KeysState::new(),
+            settings: SettingsState::new(),
+            audit: AuditState::new(),
+            sessions: SessionsState::new(),
+            connection_url: String::new(),
+            clipboard_notice: None,
+            last_action: None,
+            last_error: None,
+        }
+    }
+
+    pub fn select_workspace(&mut self, workspace: Workspace) {
+        self.workspace = workspace;
+    }
+
+    pub fn current_url(&self) -> String {
+        let settings_url = self.settings.effective_url();
+        if !settings_url.is_empty() {
+            return settings_url;
+        }
+        if !self.connection_url.is_empty() {
+            return self.connection_url.clone();
+        }
+        self.overview
+            .status
+            .as_ref()
+            .map(|s| s.url.clone())
+            .unwrap_or_default()
+    }
+
+    /// Copy helper used by the UI after writing to the clipboard; returns the
+    /// URL so tests can verify the copied value.
+    pub fn copy_connection_url(&mut self) -> Option<String> {
+        let url = self.current_url();
+        if url.is_empty() {
+            return None;
+        }
+        self.clipboard_notice = Some(format!("已复制接入 URL：{url}"));
+        Some(url)
+    }
+
+    pub fn note_clipboard(&mut self, message: impl Into<String>) {
+        self.clipboard_notice = Some(message.into());
+    }
+
+    pub fn push_event(&mut self, event: &Event) -> bool {
+        let accepted = self.events.push(event);
+        if accepted {
+            self.sessions.observe_event(event);
+        }
+        accepted
+    }
+
+    pub fn reset_event_stream(&mut self) {
+        self.events.reset();
+    }
+
+    pub fn note_sidecar_restarting(&mut self) {
+        self.sidecar_line = "sidecar: 正在重新启动…".into();
+        self.status_line = "正在启动新的 sidecar 进程…".into();
+        self.sidecar_running = false;
+        self.initial_loaded = false;
+    }
+
+    pub fn note_sidecar_restart_submitted(&mut self) {
+        self.sidecar_line = "sidecar: 启动中…".into();
+        self.status_line = "正在通过 IPC 查询 sidecar 状态…".into();
+        self.overview.error = None;
+    }
+
+    pub fn note_sidecar_restart_failed(&mut self, reason: &str) {
+        self.sidecar_line = "sidecar: 已停止（重新启动失败）".into();
+        self.status_line = format!("重新启动 sidecar 失败：{reason}");
+        self.last_error = Some(self.status_line.clone());
+        self.last_action = Some(self.status_line.clone());
+    }
+
+    /// Called by the status polling loop. Returns true the first time the
+    /// sidecar becomes reachable (or after a restart) so the UI can load the
+    /// four workspaces once.
+    pub fn apply_status_poll(
+        &mut self,
+        state: SidecarState,
+        result: Result<Value, SidecarError>,
+    ) -> bool {
+        match state {
+            SidecarState::Running => {
+                self.sidecar_running = true;
+                self.sidecar_line = "sidecar: 运行中".into();
+                match result {
+                    Ok(value) => {
+                        if let Err(err) = self.apply_status_value_quiet(&value) {
+                            self.status_line = format!("状态解析失败: {err}");
+                        }
+                        if !self.initial_loaded {
+                            self.initial_loaded = true;
+                            return true;
+                        }
+                    }
+                    Err(err) => {
+                        self.status_line = format!("状态查询失败: {err}");
+                    }
+                }
+            }
+            SidecarState::Stopped { reason } => {
+                self.sidecar_running = false;
+                self.initial_loaded = false;
+                self.sidecar_line = format!("sidecar: 已停止（{reason}）");
+                self.status_line =
+                    "sidecar 已退出；可点击“重新启动服务”或退出并重新启动应用。".into();
+            }
+        }
+        false
+    }
+
+    fn apply_status_value_quiet(&mut self, value: &Value) -> Result<(), String> {
+        let status = self.overview.apply_status_value(value)?;
+        self.status_line = self.overview.summary_line.clone();
+        if !status.url.is_empty() && self.settings.url.is_empty() {
+            self.connection_url = status.url.clone();
+        }
+        Ok(())
+    }
+
+    // ---- text field buffers -------------------------------------------------
+
+    pub fn field_text(&self, id: TextFieldId) -> String {
+        match id {
+            TextFieldId::KeyName => self.keys.wizard.name.clone(),
+            TextFieldId::KeyProfile => self.keys.wizard.profile.clone(),
+            TextFieldId::KeyDomains => self.keys.wizard.allowed_domains.clone(),
+            TextFieldId::KeyEditProfile => self.keys.edit.profile.clone(),
+            TextFieldId::KeyEditDomains => self.keys.edit.allowed_domains.clone(),
+            TextFieldId::SettingsHost => self.settings.form.listen_host.clone(),
+            TextFieldId::SettingsPort => self.settings.form.listen_port.clone(),
+            TextFieldId::SettingsRetention => self.settings.form.retention_days.clone(),
+            TextFieldId::SettingsUploadRoots => self.settings.form.upload_roots.clone(),
+            TextFieldId::SettingsDownloadRoot => self.settings.form.download_root.clone(),
+            TextFieldId::SettingsMaxUpload => self.settings.form.max_upload_bytes.clone(),
+            TextFieldId::SettingsMaxDownloadFile => self.settings.form.max_download_file_bytes.clone(),
+            TextFieldId::SettingsMaxDownloadSession => {
+                self.settings.form.max_download_session_bytes.clone()
+            }
+            TextFieldId::SettingsAllowedHosts => self.settings.form.allowed_hosts.clone(),
+            TextFieldId::SettingsAllowedOrigins => self.settings.form.allowed_origins.clone(),
+            TextFieldId::AuditTool => self.audit.filter_form.tool.clone(),
+            TextFieldId::AuditKeyId => self.audit.filter_form.key_id.clone(),
+            TextFieldId::AuditSessionId => self.audit.filter_form.session_id.clone(),
+        }
+    }
+
+    pub fn edit_field(&mut self, id: TextFieldId, edit: impl FnOnce(&mut String)) {
+        let buffer = match id {
+            TextFieldId::KeyName => &mut self.keys.wizard.name,
+            TextFieldId::KeyProfile => &mut self.keys.wizard.profile,
+            TextFieldId::KeyDomains => &mut self.keys.wizard.allowed_domains,
+            TextFieldId::KeyEditProfile => &mut self.keys.edit.profile,
+            TextFieldId::KeyEditDomains => &mut self.keys.edit.allowed_domains,
+            TextFieldId::SettingsHost => &mut self.settings.form.listen_host,
+            TextFieldId::SettingsPort => &mut self.settings.form.listen_port,
+            TextFieldId::SettingsRetention => &mut self.settings.form.retention_days,
+            TextFieldId::SettingsUploadRoots => &mut self.settings.form.upload_roots,
+            TextFieldId::SettingsDownloadRoot => &mut self.settings.form.download_root,
+            TextFieldId::SettingsMaxUpload => &mut self.settings.form.max_upload_bytes,
+            TextFieldId::SettingsMaxDownloadFile => &mut self.settings.form.max_download_file_bytes,
+            TextFieldId::SettingsMaxDownloadSession => {
+                &mut self.settings.form.max_download_session_bytes
+            }
+            TextFieldId::SettingsAllowedHosts => &mut self.settings.form.allowed_hosts,
+            TextFieldId::SettingsAllowedOrigins => &mut self.settings.form.allowed_origins,
+            TextFieldId::AuditTool => &mut self.audit.filter_form.tool,
+            TextFieldId::AuditKeyId => &mut self.audit.filter_form.key_id,
+            TextFieldId::AuditSessionId => &mut self.audit.filter_form.session_id,
+        };
+        edit(buffer);
+    }
+
+    /// Apply one key event to a text buffer; returns true when the text changed.
+    pub fn apply_text_key(&mut self, id: TextFieldId, key: &str, key_char: Option<&str>) -> bool {
+        let mut changed = false;
+        self.edit_field(id, |buf| match key {
+            "backspace" => {
+                if buf.pop().is_some() {
+                    changed = true;
+                }
+            }
+            "enter" | "escape" | "tab" | "up" | "down" | "left" | "right" => {}
+            _ => {
+                if let Some(ch) = key_char {
+                    if !ch.is_empty() && !ch.chars().any(|c| c.is_control()) {
+                        buf.push_str(ch);
+                        changed = true;
+                    }
+                }
+            }
+        });
+        changed
+    }
+
+    // ---- request builders ---------------------------------------------------
+
+    pub fn status_request() -> RequestSpec {
+        RequestSpec {
+            method: "system.status",
+            params: json!({}),
+            kind: RequestKind::Status,
+        }
+    }
+
+    pub fn doctor_request() -> RequestSpec {
+        RequestSpec {
+            method: "system.doctor",
+            params: json!({}),
+            kind: RequestKind::Doctor,
+        }
+    }
+
+    pub fn pause_request(paused: bool) -> RequestSpec {
+        RequestSpec {
+            method: "system.pause",
+            params: json!({"paused": paused}),
+            kind: RequestKind::Pause,
+        }
+    }
+
+    pub fn keys_list_request() -> RequestSpec {
+        RequestSpec {
+            method: "keys.list",
+            params: json!({}),
+            kind: RequestKind::KeysList,
+        }
+    }
+
+    pub fn profiles_request() -> RequestSpec {
+        RequestSpec {
+            method: "profiles.list",
+            params: json!({}),
+            kind: RequestKind::ProfilesList,
+        }
+    }
+
+    pub fn key_create_request(&self) -> Result<RequestSpec, String> {
+        Ok(RequestSpec {
+            method: "keys.create",
+            params: self.keys.build_create_params()?,
+            kind: RequestKind::KeyCreate,
+        })
+    }
+
+    pub fn key_rotate_request(id: &str) -> RequestSpec {
+        RequestSpec {
+            method: "keys.rotate",
+            params: json!({"id": id}),
+            kind: RequestKind::KeyRotate { id: id.to_string() },
+        }
+    }
+
+    pub fn key_toggle_disabled_request(id: &str, disabled: bool) -> RequestSpec {
+        RequestSpec {
+            method: "keys.update",
+            params: json!({"id": id, "disabled": disabled}),
+            kind: RequestKind::KeySetDisabled {
+                id: id.to_string(),
+                disabled,
+            },
+        }
+    }
+
+    pub fn key_update_request(&self) -> Result<RequestSpec, String> {
+        Ok(RequestSpec {
+            method: "keys.update",
+            params: self.keys.build_update_params()?,
+            kind: RequestKind::KeyUpdate,
+        })
+    }
+
+    pub fn key_revoke_request(id: &str) -> RequestSpec {
+        RequestSpec {
+            method: "keys.revoke",
+            params: json!({"id": id}),
+            kind: RequestKind::KeyRevoke { id: id.to_string() },
+        }
+    }
+
+    pub fn settings_get_request() -> RequestSpec {
+        RequestSpec {
+            method: "settings.get",
+            params: json!({}),
+            kind: RequestKind::SettingsGet,
+        }
+    }
+
+    pub fn settings_update_request(&self) -> Result<RequestSpec, String> {
+        Ok(RequestSpec {
+            method: "settings.update",
+            params: self.settings.build_update_params()?,
+            kind: RequestKind::SettingsUpdate,
+        })
+    }
+
+    pub fn audit_query_request(&mut self) -> RequestSpec {
+        let params = self.audit.begin_query();
+        RequestSpec {
+            method: "audit.query",
+            params,
+            kind: RequestKind::AuditQuery,
+        }
+    }
+
+    pub fn audit_next_request(&mut self) -> Result<RequestSpec, String> {
+        Ok(RequestSpec {
+            method: "audit.query",
+            params: self.audit.prepare_next()?,
+            kind: RequestKind::AuditNextPage,
+        })
+    }
+
+    pub fn audit_prev_request(&mut self) -> Result<RequestSpec, String> {
+        Ok(RequestSpec {
+            method: "audit.query",
+            params: self.audit.prepare_prev()?,
+            kind: RequestKind::AuditPrevPage,
+        })
+    }
+
+    pub fn audit_stats_request(&self) -> RequestSpec {
+        RequestSpec {
+            method: "audit.stats",
+            params: self.audit.stats_params(&self.audit.filter),
+            kind: RequestKind::AuditStats,
+        }
+    }
+
+    pub fn screenshot_request(id: &str) -> RequestSpec {
+        RequestSpec {
+            method: "screenshots.get",
+            params: json!({"id": id}),
+            kind: RequestKind::Screenshot { id: id.to_string() },
+        }
+    }
+
+    pub fn sessions_list_request() -> RequestSpec {
+        RequestSpec {
+            method: "sessions.list",
+            params: json!({}),
+            kind: RequestKind::SessionsList,
+        }
+    }
+
+    pub fn approvals_list_request() -> RequestSpec {
+        RequestSpec {
+            method: "approvals.list",
+            params: json!({}),
+            kind: RequestKind::ApprovalsList,
+        }
+    }
+
+    pub fn session_detail_request(id: &str) -> RequestSpec {
+        RequestSpec {
+            method: "sessions.get",
+            params: json!({"id": id}),
+            kind: RequestKind::SessionDetail { id: id.to_string() },
+        }
+    }
+
+    pub fn session_audit_request(id: &str) -> RequestSpec {
+        RequestSpec {
+            method: "audit.session",
+            params: json!({"session_id": id, "limit": 50}),
+            kind: RequestKind::SessionAudit { id: id.to_string() },
+        }
+    }
+
+    pub fn session_cancel_request(id: &str) -> RequestSpec {
+        RequestSpec {
+            method: "sessions.cancel",
+            params: json!({"id": id}),
+            kind: RequestKind::SessionCancel { id: id.to_string() },
+        }
+    }
+
+    pub fn session_close_request(id: &str) -> RequestSpec {
+        RequestSpec {
+            method: "sessions.close",
+            params: json!({"id": id}),
+            kind: RequestKind::SessionClose { id: id.to_string() },
+        }
+    }
+
+    pub fn session_recover_request(id: &str) -> RequestSpec {
+        RequestSpec {
+            method: "sessions.recover",
+            params: json!({"id": id}),
+            kind: RequestKind::SessionRecover { id: id.to_string() },
+        }
+    }
+
+    pub fn approval_decision_request(&self, approve: bool) -> Result<RequestSpec, String> {
+        let params = self.sessions.build_decision_params(approve)?;
+        let id = params
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        Ok(RequestSpec {
+            method: "approvals.decide",
+            params,
+            kind: RequestKind::ApprovalDecide { id, approve },
+        })
+    }
+
+    pub fn initial_refresh_requests(&mut self) -> Vec<RequestSpec> {
+        let mut out = vec![
+            Self::doctor_request(),
+            Self::settings_get_request(),
+            Self::keys_list_request(),
+            Self::profiles_request(),
+            Self::sessions_list_request(),
+            Self::approvals_list_request(),
+        ];
+        out.push(self.audit_query_request());
+        out.push(self.audit_stats_request());
+        out
+    }
+
+    // ---- result application -------------------------------------------------
+
+    fn fail(&mut self, kind: &RequestKind, message: String) {
+        self.last_error = Some(message.clone());
+        self.last_action = Some(format!("操作失败：{message}"));
+        match kind {
+            RequestKind::Status | RequestKind::Doctor | RequestKind::Pause => {
+                self.overview.set_error(message)
+            }
+            RequestKind::KeysList
+            | RequestKind::ProfilesList
+            | RequestKind::KeyCreate
+            | RequestKind::KeyRotate { .. }
+            | RequestKind::KeySetDisabled { .. }
+            | RequestKind::KeyUpdate
+            | RequestKind::KeyRevoke { .. } => self.keys.set_error(message),
+            RequestKind::SettingsGet | RequestKind::SettingsUpdate => {
+                self.settings.set_error(message)
+            }
+            RequestKind::AuditQuery
+            | RequestKind::AuditNextPage
+            | RequestKind::AuditPrevPage
+            | RequestKind::AuditStats
+            | RequestKind::Screenshot { .. } => self.audit.set_error(message),
+            RequestKind::SessionsList
+            | RequestKind::ApprovalsList
+            | RequestKind::SessionDetail { .. }
+            | RequestKind::SessionAudit { .. }
+            | RequestKind::ApprovalDecide { .. }
+            | RequestKind::SessionCancel { .. }
+            | RequestKind::SessionClose { .. }
+            | RequestKind::SessionRecover { .. } => self.sessions.set_error(message),
+        }
+    }
+
+    fn succeed(&mut self, message: impl Into<String>) {
+        self.last_error = None;
+        self.last_action = Some(message.into());
+    }
+
+    fn apply_inner(&mut self, kind: &RequestKind, value: &Value) -> Result<Option<String>, String> {
+        match kind {
+            RequestKind::Status => {
+                let status = self.overview.apply_status_value(value)?;
+                self.overview.status = Some(status.clone());
+                self.overview.last_result = Some("已刷新运行状态".into());
+                if !status.url.is_empty() {
+                    self.connection_url = status.url.clone();
+                }
+                Ok(Some(format!("已刷新状态：{}", self.overview.summary_line)))
+            }
+            RequestKind::Doctor => {
+                let report = self.overview.apply_doctor_value(value)?;
+                let summary = report.summary();
+                self.overview.last_result = Some(summary.clone());
+                Ok(Some(summary))
+            }
+            RequestKind::Pause => {
+                let status = self.overview.apply_status_value(value)?;
+                self.overview.status = Some(status.clone());
+                if !status.url.is_empty() {
+                    self.connection_url = status.url.clone();
+                }
+                let msg = if status.paused {
+                    "服务已全局暂停：新调用将被拒绝，在途调用已取消"
+                } else {
+                    "服务已恢复运行"
+                };
+                self.overview.last_result = Some(msg.into());
+                Ok(Some(msg.into()))
+            }
+            RequestKind::KeysList => {
+                self.keys.apply_list_result(value)?;
+                let msg = format!("已加载 Key：{} 个", self.keys.keys.len());
+                self.keys.last_result = Some(msg.clone());
+                Ok(Some(msg))
+            }
+            RequestKind::ProfilesList => {
+                self.keys.apply_profiles_result(value)?;
+                Ok(Some(format!(
+                    "已加载运行时 Profile：{} 个",
+                    self.keys.profiles.len()
+                )))
+            }
+            RequestKind::KeyCreate => {
+                self.keys.apply_create_result(value)?;
+                Ok(self.keys.last_result.clone())
+            }
+            RequestKind::KeyRotate { .. } => {
+                self.keys.apply_rotate_result(value)?;
+                Ok(self.keys.last_result.clone())
+            }
+            RequestKind::KeySetDisabled { id, disabled } => {
+                self.keys.apply_update_result(value)?;
+                let msg = format!(
+                    "已{} Key：{}",
+                    if *disabled { "禁用" } else { "启用" },
+                    id
+                );
+                self.keys.last_result = Some(msg.clone());
+                Ok(Some(msg))
+            }
+            RequestKind::KeyUpdate => {
+                self.keys.apply_update_result(value)?;
+                Ok(self.keys.last_result.clone())
+            }
+            RequestKind::KeyRevoke { .. } => {
+                self.keys.apply_revoke_result(value)?;
+                Ok(self.keys.last_result.clone())
+            }
+            RequestKind::SettingsGet => {
+                self.settings.apply_get_result(value)?;
+                let url = self.settings.effective_url();
+                self.connection_url = url.clone();
+                let msg = format!("已加载监听与数据设置：{url}");
+                self.settings.last_result = Some(msg.clone());
+                Ok(Some(msg))
+            }
+            RequestKind::SettingsUpdate => {
+                self.settings.apply_update_result(value)?;
+                let url = self.settings.effective_url();
+                self.connection_url = url;
+                Ok(self.settings.last_result.clone())
+            }
+            RequestKind::AuditQuery => {
+                self.audit.apply_page_result(value, PageApplyMode::First)?;
+                Ok(self.audit.last_result.clone())
+            }
+            RequestKind::AuditNextPage => {
+                self.audit.apply_page_result(value, PageApplyMode::Next)?;
+                Ok(self.audit.last_result.clone())
+            }
+            RequestKind::AuditPrevPage => {
+                self.audit.apply_page_result(value, PageApplyMode::Prev)?;
+                Ok(self.audit.last_result.clone())
+            }
+            RequestKind::AuditStats => {
+                self.audit.apply_stats_result(value)?;
+                Ok(self.audit.last_result.clone())
+            }
+            RequestKind::Screenshot { id } => {
+                self.audit.apply_screenshot_result(id, value)?;
+                Ok(self.audit.last_result.clone())
+            }
+            RequestKind::SessionsList => {
+                self.sessions.apply_sessions_list(value)?;
+                Ok(self.sessions.last_result.clone())
+            }
+            RequestKind::ApprovalsList => {
+                self.sessions.apply_approvals_list(value)?;
+                let pending = self.sessions.pending_approvals().len();
+                Ok(Some(format!("已加载授权请求：{pending} 个待处理")))
+            }
+            RequestKind::SessionDetail { .. } => {
+                self.sessions.apply_session_detail(value)?;
+                Ok(self.sessions.last_result.clone())
+            }
+            RequestKind::SessionAudit { .. } => {
+                self.sessions.apply_audit_page(value)?;
+                Ok(Some(format!(
+                    "已加载会话审计记录：{} 条",
+                    self.sessions.audit_rows.len()
+                )))
+            }
+            RequestKind::ApprovalDecide { approve, .. } => {
+                self.sessions.apply_decide_result(*approve, value)?;
+                Ok(self.sessions.last_result.clone())
+            }
+            RequestKind::SessionCancel { .. } => {
+                self.sessions.apply_cancel_result(value)?;
+                Ok(self.sessions.last_result.clone())
+            }
+            RequestKind::SessionClose { .. } => {
+                self.sessions.apply_close_result(value)?;
+                Ok(self.sessions.last_result.clone())
+            }
+            RequestKind::SessionRecover { .. } => {
+                self.sessions.apply_recover_result(value)?;
+                Ok(self.sessions.last_result.clone())
+            }
+        }
+    }
+
+    /// Apply an IPC result for the request kind produced by a builder above.
+    pub fn apply_result(&mut self, kind: RequestKind, result: Result<Value, SidecarError>) {
+        match result {
+            Ok(value) => match self.apply_inner(&kind, &value) {
+                Ok(message) => {
+                    if let Some(msg) = message {
+                        self.succeed(msg);
+                    } else {
+                        self.last_error = None;
+                    }
+                }
+                Err(err) => self.fail(&kind, err),
+            },
+            Err(err) => self.fail(&kind, err.to_string()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ipc::IPC_VERSION;
+    use serde_json::json;
+
+    fn event(seq: u64, name: &str) -> Event {
+        Event {
+            v: IPC_VERSION,
+            event: name.into(),
+            seq,
+            data: Some(json!({"n": seq})),
+        }
+    }
+
+    #[test]
+    fn test_event_seq_idempotent_and_ordered() {
+        let mut log = EventLog::new(10);
+        assert!(log.push(&event(1, "service.started")));
+        assert!(log.push(&event(2, "child.started")));
+        assert!(!log.push(&event(2, "child.started")), "duplicate seq dropped");
+        assert!(!log.push(&event(1, "service.started")), "older seq dropped");
+        assert!(log.push(&event(3, "child.finished")));
+        assert!(!log.push(&event(0, "bad")), "seq 0 rejected");
+        assert!(log.push(&event(5, "tick")));
+        assert!(!log.push(&event(4, "late")), "out-of-order older seq dropped");
+
+        let seqs: Vec<u64> = log.entries.iter().map(|e| e.seq).collect();
+        assert_eq!(seqs, vec![1, 2, 3, 5]);
+        assert!(seqs.windows(2).all(|w| w[0] < w[1]), "entries stay ordered");
+        assert_eq!(log.last_seq, 5);
+
+        // Retention is capped at max without breaking ordering.
+        for seq in 6..=20 {
+            assert!(log.push(&event(seq, "spam")));
+        }
+        assert_eq!(log.entries.len(), 10);
+        assert_eq!(log.entries.first().unwrap().seq, 11);
+        assert_eq!(log.entries.last().unwrap().seq, 20);
+
+        // A restarted sidecar resets the sequence stream.
+        log.reset();
+        assert!(log.push(&event(1, "service.started")));
+        assert_eq!(log.entries.len(), 1);
+    }
+
+    #[test]
+    fn test_connection_url_copy() {
+        let mut model = AppModel::default();
+        assert_eq!(model.current_url(), "");
+        assert_eq!(model.copy_connection_url(), None);
+
+        model.apply_result(
+            RequestKind::Status,
+            Ok(json!({
+                "version": "0.1.0-internal.1", "pid": 42, "active_children": 0,
+                "ego_browser_path": "/opt/egomcp/bin/fakeego",
+                "url": "http://127.0.0.1:38471/mcp", "listen_addr": "127.0.0.1:38471",
+                "paused": false
+            })),
+        );
+        assert_eq!(model.current_url(), "http://127.0.0.1:38471/mcp");
+        let copied = model.copy_connection_url().expect("copy url");
+        assert_eq!(copied, "http://127.0.0.1:38471/mcp");
+        assert!(model
+            .clipboard_notice
+            .as_deref()
+            .unwrap()
+            .contains("http://127.0.0.1:38471/mcp"));
+        assert!(model.last_action.as_deref().unwrap().contains("已刷新状态"));
+
+        // Settings update URL supersedes the status URL for copy.
+        model.settings.url = "https://mcp.example.test/mcp".into();
+        assert_eq!(model.current_url(), "https://mcp.example.test/mcp");
+        assert_eq!(
+            model.copy_connection_url().as_deref(),
+            Some("https://mcp.example.test/mcp")
+        );
+    }
+
+    #[test]
+    fn status_poll_triggers_initial_load_once_and_restart_resets_it() {
+        let mut model = AppModel::default();
+        let status = json!({
+            "version": "0.1.0-internal.1", "pid": 7, "active_children": 1,
+            "ego_browser_path": "/bin/fakeego", "url": "http://127.0.0.1:38471/mcp"
+        });
+        assert!(model.apply_status_poll(SidecarState::Running, Ok(status.clone())));
+        assert_eq!(model.sidecar_line, "sidecar: 运行中");
+        assert!(model.overview.status.is_some());
+        assert_eq!(model.overview.status.as_ref().unwrap().active_children, 1);
+        assert!(!model.apply_status_poll(SidecarState::Running, Ok(status)));
+
+        model.note_sidecar_restarting();
+        model.reset_event_stream();
+        model.note_sidecar_restart_submitted();
+        assert!(model.push_event(&event(1, "service.started")));
+        assert!(model.apply_status_poll(SidecarState::Running, Ok(json!({"version": "0.1.0"}))));
+        assert!(!model.apply_status_poll(SidecarState::Running, Ok(json!({"version": "0.1.0"}))));
+    }
+
+    #[test]
+    fn test_approval_flow_through_app_model() {
+        let mut model = AppModel::default();
+        model.apply_result(
+            RequestKind::ApprovalsList,
+            Ok(json!({"approvals": [{
+                "id": "appr_1", "session_id": "sess_1", "key_id": "k1", "reason": "恢复",
+                "status": "awaiting_user_approval", "created_at": "2026-12-18T15:00:00Z",
+                "expires_at": "2026-12-18T15:02:00Z"
+            }]})),
+        );
+        // Event does not approve or open a dialog.
+        model.push_event(&event(1, "approval.requested"));
+        assert!(model.sessions.dialog.is_none());
+        assert!(model.approval_decision_request(true).is_err());
+        // Explicit open + decision.
+        let now = crate::model::sessions::parse_rfc3339_utc("2026-12-18T15:01:00Z").unwrap();
+        model.sessions.open_approval_dialog("appr_1", now).unwrap();
+        let spec = model.approval_decision_request(true).expect("explicit approve spec");
+        assert_eq!(spec.method, "approvals.decide");
+        assert_eq!(spec.params, json!({"id": "appr_1", "decision": "approve"}));
+    }
+
+    #[test]
+    fn workspace_request_builders_and_error_display() {
+        let mut model = AppModel::default();
+        // Keys create requires name; error is surfaced in the keys workspace.
+        let err = model.key_create_request().expect_err("empty name");
+        assert!(err.contains("invalid_params"));
+        model.keys.wizard.name = "desktop-key".into();
+        let spec = model.key_create_request().expect("create spec");
+        assert_eq!(spec.method, "keys.create");
+        assert_eq!(spec.params["name"], "desktop-key");
+        assert_eq!(spec.params["profile"], "Default");
+        assert_eq!(spec.params["advanced_ack"], false);
+
+        // Settings invalid value error is surfaced.
+        model.settings.form.listen_port = "abc".into();
+        assert!(model.settings_update_request().is_err());
+        model.settings.form.listen_port = "38500".into();
+        let spec = model.settings_update_request().expect("settings spec");
+        assert_eq!(spec.method, "settings.update");
+        assert_eq!(spec.params["listen_port"], 38500);
+
+        // Sidecar error is recorded and shown for the active workspace.
+        model.apply_result(
+            RequestKind::SettingsUpdate,
+            Err(SidecarError::Remote(crate::ipc::IpcError {
+                code: "listen_failed".into(),
+                message: "address already in use".into(),
+            })),
+        );
+        assert!(model.last_error.as_deref().unwrap().contains("listen_failed"));
+        assert!(model.settings.error.as_deref().unwrap().contains("listen_failed"));
+        assert!(model.last_action.as_deref().unwrap().contains("操作失败"));
+    }
+
+    #[test]
+    fn text_field_editing_appends_and_backspaces() {
+        let mut model = AppModel::default();
+        assert!(model.apply_text_key(TextFieldId::KeyName, "d", Some("d")));
+        assert!(model.apply_text_key(TextFieldId::KeyName, "e", Some("e")));
+        assert!(model.apply_text_key(TextFieldId::KeyName, "backspace", None));
+        assert_eq!(model.field_text(TextFieldId::KeyName), "d");
+        assert!(!model.apply_text_key(TextFieldId::KeyName, "enter", None));
+        assert_eq!(model.field_text(TextFieldId::KeyName), "d");
+    }
+}
