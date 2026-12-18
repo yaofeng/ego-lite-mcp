@@ -15,20 +15,28 @@ CARGO=${CARGO:-cargo}
 
 echo "== host =="
 uname -a
-"$GO" version
 "$CARGO" --version
 rustc --version
 
-echo
-echo "== build go binaries =="
-mkdir -p bin
-CGO_ENABLED=0 "$GO" build -trimpath -o bin/egomcp ./cmd/egomcp
-CGO_ENABLED=0 "$GO" build -trimpath -o bin/testpage ./cmd/testpage
-CGO_ENABLED=0 "$GO" build -trimpath -o bin/fakeego ./testdata/fakeego
+if command -v "$GO" >/dev/null 2>&1; then
+  "$GO" version
+  echo
+  echo "== build go binaries =="
+  mkdir -p bin
+  CGO_ENABLED=0 "$GO" build -trimpath -o bin/egomcp ./cmd/egomcp
+  CGO_ENABLED=0 "$GO" build -trimpath -o bin/testpage ./cmd/testpage
+  CGO_ENABLED=0 "$GO" build -trimpath -o bin/fakeego ./testdata/fakeego
 
-echo
-echo "== go test ./... =="
-"$GO" test ./...
+  echo
+  echo "== go test ./... =="
+  "$GO" test ./...
+else
+  echo "go toolchain not found: skipping Go build/tests (install Go >= 1.26 for the full run)"
+  if [ ! -x bin/egomcp ] || [ ! -x bin/fakeego ]; then
+    echo "FAIL: go toolchain missing and bin/egomcp or bin/fakeego not present (unpack the darwin binaries into bin/)"
+    exit 1
+  fi
+fi
 
 echo
 echo "== cargo test --manifest-path desktop/Cargo.toml =="
