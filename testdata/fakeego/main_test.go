@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 const sampleScript = `const __EGOMCP_OP = "click";
@@ -176,4 +177,229 @@ func TestFakeEgoEmitsOnStderr(t *testing.T) {
 			t.Errorf("stderr should explain missing __EGOMCP_OP: %q", stderr)
 		}
 	})
+}
+
+func waitFileContent(t *testing.T, path, want string, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if data, err := os.ReadFile(path); err == nil && string(data) == want {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s to contain %q", path, want)
+}
+
+func TestFakeEgoDelayedWriteAfterExit(t *testing.T) {
+	bin := buildFakeEgo(t)
+	dir := t.TempDir()
+	target := filepath.Join(dir, "staging", "late.bin")
+	pidFile := filepath.Join(dir, "writer.pid")
+	logFile := filepath.Join(dir, "writer.log")
+	const script = `const __EGOMCP_OP = "download";
+const __EGOMCP_ARGS = {"name":"late.bin"};
+const __EGOMCP_MARKER = "__EGOMCP_RESULT__:late";
+`
+	start := time.Now()
+	stdout, stderr, code := runFakeEgo(t, bin, script,
+		"FAKEEGO_SCENARIO=delayed_write",
+		"FAKEEGO_DELAY_MS=800",
+		"FAKEEGO_DELAYED_WRITE_PATH="+target,
+		"FAKEEGO_DELAYED_PIDFILE="+pidFile,
+		"FAKEEGO_DELAYED_LOG="+logFile,
+		"FAKEEGO_DELAYED_CONTENT=late-bytes",
+	)
+	elapsed := time.Since(start)
+	if code != 0 {
+		t.Fatalf("exit code = %d, want 0, stderr=%q", code, stderr)
+	}
+	if stdout != "" {
+		t.Errorf("stdout = %q, want empty", stdout)
+	}
+	if elapsed > 600*time.Millisecond {
+		t.Fatalf("CLI took %s to exit; delayed writer should not block the CLI", elapsed)
+	}
+	if _, err := os.Stat(target); !os.IsNotExist(err) {
+		t.Fatalf("late file already exists right after CLI exit (err=%v)", err)
+	}
+	if !strings.Contains(stderr, "[fakeego] delayed writer pid=") {
+		t.Errorf("stderr missing delayed writer line: %q", stderr)
+	}
+	if _, err := os.Stat(pidFile); err != nil {
+		t.Errorf("writer pid file missing: %v", err)
+	}
+	waitFileContent(t, target, "late-bytes", 4*time.Second)
+
+	logData, err := os.ReadFile(logFile)
+	if err != nil {
+		t.Fatalf("read delayed writer log: %v", err)
+	}
+	var entry struct {
+		WriterPID int    `json:"writer_pid"`
+		Path      string `json:"path"`
+		Bytes     int    `json:"bytes"`
+		OK        bool   `json:"ok"`
+	}
+	if err := json.Unmarshal([]byte(strings.TrimSpace(string(logData))), &entry); err != nil {
+		t.Fatalf("parse delayed writer log %q: %v", logData, err)
+	}
+	if !entry.OK || entry.WriterPID <= 0 || entry.Path != target || entry.Bytes != len("late-bytes") {
+		t.Errorf("unexpected delayed writer log: %+v", entry)
+	}
+}
+
+func TestFakeEgoDelayedWriteStillWritesWhenCLIExitFails(t *testing.T) {
+	bin := buildFakeEgo(t)
+	dir := t.TempDir()
+	target := filepath.Join(dir, "staging", "late.bin")
+	const script = `const __EGOMCP_OP = "download";
+const __EGOMCP_ARGS = {"name":"late.bin"};
+const __EGOMCP_MARKER = "__EGOMCP_RESULT__:late";
+`
+	_, stderr, code := runFakeEgo(t, bin, script,
+		"FAKEEGO_SCENARIO=delayed_write",
+		"FAKEEGO_DELAY_MS=300",
+		"FAKEEGO_EXIT_CODE=1",
+		"FAKEEGO_DELAYED_WRITE_PATH="+target,
+		"FAKEEGO_DELAYED_CONTENT=late-after-failure",
+	)
+	if code != 1 {
+		t.Fatalf("exit code = %d, want 1, stderr=%q", code, stderr)
+	}
+	if _, err := os.Stat(target); !os.IsNotExist(err) {
+		t.Fatalf("late file should not exist at CLI exit (err=%v)", err)
+	}
+	waitFileContent(t, target, "late-after-failure", 4*time.Second)
+}
+
+type nodeReuseTestStep struct {
+	OK                bool     `json:"ok"`
+	Method            string   `json:"method"`
+	Selector          string   `json:"selector"`
+	NodeID            *int     `json:"node_id"`
+	ResolvedSelector  string   `json:"resolved_selector"`
+	ReusedAcrossCalls bool     `json:"reused_across_calls"`
+	EnabledDomains    []string `json:"enabled_domains"`
+	Error             *struct {
+		Code    string `json:"code"`
+		Message string `json:"message"`
+	} `json:"error"`
+}
+
+type nodeReuseTestResult struct {
+	OK        bool                `json:"ok"`
+	Op        string              `json:"op"`
+	CallIndex int                 `json:"call_index"`
+	Steps     []nodeReuseTestStep `json:"steps"`
+	Error     *struct {
+		Code    string `json:"code"`
+		Message string `json:"message"`
+	} `json:"error"`
+}
+
+func runNodeReuse(t *testing.T, bin, stateFile, argsJSON string) nodeReuseTestResult {
+	t.Helper()
+	script := "const __EGOMCP_OP = \"cdp\";\nconst __EGOMCP_ARGS = " + argsJSON + ";\nconst __EGOMCP_MARKER = \"__EGOMCP_RESULT__:node\";\n"
+	stdout, stderr, code := runFakeEgo(t, bin, script,
+		"FAKEEGO_SCENARIO=node_reuse",
+		"FAKEEGO_STATE_FILE="+stateFile,
+	)
+	if code != 0 {
+		t.Fatalf("node_reuse exit code = %d, want 0, stderr=%q", code, stderr)
+	}
+	if stdout != "" {
+		t.Errorf("stdout = %q, want empty", stdout)
+	}
+	const marker = "__EGOMCP_RESULT__:node"
+	idx := strings.Index(stderr, marker)
+	if idx < 0 {
+		t.Fatalf("stderr missing node_reuse marker: %q", stderr)
+	}
+	line := strings.SplitN(stderr[idx+len(marker):], "\n", 2)[0]
+	var out nodeReuseTestResult
+	if err := json.Unmarshal([]byte(line), &out); err != nil {
+		t.Fatalf("parse node_reuse result %q: %v", line, err)
+	}
+	return out
+}
+
+func TestFakeEgoNodeReuseAcrossCalls(t *testing.T) {
+	bin := buildFakeEgo(t)
+	stateFile := filepath.Join(t.TempDir(), "node_reuse_state.json")
+
+	// Call 1: resolve #first -> node_id 1.
+	r1 := runNodeReuse(t, bin, stateFile,
+		`{"steps":[{"method":"DOM.enable"},{"method":"DOM.getDocument"},{"method":"DOM.describeNode","selector":"#first"}]}`)
+	if !r1.OK || r1.CallIndex != 1 || len(r1.Steps) != 3 {
+		t.Fatalf("call 1 unexpected result: %+v", r1)
+	}
+	s1 := r1.Steps[2]
+	if s1.NodeID == nil || *s1.NodeID != 1 || s1.ResolvedSelector != "#first" || s1.ReusedAcrossCalls {
+		t.Errorf("call 1 step = %+v", s1)
+	}
+
+	// Call 2: a different selector gets the same node_id 1 (cross-call reuse).
+	r2 := runNodeReuse(t, bin, stateFile,
+		`{"steps":[{"method":"DOM.enable"},{"method":"DOM.describeNode","selector":"#second"}]}`)
+	if !r2.OK || r2.CallIndex != 2 {
+		t.Fatalf("call 2 unexpected result: %+v", r2)
+	}
+	s2 := r2.Steps[1]
+	if s2.NodeID == nil || *s2.NodeID != 1 || s2.ResolvedSelector != "#second" || !s2.ReusedAcrossCalls {
+		t.Errorf("call 2 step = %+v", s2)
+	}
+
+	// Call 3: passing a node id from a previous call without resolving a
+	// selector in this call fails with stale_node_id.
+	r3 := runNodeReuse(t, bin, stateFile,
+		`{"steps":[{"method":"DOM.enable"},{"method":"DOM.describeNode","node_id":1}]}`)
+	if r3.OK || r3.Error == nil || r3.Error.Code != "stale_node_id" {
+		t.Errorf("call 3 = %+v, want stale_node_id", r3)
+	}
+
+	// Call 4: DOM.* requires DOM enabled within the same call.
+	r4 := runNodeReuse(t, bin, stateFile,
+		`{"steps":[{"method":"DOM.describeNode","selector":"#third"}]}`)
+	if r4.OK || r4.Error == nil || r4.Error.Code != "domain_not_enabled" {
+		t.Errorf("call 4 = %+v, want domain_not_enabled", r4)
+	}
+
+	// Call 5: a cached node id that belongs to another selector in this call
+	// fails with node_id_mismatch and reports what it actually resolves to.
+	r5 := runNodeReuse(t, bin, stateFile,
+		`{"steps":[{"method":"DOM.enable"},{"method":"DOM.describeNode","selector":"#a"},{"method":"DOM.describeNode","selector":"#b"},{"method":"DOM.getBoxModel","selector":"#b","node_id":1}]}`)
+	if r5.OK || r5.Error == nil || r5.Error.Code != "node_id_mismatch" {
+		t.Errorf("call 5 = %+v, want node_id_mismatch", r5)
+	}
+	if last := r5.Steps[len(r5.Steps)-1]; last.ResolvedSelector != "#a" {
+		t.Errorf("call 5 last step resolved_selector = %q, want #a", last.ResolvedSelector)
+	}
+
+	// Call 6: CSS.* requires DOM + CSS enabled in the same call.
+	r6 := runNodeReuse(t, bin, stateFile,
+		`{"steps":[{"method":"DOM.enable"},{"method":"CSS.enable"},{"method":"CSS.getComputedStyleForNode","selector":"#second"}]}`)
+	if !r6.OK || len(r6.Steps) != 3 {
+		t.Fatalf("call 6 unexpected result: %+v", r6)
+	}
+	if s6 := r6.Steps[2]; s6.NodeID == nil || *s6.NodeID != 1 || s6.ResolvedSelector != "#second" {
+		t.Errorf("call 6 step = %+v", s6)
+	}
+
+	// Call 7: Performance.* requires Performance enabled; {"enable": ...} form works.
+	r7 := runNodeReuse(t, bin, stateFile,
+		`{"steps":[{"enable":"Performance"},{"method":"Performance.getMetrics"}]}`)
+	if !r7.OK || len(r7.Steps) != 2 {
+		t.Fatalf("call 7 unexpected result: %+v", r7)
+	}
+	if domains := r7.Steps[0].EnabledDomains; len(domains) != 1 || domains[0] != "Performance" {
+		t.Errorf("call 7 enable step = %+v", r7.Steps[0])
+	}
+
+	// Call 8: single-step top-level args form.
+	r8 := runNodeReuse(t, bin, stateFile,
+		`{"method":"DOM.describeNode","selector":"#single"}`)
+	if r8.OK || r8.Error == nil || r8.Error.Code != "domain_not_enabled" {
+		t.Errorf("call 8 = %+v, want domain_not_enabled", r8)
+	}
 }

@@ -1,0 +1,28 @@
+# Decisions and ledger rulings
+
+## Approved scope (Athena, 2026-12-18, comment `01a288bb`)
+
+M0 启动，按开发计划执行，并确认以下裁决：
+
+- **鉴权与工具错误分层**：Key 级拒绝用 HTTP 401/403；工具级策略拒绝保持 MCP `tools/call` 结果 `isError: true` + `structuredContent.error_code`（HTTP 200），不破坏传输层。
+- **CDP 白名单**：在计划 R-ADV-3 的 10 个方法基础上**移除 `Network.getCookies`**，其余 9 个方法保留：`Browser.getVersion`、`Page.getLayoutMetrics`、`Page.getNavigationHistory`、`DOM.getDocument`、`DOM.describeNode`、`DOM.getBoxModel`、`CSS.getComputedStyleForNode`、`Performance.getMetrics`、`Runtime.getHeapUsage`。Task 6/13 的白名单、测试表和文档不得再包含 `Network.getCookies` 及其 cookie 脱敏分支（`cookie_values_redacted` 字段保留为恒 `false` 或按实现需要省略，不得放宽白名单）。
+- **协议兼容**：以官方 SDK（`github.com/modelcontextprotocol/go-sdk v1.9.1`）和 Codex / Claude Code 客户端实测为准；Task 9/20 记录协商结果，不额外自造版本。
+
+## M0 / S1 rulings (软件开发智能体, 2026-12-18)
+
+1. **仓库状态**：GitHub 仓库 `yaofeng/ego-lite-mcp` 存在但为空（`gh repo view` 返回 `isEmpty: true`，`git ls-remote` 无任何引用）。`multica repo checkout` 因 bare 缓存无可用引用失败（`cannot resolve default branch ... no usable refs`）。处理：在工作目录内以独立目录 `ego-lite-mcp/` 初始化仓库并按计划提交，推送 `main`，同时在验收评论附源码包。若后续需要改为主干分支保护流程，可从当前 `main` 切分支。
+2. **Go 版本**：计划写 Go 1.25，但 2026-12 当前依赖（`golang.org/x/net v0.65.0`、`golang.org/x/sys v0.51.0`、`modernc.org/sqlite v1.64.0`）的 `go.mod` 均要求 `go 1.26.0`，而本机工具链为 `go1.26.0`。`go.mod` 采用 `go 1.26.0`；`github.com/modelcontextprotocol/go-sdk v1.9.1` 自身要求 `go 1.25.0`，已确认可解析。代价：构建机需 Go ≥ 1.26。
+3. **GPUI 与托盘 crate**：锁定 `gpui = "=0.3.0"`、`gpui_platform = "=0.3.0"`、`tray-icon = "=0.28.0"`（其菜单依赖 `muda 0.22.3`），写入 `desktop/Cargo.lock`。未采用 `gpui-tray 0.3.0`：它依赖 `gpui ^0.2.2`，而 `gpui 0.2.2` 会拉入 `gpui_media`（build.rs 需 macOS SDK + bindgen），既与 0.3.0 不兼容也无法在当前 Linux 环境构建。代价：托盘菜单事件需通过 `MenuEvent::set_event_handler` + `async-channel` 自行桥接到 GPUI 主线程，已在 S1 原型实现并需 Intel Mac 真机确认。
+4. **macOS 着色器特性**：`gpui_platform` 启用 `runtime_shaders`，避免构建期依赖 Xcode 的 `xcrun metal`/`metallib`。代价：启动时用 Metal 运行时编译着色器；若真机运行失败，回退为关闭该特性并安装完整 Xcode 命令行工具，或在 S1 报告中上报 Athena。
+5. **关窗驻留托盘的语义**：采用 `QuitMode::Explicit`，关闭窗口即销毁窗口对象但进程与 sidecar 继续运行；托盘“显示窗口”重新创建窗口并恢复状态显示。未使用平台级 hide（GPUI 公开 API 仅提供整应用 hide，且在无窗口时切换 activation policy 受限）。代价：窗口尺寸/滚动位置等瞬时 UI 状态不保留（S1 状态都来自 IPC，可重新查询）。
+6. **S1 诊断接口**：`system.probe_child` / `system.cancel_children` / `system.echo` 与 `cmd/egomcp` 里的最小脚本渲染仅为 M0/S1 原型，用于真机复测进程树清理与生命周期；Task 8 会用正式的 `RenderScript`/`ParseResult`/`Doctor` 替换，`internal/ego` 的 `Runner`/`RunOptions`/`RunResult` 保持与 §5 契约兼容并做了 S1 所需扩展（`PID`、`Stderr`、`TimedOut`、`Canceled`、`Label`、`Env`）。
+
+## 后续验收要求（Athena，2026-12-18 追加）
+
+Athena 要求在当前 M0 测试夹具中加入两类场景，并据此约束 Task 13/14 的验收：
+
+- **夹具场景**（已加入 `testdata/fakeego`，语义见 `testdata/fakeego/README.md`）：
+  - `delayed_write`：CLI 退出后由独立 session/进程组的 writer 延迟写入（可配合 `FAKEEGO_EXIT_CODE` 模拟 CLI 失败），且 writer 能存活于 runner 的进程组清理之外。
+  - `node_reuse`：跨 CLI 调用复用 node_id（每次调用从 1 重新分配），要求同调用内按需启用 `DOM`/`CSS`/`Performance`、按 selector 重新解析节点；旧编号返回 `stale_node_id`，与 selector 不一致返回 `node_id_mismatch`。
+- **下载（Task 14）**：先写入每请求独立的暂存目录；只有 CLI 成功**且** Key/会话授权仍然有效时才原子交付到 `download_root`；取消后即使迟到写入发生也不得交付；底层结果未知时在审计中如实记录（如 `interrupted_unknown`）并安排清理（失败/取消/超时清理暂存目录与半成品，迟到写入由清理/授权检查兜底拦截）。
+- **节点查询（Task 13）**：对外保持九项白名单（`Network.getCookies` 已移除），节点类查询改用选择器；在同一次 CLI 调用内按需启用 `DOM`/`CSS`/`Performance`，用当前调用重新解析节点后再查询，禁止跨调用缓存 node_id。

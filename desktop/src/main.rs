@@ -1,14 +1,17 @@
-//! Desktop entry point scaffold (M0). The GPUI shell lands with the S1
-//! prototype.
+//! Desktop entry point. The GPUI shell only builds on macOS and Windows; on
+//! other hosts `cargo test` still exercises the IPC and sidecar modules.
 
 fn main() {
-    println!("ego-lite-mcp-desktop scaffold");
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn scaffold_crate_builds() {
-        assert_eq!(env!("CARGO_PKG_VERSION"), "0.1.0-internal.1");
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        ego_lite_mcp_desktop::app::run();
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        eprintln!(
+            "ego-lite-mcp-desktop builds its GUI for macOS and Windows; \
+             run `cargo test --manifest-path desktop/Cargo.toml` on this host."
+        );
+        std::process::exit(2);
     }
 }

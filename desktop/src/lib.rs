@@ -1,0 +1,12 @@
+//! EgoLite MCP desktop control panel (M0/S1 prototype).
+//!
+//! The crate is split so the IPC and sidecar process-management logic can be
+//! unit-tested on any host, while the GPUI window and tray integration only
+//! compile on macOS and Windows.
+
+pub mod ipc;
+pub mod sidecar;
+pub mod tray_protocol;
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+pub mod app;

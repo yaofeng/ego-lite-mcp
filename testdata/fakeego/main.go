@@ -9,11 +9,22 @@
 //
 // Behaviour is selected with environment variables:
 //
-//	FAKEEGO_SCENARIO   ok | exit1 | pause | result_error | hang (default ok)
+//	FAKEEGO_SCENARIO   ok | exit1 | pause | result_error | hang | delayed_write | node_reuse (default ok)
 //	FAKEEGO_EXIT_CODE  override the process exit code
 //	FAKEEGO_LOG        append one JSON line per invocation to this file
 //	FAKEEGO_HANG_MS    hang duration (default 60000)
 //	FAKEEGO_GRANDCHILD_PIDFILE  write the spawned grandchild PID here ("hang")
+//
+// The two M0 acceptance scenarios are documented in delayed_write.go and
+// node_reuse.go:
+//
+//	delayed_write  starts a detached writer that outlives the CLI process and
+//	               writes FAKEEGO_DELAYED_WRITE_PATH after FAKEEGO_DELAY_MS
+//	               (model: a download finalized by the browser after the CLI
+//	               exited; delivery must be gated on success + authorization).
+//	node_reuse     reuses node ids across separate CLI calls and requires
+//	               selectors to be resolved inside the same call with domains
+//	               enabled on demand (model: DOM/CSS/Performance node queries).
 package main
 
 import (
@@ -190,6 +201,10 @@ func emitResult(marker string, env resultEnvelope) {
 }
 
 func main() {
+	if os.Getenv(internalWriterEnv) == "1" {
+		runDelayedWriter()
+		return
+	}
 	scriptBytes, err := io.ReadAll(os.Stdin)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error: fakeego read stdin: %v\n", err)
@@ -225,6 +240,10 @@ func main() {
 				Message: "simulated failure",
 			},
 		})
+	case "delayed_write":
+		exitCode = scenarioDelayedWrite(sc)
+	case "node_reuse":
+		exitCode = scenarioNodeReuse(sc)
 	case "pause":
 		fmt.Fprint(os.Stderr, fullPause)
 	case "hang":

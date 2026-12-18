@@ -1,0 +1,101 @@
+package ipc
+
+import (
+	"encoding/json"
+	"strings"
+	"testing"
+)
+
+func TestRequestDecodeValid(t *testing.T) {
+	line := `{"v":1,"id":42,"method":"system.status","params":{"verbose":true}}`
+	req, apiErr := DecodeRequest([]byte(line))
+	if apiErr != nil {
+		t.Fatalf("DecodeRequest: %v", apiErr)
+	}
+	if req.V != 1 || req.ID != 42 || req.Method != "system.status" {
+		t.Errorf("unexpected request: %+v", req)
+	}
+	var params struct {
+		Verbose bool `json:"verbose"`
+	}
+	if err := json.Unmarshal(req.Params, &params); err != nil || !params.Verbose {
+		t.Errorf("params not preserved: %s (%v)", req.Params, err)
+	}
+}
+
+func TestDecodeRequestRejectsInvalidEnvelopes(t *testing.T) {
+	cases := []struct {
+		name string
+		line string
+		code string
+	}{
+		{"malformed_json", `{"v":1,`, "invalid_json"},
+		{"wrong_version", `{"v":2,"id":1,"method":"system.status"}`, "unsupported_ipc_version"},
+		{"missing_method", `{"v":1,"id":1,"method":""}`, "invalid_request"},
+		{"missing_id", `{"v":1,"method":"system.status"}`, "invalid_request"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, apiErr := DecodeRequest([]byte(tc.line))
+			if apiErr == nil {
+				t.Fatalf("DecodeRequest(%s) = nil error, want %s", tc.line, tc.code)
+			}
+			if apiErr.Code != tc.code {
+				t.Errorf("code = %q, want %q", apiErr.Code, tc.code)
+			}
+		})
+	}
+}
+
+func TestResponseShapes(t *testing.T) {
+	okLine, err := EncodeLine(NewOKResponse(7, map[string]any{"pid": 123}))
+	if err != nil {
+		t.Fatalf("EncodeLine ok: %v", err)
+	}
+	if !strings.HasSuffix(string(okLine), "\n") {
+		t.Fatalf("EncodeLine must end with newline: %q", okLine)
+	}
+	var raw map[string]any
+	if err := json.Unmarshal(okLine, &raw); err != nil {
+		t.Fatalf("unmarshal ok line: %v", err)
+	}
+	if raw["ok"] != true || raw["id"] != float64(7) || raw["v"] != float64(1) {
+		t.Errorf("unexpected ok response: %s", okLine)
+	}
+	if _, has := raw["error"]; has {
+		t.Errorf("ok response must not contain error: %s", okLine)
+	}
+
+	errLine, err := EncodeLine(NewErrorResponse(8, "boom", "something failed"))
+	if err != nil {
+		t.Fatalf("EncodeLine err: %v", err)
+	}
+	var rawErr map[string]any
+	if err := json.Unmarshal(errLine, &rawErr); err != nil {
+		t.Fatalf("unmarshal err line: %v", err)
+	}
+	if rawErr["ok"] != false {
+		t.Errorf("error response ok = %v, want false", rawErr["ok"])
+	}
+	errObj, ok := rawErr["error"].(map[string]any)
+	if !ok || errObj["code"] != "boom" || errObj["message"] != "something failed" {
+		t.Errorf("unexpected error object: %s", errLine)
+	}
+	if _, has := rawErr["result"]; has {
+		t.Errorf("error response must not contain result: %s", errLine)
+	}
+}
+
+func TestEventShape(t *testing.T) {
+	line, err := EncodeLine(NewEvent(3, "service.started", map[string]any{"version": "0.1.0"}))
+	if err != nil {
+		t.Fatalf("EncodeLine event: %v", err)
+	}
+	var ev Event
+	if err := json.Unmarshal(line, &ev); err != nil {
+		t.Fatalf("unmarshal event: %v", err)
+	}
+	if ev.V != 1 || ev.Event != "service.started" || ev.Seq != 3 {
+		t.Errorf("unexpected event: %+v", ev)
+	}
+}
