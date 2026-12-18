@@ -62,3 +62,11 @@ Athena 要求在当前 M0 测试夹具中加入两类场景，并据此约束 Ta
 - **截图无占位回退**：生产路径删除 tinyPNG 回退；读取失败必须显式报错（`screenshot_read_failed`/`screenshot_too_large`）。测试替身与测试环境自行提供有效 PNG。
 - **回归测试执行生成脚本**：以脱敏真机样本复刻的 Node 运行时夹具实际执行 `RenderScript` 输出并校验调用参数与返回值；`go test` 在无 node 环境自动跳过该用例。
 - **验收脚本为门禁**：`scripts/e2e_m1.py` 覆盖核心流、接管恢复、四项高级能力、真实截图内容与审计一致性/脱敏核对，fakeego 与真机 `--ego-browser` 共用；真机额外校验真实截图尺寸与下载内容。
+
+
+## G1 第三轮整改决策（2026-12-18）
+
+- **审计摘要最小白名单**：按工具列出允许入库的元数据，禁止任何页面正文/结果负载/错误消息进入 `result_summary`；`snapshot` 仅长度/ID，求值仅结果哈希+字节数，提取仅条目数，批量仅计数与错误码；批量请求参数按子工具脱敏；错误路径同样走白名单（保留下载交付状态字段）。
+- **选中标签跨调用持久化**：新增 `sessions.selected_tab`（migration v2），由 `Lease.RunOp` 注入脚本 `selected_tab`；所有页面操作通过 `task.tabs()`/`task.page(label)` 定位选中目标，`task.pages()[0]` 不再作为操作目标；目标失效统一返回 `tab_target_invalid`。
+- **`tab_new`/`tab_close` 按实测接口**：`task.newPage()` 无参后再导航；关闭按 `tab_id` 定向执行，关闭非选中标签保持选中，关闭选中标签清空并跟随剩余活动标签。
+- **Node 回归夹具跳过策略**：执行前探测 `node --version`，不可运行时记为环境跳过（可见原因、支持 `EGOMCP_NODE`），交付说明单列环境跳过项。

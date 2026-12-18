@@ -19,26 +19,27 @@ type Session struct {
 	SnapshotID        string
 	CurrentURL        string
 	Title             string
+	SelectedTab       string
 	CreatedAt         time.Time
 	UpdatedAt         time.Time
 	ClosedAt          *time.Time
 }
 
-const sessionColumns = `id, key_id, space_id, space_name, profile, state, ownership, fresh_read_required, snapshot_id, current_url, title, created_at, updated_at, closed_at`
+const sessionColumns = `id, key_id, space_id, space_name, profile, state, ownership, fresh_read_required, snapshot_id, current_url, title, selected_tab, created_at, updated_at, closed_at`
 
 // CreateSession inserts a session.
 func (s *Store) CreateSession(x Session) error {
-	_, err := s.db.Exec(`INSERT INTO sessions(`+sessionColumns+`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+	_, err := s.db.Exec(`INSERT INTO sessions(`+sessionColumns+`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		x.ID, x.KeyID, x.SpaceID, x.SpaceName, x.Profile, x.State, x.Ownership, boolInt(x.FreshReadRequired),
-		x.SnapshotID, x.CurrentURL, x.Title, nowMs(x.CreatedAt), nowMs(x.UpdatedAt), nullableMs(x.ClosedAt))
+		x.SnapshotID, x.CurrentURL, x.Title, x.SelectedTab, nowMs(x.CreatedAt), nowMs(x.UpdatedAt), nullableMs(x.ClosedAt))
 	return err
 }
 
 // UpdateSession updates all mutable fields of a session.
 func (s *Store) UpdateSession(x Session) error {
-	res, err := s.db.Exec(`UPDATE sessions SET space_id = ?, space_name = ?, profile = ?, state = ?, ownership = ?, fresh_read_required = ?, snapshot_id = ?, current_url = ?, title = ?, updated_at = ?, closed_at = ? WHERE id = ?`,
+	res, err := s.db.Exec(`UPDATE sessions SET space_id = ?, space_name = ?, profile = ?, state = ?, ownership = ?, fresh_read_required = ?, snapshot_id = ?, current_url = ?, title = ?, selected_tab = ?, updated_at = ?, closed_at = ? WHERE id = ?`,
 		x.SpaceID, x.SpaceName, x.Profile, x.State, x.Ownership, boolInt(x.FreshReadRequired), x.SnapshotID,
-		x.CurrentURL, x.Title, nowMs(x.UpdatedAt), nullableMs(x.ClosedAt), x.ID)
+		x.CurrentURL, x.Title, x.SelectedTab, nowMs(x.UpdatedAt), nullableMs(x.ClosedAt), x.ID)
 	if err != nil {
 		return err
 	}
@@ -54,7 +55,7 @@ func scanSession(row interface{ Scan(...any) error }) (Session, error) {
 	var created, updated int64
 	var closed sql.NullInt64
 	err := row.Scan(&x.ID, &x.KeyID, &x.SpaceID, &x.SpaceName, &x.Profile, &x.State, &x.Ownership,
-		&fresh, &x.SnapshotID, &x.CurrentURL, &x.Title, &created, &updated, &closed)
+		&fresh, &x.SnapshotID, &x.CurrentURL, &x.Title, &x.SelectedTab, &created, &updated, &closed)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Session{}, ErrNotFound
 	}

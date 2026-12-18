@@ -24,7 +24,8 @@ scripts/e2e_m1.py     M1 端到端调用脚本（IPC + MCP 2026 stateless + 旧�
 ## 快速验证
 
 ```bash
-# Go 侧（Linux/macOS/Windows 交叉编译）
+# Go 侧（Linux/macOS/Windows 交叉编译；执行生成脚本的 Node 回归夹具在
+# node 不可运行时会显式 SKIP，可用 EGOMCP_NODE=/path/to/node 指定可运行 Node）
 CGO_ENABLED=0 go test ./...
 
 # Rust 侧（任意主机可跑 IPC/sidecar 单测；macOS 上同时构建 GUI）

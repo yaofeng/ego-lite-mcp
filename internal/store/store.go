@@ -33,6 +33,7 @@ type migration struct {
 
 var migrations = []migration{
 	{1, schemaV1},
+	{2, `ALTER TABLE sessions ADD COLUMN selected_tab TEXT NOT NULL DEFAULT '';`},
 }
 
 const schemaV1 = `

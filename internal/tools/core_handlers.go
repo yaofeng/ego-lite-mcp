@@ -123,6 +123,31 @@ func (r *Registry) toolTabsList(ctx context.Context, call Call, lease *session.L
 	return OKResult(map[string]any{"session_id": lease.Session.ID, "tabs": tabs})
 }
 
+type tabOpData struct {
+	TabID    string `json:"tab_id"`
+	TargetID string `json:"target_id"`
+	Label    string `json:"label"`
+	Closed   bool   `json:"closed"`
+	Selected bool   `json:"selected"`
+}
+
+func parseTabOpData(data json.RawMessage) tabOpData {
+	var td tabOpData
+	if len(data) > 0 {
+		_ = json.Unmarshal(data, &td)
+	}
+	return td
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
 func (r *Registry) toolTabNew(ctx context.Context, call Call, lease *session.Lease, raw json.RawMessage) Result {
 	var a struct {
 		URL string `json:"url"`
@@ -133,17 +158,31 @@ func (r *Registry) toolTabNew(ctx context.Context, call Call, lease *session.Lea
 			return errorResult(terr)
 		}
 	}
-	if _, terr := lease.RunOp(ctx, "tab_new", map[string]any{"url": a.URL}, TimeoutDefault); terr != nil {
+	res, terr := lease.RunOp(ctx, "tab_new", map[string]any{"url": a.URL}, TimeoutDefault)
+	if terr != nil {
 		return errorResult(terr)
 	}
 	lease.InvalidateSnapshot()
 	if terr := lease.VerifyDomainsAfterAction(ctx); terr != nil {
 		return errorResult(terr)
 	}
+	td := parseTabOpData(res.Data)
+	target := firstNonEmpty(td.TargetID, td.TabID, td.Label)
+	if target != "" {
+		lease.Session.SelectedTab = target
+	}
 	if a.URL != "" {
 		lease.Session.CurrentURL = a.URL
 	}
-	return OKResult(map[string]any{"session_id": lease.Session.ID, "url": a.URL})
+	fields := map[string]any{"session_id": lease.Session.ID, "url": a.URL}
+	if target != "" {
+		fields["tab_id"] = target
+		fields["target_id"] = target
+		if td.Label != "" {
+			fields["label"] = td.Label
+		}
+	}
+	return OKResult(fields)
 }
 
 func (r *Registry) toolTabSelect(ctx context.Context, call Call, lease *session.Lease, raw json.RawMessage) Result {
@@ -151,14 +190,25 @@ func (r *Registry) toolTabSelect(ctx context.Context, call Call, lease *session.
 		TabID string `json:"tab_id"`
 	}
 	_ = json.Unmarshal(raw, &a)
-	if _, terr := lease.RunOp(ctx, "tab_select", map[string]any{"tab_id": a.TabID}, TimeoutDefault); terr != nil {
+	if a.TabID == "" {
+		return ErrorResult("invalid_params", "tab_id is required")
+	}
+	res, terr := lease.RunOp(ctx, "tab_select", map[string]any{"tab_id": a.TabID}, TimeoutDefault)
+	if terr != nil {
 		return errorResult(terr)
 	}
+	td := parseTabOpData(res.Data)
+	selected := firstNonEmpty(td.TargetID, td.TabID, td.Label, a.TabID)
+	lease.Session.SelectedTab = selected
 	lease.InvalidateSnapshot()
 	if terr := lease.VerifyDomainsAfterAction(ctx); terr != nil {
 		return errorResult(terr)
 	}
-	return OKResult(map[string]any{"session_id": lease.Session.ID, "tab_id": a.TabID})
+	fields := map[string]any{"session_id": lease.Session.ID, "tab_id": a.TabID, "target_id": selected}
+	if td.Label != "" {
+		fields["label"] = td.Label
+	}
+	return OKResult(fields)
 }
 
 func (r *Registry) toolTabClose(ctx context.Context, call Call, lease *session.Lease, raw json.RawMessage) Result {
@@ -166,14 +216,34 @@ func (r *Registry) toolTabClose(ctx context.Context, call Call, lease *session.L
 		TabID string `json:"tab_id"`
 	}
 	_ = json.Unmarshal(raw, &a)
-	if _, terr := lease.RunOp(ctx, "tab_close", map[string]any{"tab_id": a.TabID}, TimeoutDefault); terr != nil {
+	res, terr := lease.RunOp(ctx, "tab_close", map[string]any{"tab_id": a.TabID}, TimeoutDefault)
+	if terr != nil {
 		return errorResult(terr)
+	}
+	td := parseTabOpData(res.Data)
+	closedID := firstNonEmpty(td.TargetID, td.TabID, td.Label, a.TabID)
+	// If the closed tab was the session's selected target (or tab_close was
+	// called without an id, meaning the selected/active tab), clear the stored
+	// selection so subsequent page ops follow the runtime's remaining active
+	// tab. Closing a different tab keeps the selected target intact.
+	if a.TabID == "" || lease.Session.SelectedTab == "" ||
+		lease.Session.SelectedTab == closedID || lease.Session.SelectedTab == a.TabID ||
+		(td.Label != "" && lease.Session.SelectedTab == td.Label) {
+		lease.Session.SelectedTab = ""
 	}
 	lease.InvalidateSnapshot()
 	if terr := lease.VerifyDomainsAfterAction(ctx); terr != nil {
 		return errorResult(terr)
 	}
-	return OKResult(map[string]any{"session_id": lease.Session.ID, "tab_id": a.TabID})
+	fields := map[string]any{"session_id": lease.Session.ID, "tab_id": a.TabID}
+	if closedID != "" {
+		fields["tab_id"] = firstNonEmpty(a.TabID, closedID)
+		fields["closed_tab_id"] = closedID
+	}
+	if td.Label != "" {
+		fields["label"] = td.Label
+	}
+	return OKResult(fields)
 }
 
 func (r *Registry) toolClick(ctx context.Context, call Call, lease *session.Lease, raw json.RawMessage) Result {

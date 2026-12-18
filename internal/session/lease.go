@@ -116,6 +116,9 @@ func (l *Lease) RunOp(ctx context.Context, op string, args map[string]any, timeo
 	if _, ok := args["space_name"]; !ok && l.Session.SpaceName != "" {
 		args["space_name"] = l.Session.SpaceName
 	}
+	if _, ok := args["selected_tab"]; !ok && l.Session.SelectedTab != "" {
+		args["selected_tab"] = l.Session.SelectedTab
+	}
 	opCtx, cancel := l.opContext(ctx)
 	defer cancel()
 	res, opErr := l.m.ego.RunOp(opCtx, op, args, timeout, nil)

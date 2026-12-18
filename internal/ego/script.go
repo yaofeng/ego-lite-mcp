@@ -67,13 +67,80 @@ const scriptTemplate = `// Fixed EgoLite MCP adapter template. Arguments arrive 
       const spaces = await api('listTaskSpaces')();
       return findSpace(spaces, name).ownership || '';
     };
-    const activePage = async (task) => {
-      if (!task) return null;
-      if (typeof task.pages === 'function') {
-        const pages = await task.pages();
-        if (Array.isArray(pages) && pages.length > 0) return pages[0];
+    const listTabs = async (task) => {
+      if (!task || typeof task.tabs !== 'function') return [];
+      try {
+        const tabs = await task.tabs();
+        return Array.isArray(tabs) ? tabs : [];
+      } catch (e) {
+        return [];
       }
-      if (task.page) return task.page;
+    };
+    const tabMatches = (t, want) => {
+      if (!t || want === undefined || want === null || String(want) === '') return false;
+      const w = String(want);
+      const vals = [t.targetId, t.id, t.tabId, t.pageId, t.label, t.index];
+      for (const v of vals) {
+        if (v !== undefined && v !== null && String(v) === w) return true;
+      }
+      return false;
+    };
+    const pageFromTab = async (task, tab, tabs) => {
+      if (!tab) return null;
+      const label = tab.label ?? tab.targetId ?? tab.id;
+      if (label !== undefined && typeof task.page === 'function') {
+        try {
+          const p = await task.page(label);
+          if (p) return p;
+        } catch (e) {
+          if (!tab.page) {
+            const pages = (typeof task.pages === 'function') ? await task.pages() : [];
+            const idx = Array.isArray(tabs) ? tabs.indexOf(tab) : -1;
+            if (Array.isArray(pages) && idx >= 0 && pages[idx]) return pages[idx];
+            const err = new Error('selected tab target cannot be opened: ' + String((e && e.message) || e));
+            err.code = 'tab_target_invalid';
+            throw err;
+          }
+        }
+      }
+      if (tab.page) {
+        try {
+          return (typeof tab.page.then === 'function') ? await tab.page : tab.page;
+        } catch (e) {}
+      }
+      const pages = (typeof task.pages === 'function') ? await task.pages() : [];
+      const idx = Array.isArray(tabs) ? tabs.indexOf(tab) : -1;
+      if (Array.isArray(pages) && idx >= 0 && pages[idx]) return pages[idx];
+      return null;
+    };
+    const resolveCurrentPage = async (task, args) => {
+      const tabs = await listTabs(task);
+      const target = String((args && args.selected_tab) || '').trim();
+      if (target) {
+        const tab = tabs.find((t) => tabMatches(t, target));
+        if (!tab) {
+          const e = new Error('selected tab target is no longer available: ' + target);
+          e.code = 'tab_target_invalid';
+          throw e;
+        }
+        const p = await pageFromTab(task, tab, tabs);
+        if (!p) {
+          const e = new Error('selected tab target cannot be resolved to a page: ' + target);
+          e.code = 'tab_target_invalid';
+          throw e;
+        }
+        return p;
+      }
+      const active = tabs.find((t) => t && t.active);
+      if (active) {
+        try {
+          const p = await pageFromTab(task, active, tabs);
+          if (p) return p;
+        } catch (e) {}
+      }
+      const pages = (task && typeof task.pages === 'function') ? await task.pages() : [];
+      if (Array.isArray(pages) && pages.length > 0) return pages[0];
+      if (task && task.page) return task.page;
       return null;
     };
     const pageUrl = async (page) => {
@@ -240,13 +307,110 @@ const scriptTemplate = `// Fixed EgoLite MCP adapter template. Arguments arrive 
       }
       default: {
         const task = await taskByName(args.space_name);
-        const page = await activePage(task);
-        if (!page) {
-          const e = new Error('no active page in task space');
-          e.code = 'upstream_error';
-          throw e;
-        }
         switch (op) {
+          case 'tabs_list':
+            data = await task.tabs();
+            break;
+          case 'tab_new': {
+            const beforeTabs = await listTabs(task);
+            const beforeIds = {};
+            for (const t of beforeTabs) {
+              const id = String(t.targetId ?? t.id ?? t.tabId ?? t.label ?? '');
+              if (id) beforeIds[id] = true;
+            }
+            let newPage = null;
+            if (typeof task.newPage === 'function') {
+              // Real runtime: task.newPage() takes no arguments; navigate afterwards.
+              newPage = await task.newPage();
+            } else if (typeof task.newTab === 'function') {
+              newPage = await task.newTab();
+            } else {
+              newPage = await resolveCurrentPage(task, args);
+            }
+            if (!newPage) {
+              const pages = (typeof task.pages === 'function') ? await task.pages() : [];
+              if (Array.isArray(pages) && pages.length > 0) newPage = pages[pages.length - 1];
+            }
+            if (args.url && newPage && typeof newPage.goto === 'function') await newPage.goto(args.url);
+            const tabs = await listTabs(task);
+            const newTab = tabs.find((t) => {
+              const id = String(t.targetId ?? t.id ?? t.tabId ?? t.label ?? '');
+              return id && !beforeIds[id];
+            }) || tabs.find((t) => t && t.active) || tabs[tabs.length - 1];
+            let newTabId = '';
+            let newLabel = '';
+            if (newTab) {
+              newTabId = String(newTab.targetId ?? newTab.id ?? newTab.tabId ?? newTab.label ?? '');
+              newLabel = String(newTab.label ?? '');
+            }
+            data = { tab_id: newTabId, target_id: newTabId, label: newLabel, url: args.url || '' };
+            break;
+          }
+          case 'tab_select': {
+            const want = String(args.tab_id ?? '');
+            if (!want) {
+              const e = new Error('tab_id is required');
+              e.code = 'invalid_params';
+              throw e;
+            }
+            const tabs = await listTabs(task);
+            const tab = tabs.find((t) => tabMatches(t, want));
+            if (!tab) {
+              const e = new Error('tab not found: ' + want);
+              e.code = 'tab_target_invalid';
+              throw e;
+            }
+            const selectedPage = await pageFromTab(task, tab, tabs);
+            if (!selectedPage) {
+              const e = new Error('tab cannot be selected: ' + want);
+              e.code = 'tab_target_invalid';
+              throw e;
+            }
+            const targetId = String(tab.targetId ?? tab.id ?? tab.tabId ?? tab.label ?? want);
+            const label = String(tab.label ?? tab.targetId ?? '');
+            data = { tab_id: want, target_id: targetId, label, selected: true };
+            break;
+          }
+          case 'tab_close': {
+            const tabs = await listTabs(task);
+            let want = String(args.tab_id ?? '').trim();
+            if (!want) want = String(args.selected_tab ?? '').trim();
+            let tab = null;
+            if (want) {
+              tab = tabs.find((t) => tabMatches(t, want));
+              if (!tab) {
+                const e = new Error('tab not found: ' + want);
+                e.code = 'tab_target_invalid';
+                throw e;
+              }
+            } else {
+              tab = tabs.find((t) => t && t.active) || tabs[0] || null;
+              if (!tab) {
+                const e = new Error('no tab available to close');
+                e.code = 'tab_target_invalid';
+                throw e;
+              }
+            }
+            const targetPage = await pageFromTab(task, tab, tabs);
+            if (!targetPage || typeof targetPage.close !== 'function') {
+              const e = new Error('tab cannot be closed: ' + want);
+              e.code = 'tab_target_invalid';
+              throw e;
+            }
+            await targetPage.close();
+            const targetId = String(tab.targetId ?? tab.id ?? tab.tabId ?? tab.label ?? '');
+            const label = String(tab.label ?? '');
+            data = { tab_id: want || targetId, target_id: targetId, label, closed: true };
+            break;
+          }
+          default: {
+            const page = await resolveCurrentPage(task, args);
+            if (!page) {
+              const e = new Error('no active page in task space');
+              e.code = 'upstream_error';
+              throw e;
+            }
+            switch (op) {
           case 'navigate':
             await page.goto(args.url);
             data = { url: args.url };
@@ -257,41 +421,6 @@ const scriptTemplate = `// Fixed EgoLite MCP adapter template. Arguments arrive 
             data = info;
             break;
           }
-          case 'tabs_list':
-            data = await task.tabs();
-            break;
-          case 'tab_new': {
-            if (typeof task.newPage === 'function') await task.newPage(args.url || 'about:blank');
-            else if (typeof task.newTab === 'function') await task.newTab(args.url || 'about:blank');
-            else await page.goto(args.url || 'about:blank');
-            data = {};
-            break;
-          }
-          case 'tab_select': {
-            const tabs = (typeof task.tabs === 'function') ? await task.tabs() : [];
-            const tabId = String(args.tab_id);
-            const tab = (Array.isArray(tabs) ? tabs : []).find((t) => t && String(t.id ?? t.tabId ?? t.pageId ?? t.index ?? '') === tabId);
-            let selected = false;
-            if (tab) {
-              if (typeof tab.activate === 'function') { await tab.activate(); selected = true; }
-              else if (typeof tab.select === 'function') { await tab.select(); selected = true; }
-              else if (typeof tab.focus === 'function') { await tab.focus(); selected = true; }
-              else if (typeof task.selectPage === 'function') { await task.selectPage(tab); selected = true; }
-            }
-            if (!selected && typeof task.activateTab === 'function') { await task.activateTab(tabId); selected = true; }
-            if (!selected && typeof page.activate === 'function') { await page.activate(); selected = true; }
-            if (!selected) {
-              const e = new Error('this ego-browser runtime exposes no tab activation API');
-              e.code = 'unsupported_operation';
-              throw e;
-            }
-            data = { tab_id: args.tab_id, selected: true };
-            break;
-          }
-          case 'tab_close':
-            await page.close();
-            data = {};
-            break;
           case 'snapshot':
             data = await page.snapshot(args.scope ? { scope: args.scope, root: args.root } : {});
             break;
@@ -433,6 +562,8 @@ const scriptTemplate = `// Fixed EgoLite MCP adapter template. Arguments arrive 
             const e = new Error('unsupported op ' + op);
             e.code = 'invalid_params';
             throw e;
+          }
+            }
           }
         }
       }

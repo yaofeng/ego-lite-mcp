@@ -36,9 +36,23 @@ func newHarnessEnv(t *testing.T, profilesJSON string) *harnessCtl {
 	if runtime.GOOS == "windows" {
 		t.Skip("harness uses a POSIX shell wrapper")
 	}
-	node, err := exec.LookPath("node")
-	if err != nil {
-		t.Skip("node not available for generated-script execution tests")
+	// Probe for a runnable Node. A node binary that exists but cannot start
+	// (e.g. broken dyld library permissions on a host) is an environment
+	// limitation and is reported as a skip instead of failing the Go suite.
+	node := strings.TrimSpace(os.Getenv("EGOMCP_NODE"))
+	if node == "" {
+		found, err := exec.LookPath("node")
+		if err != nil {
+			t.Skip("environment skip: runnable node not found (set EGOMCP_NODE to override); generated-script execution test skipped")
+		}
+		node = found
+	}
+	probeCtx, probeCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	probeOut, probeErr := exec.CommandContext(probeCtx, node, "--version").CombinedOutput()
+	probeCancel()
+	if probeErr != nil {
+		t.Skipf("environment skip: node at %s is not runnable (%v: %s); set EGOMCP_NODE to a working node; generated-script execution test skipped",
+			node, probeErr, strings.TrimSpace(string(probeOut)))
 	}
 	harnessPath, err := filepath.Abs("../../testdata/egoruntime/harness.js")
 	if err != nil {
@@ -548,4 +562,244 @@ func TestGeneratedScriptsAgainstSanitizedRuntimeSamples(t *testing.T) {
 		t.Errorf("task.finish options = %+v, want keep=[]", fin["options"])
 	}
 	_ = ctx
+}
+
+func (h *harnessCtl) callOK(t *testing.T, tool string, args any) map[string]any {
+	t.Helper()
+	r := h.call(tool, args)
+	if r.IsError {
+		t.Fatalf("%s failed: %+v", tool, r.StructuredContent)
+	}
+	return r.StructuredContent
+}
+
+func (h *harnessCtl) tabs(t *testing.T, sid string) []any {
+	t.Helper()
+	sc := h.callOK(t, "tabs_list", map[string]any{"browser_session_id": sid})
+	tabs, _ := sc["tabs"].([]any)
+	return tabs
+}
+
+func TestGeneratedScriptsMultiTabSwitchReadWriteAndTargetClose(t *testing.T) {
+	const val1 = "TAB1-UNIQUE-VALUE-8c1f"
+	const val2 = "TAB2-UNIQUE-VALUE-4e7b"
+	const val3 = "TAB3-UNIQUE-VALUE-9a2d"
+
+	t.Run("switch_read_write_close_non_selected_tab", func(t *testing.T) {
+		h := newHarnessEnv(t, "")
+		sid := h.callOK(t, "session_create", nil)["session_id"].(string)
+		url1 := "http://127.0.0.1:18080/multi.html?title=TAB1"
+		url2 := "http://127.0.0.1:18080/tab2.html?title=TAB2"
+
+		h.callOK(t, "navigate", map[string]any{"browser_session_id": sid, "url": url1})
+		info := h.callOK(t, "page_info", map[string]any{"browser_session_id": sid})
+		if info["url"] != url1 || info["title"] != "TAB1" {
+			t.Fatalf("initial page_info = %+v", info)
+		}
+		// Write/read state on tab 1 before creating tab 2.
+		h.callOK(t, "fill", map[string]any{"browser_session_id": sid, "selector": "#name-input", "value": val1})
+		h.callOK(t, "click", map[string]any{"browser_session_id": sid, "selector": "#start-btn"})
+
+		// tab_new: real task.newPage() takes no arguments, then navigate.
+		tn := h.callOK(t, "tab_new", map[string]any{"browser_session_id": sid, "url": url2})
+		if tn["tab_id"] != "T2" {
+			t.Errorf("tab_new tab_id = %v, want T2", tn["tab_id"])
+		}
+		log := h.readLog(t)
+		np := lastByAPI(t, log, "task.newPage")
+		if np["argCount"] != float64(0) {
+			t.Errorf("task.newPage argCount = %v, want 0 (no arguments)", np["argCount"])
+		}
+		gotoCall := lastByAPI(t, log, "page.goto")
+		if gotoCall["tab"] != "p2" || gotoCall["url"] != url2 {
+			t.Errorf("new tab goto = %+v", gotoCall)
+		}
+		tabs := h.tabs(t, sid)
+		if len(tabs) != 2 {
+			t.Fatalf("tabs after new = %+v", tabs)
+		}
+		t2, _ := tabs[1].(map[string]any)
+		if t2["targetId"] != "T2" || t2["label"] != "p2" || t2["active"] != true || t2["title"] != "TAB2" {
+			t.Errorf("tab2 metadata = %+v", t2)
+		}
+		// New tab is selected and persisted across calls.
+		sess, _ := h.env.st.GetSession(sid)
+		if sess.SelectedTab != "T2" {
+			t.Errorf("SelectedTab after tab_new = %q, want T2", sess.SelectedTab)
+		}
+		info = h.callOK(t, "page_info", map[string]any{"browser_session_id": sid})
+		if info["url"] != url2 || info["title"] != "TAB2" {
+			t.Errorf("page_info on selected tab2 = %+v", info)
+		}
+
+		// Write/read tab 2.
+		h.callOK(t, "fill", map[string]any{"browser_session_id": sid, "selector": "#name-input", "value": val2})
+		h.callOK(t, "click", map[string]any{"browser_session_id": sid, "selector": "#start-btn"})
+		snap := h.callOK(t, "snapshot", map[string]any{"browser_session_id": sid})
+		snapText, _ := snap["snapshot"].(string)
+		if !strings.Contains(snapText, "tab p2") || !strings.Contains(snapText, "title=TAB2") || !strings.Contains(snapText, "clicks=1") || !strings.Contains(snapText, "value="+val2) {
+			t.Errorf("tab2 snapshot = %q", snapText)
+		}
+		eval := h.callOK(t, "page_evaluate", map[string]any{"browser_session_id": sid, "expression": "document.body.innerText"})
+		if body, _ := eval["result"].(string); !strings.Contains(body, "tab p2") || !strings.Contains(body, val2) || !strings.Contains(body, "clicks=1") {
+			t.Errorf("tab2 evaluate = %+v", eval)
+		}
+
+		// Select tab 1 by its targetId; selection must survive subsequent calls.
+		sel := h.callOK(t, "tab_select", map[string]any{"browser_session_id": sid, "tab_id": "T1"})
+		if sel["target_id"] != "T1" || sel["label"] != "p1" {
+			t.Errorf("tab_select result = %+v", sel)
+		}
+		sess, _ = h.env.st.GetSession(sid)
+		if sess.SelectedTab != "T1" {
+			t.Errorf("SelectedTab after select T1 = %q", sess.SelectedTab)
+		}
+		info = h.callOK(t, "page_info", map[string]any{"browser_session_id": sid})
+		if info["url"] != url1 || info["title"] != "TAB1" {
+			t.Errorf("page_info on selected tab1 = %+v", info)
+		}
+		snap1 := h.callOK(t, "snapshot", map[string]any{"browser_session_id": sid})
+		s1, _ := snap1["snapshot"].(string)
+		if !strings.Contains(s1, "tab p1") || !strings.Contains(s1, "title=TAB1") || !strings.Contains(s1, "clicks=1") || !strings.Contains(s1, "value="+val1) || strings.Contains(s1, val2) {
+			t.Errorf("tab1 snapshot after switching back = %q", s1)
+		}
+		h.callOK(t, "fill", map[string]any{"browser_session_id": sid, "selector": "#name-input", "value": val1 + "-2"})
+		h.callOK(t, "click", map[string]any{"browser_session_id": sid, "selector": "#start-btn"})
+
+		// Switch back to tab 2: its state is unchanged by tab1 writes, then
+		// write tab 2 again to confirm the actual target follows selection.
+		h.callOK(t, "tab_select", map[string]any{"browser_session_id": sid, "tab_id": "T1"})
+		h.callOK(t, "tab_select", map[string]any{"browser_session_id": sid, "tab_id": "T2"})
+		info = h.callOK(t, "page_info", map[string]any{"browser_session_id": sid})
+		if info["url"] != url2 || info["title"] != "TAB2" {
+			t.Errorf("page_info tab2 after reselect = %+v", info)
+		}
+		snap2 := h.callOK(t, "snapshot", map[string]any{"browser_session_id": sid})
+		s2, _ := snap2["snapshot"].(string)
+		if !strings.Contains(s2, "tab p2") || !strings.Contains(s2, "clicks=1") || !strings.Contains(s2, "value="+val2) || strings.Contains(s2, val1) {
+			t.Errorf("tab2 snapshot after tab1 writes = %q", s2)
+		}
+		h.callOK(t, "click", map[string]any{"browser_session_id": sid, "selector": "#start-btn"})
+		ev2 := h.callOK(t, "page_evaluate", map[string]any{"browser_session_id": sid, "expression": "document.body.innerText"})
+		if body, _ := ev2["result"].(string); !strings.Contains(body, "clicks=2") || !strings.Contains(body, val2) || strings.Contains(body, val1) {
+			t.Errorf("tab2 evaluate after click = %+v", ev2)
+		}
+
+		// Targeted close of tab 1 while tab 2 is selected: tab 2 content/state
+		// must remain intact and selection stays on T2.
+		cl := h.callOK(t, "tab_close", map[string]any{"browser_session_id": sid, "tab_id": "T1"})
+		if cl["closed_tab_id"] != "T1" {
+			t.Errorf("tab_close result = %+v", cl)
+		}
+		if c := lastByAPI(t, h.readLog(t), "page.close"); c["tab"] != "p1" {
+			t.Errorf("page.close closed %+v, want p1", c)
+		}
+		sess, _ = h.env.st.GetSession(sid)
+		if sess.SelectedTab != "T2" {
+			t.Errorf("SelectedTab after closing non-selected tab = %q, want T2", sess.SelectedTab)
+		}
+		info = h.callOK(t, "page_info", map[string]any{"browser_session_id": sid})
+		if info["url"] != url2 || info["title"] != "TAB2" {
+			t.Errorf("page_info tab2 after closing tab1 = %+v", info)
+		}
+		snapAfter := h.callOK(t, "snapshot", map[string]any{"browser_session_id": sid})
+		sa, _ := snapAfter["snapshot"].(string)
+		if !strings.Contains(sa, "tab p2") || !strings.Contains(sa, "clicks=2") || !strings.Contains(sa, "value="+val2) {
+			t.Errorf("tab2 state after closing tab1 = %q", sa)
+		}
+		if tabs := h.tabs(t, sid); len(tabs) != 1 {
+			t.Errorf("tabs after closing tab1 = %+v", tabs)
+		}
+		// Closed target is rejected explicitly, with no runtime page operation.
+		r := h.call("tab_select", map[string]any{"browser_session_id": sid, "tab_id": "T1"})
+		if !r.IsError || r.ErrorCode != "tab_target_invalid" {
+			t.Errorf("select closed tab = %+v, want tab_target_invalid", r.StructuredContent)
+		}
+		if log := h.readLog(t); len(callsByAPI(log, "page.goto")) != 0 || len(callsByAPI(log, "page.url")) != 0 || len(callsByAPI(log, "page.snapshot")) != 0 {
+			t.Errorf("select closed tab must not touch any page: %+v", log.Calls)
+		}
+
+		// Create tab 3, write it, then close the currently selected tab 2;
+		// remaining tab 3 state must stay intact and become the active target.
+		tn3 := h.callOK(t, "tab_new", map[string]any{"browser_session_id": sid, "url": "http://127.0.0.1:18080/tab3.html?title=TAB3"})
+		if tn3["tab_id"] != "T3" {
+			t.Errorf("tab_new third tab tab_id = %v", tn3["tab_id"])
+		}
+		h.callOK(t, "fill", map[string]any{"browser_session_id": sid, "selector": "#name-input", "value": val3})
+		h.callOK(t, "click", map[string]any{"browser_session_id": sid, "selector": "#start-btn"})
+		h.callOK(t, "tab_select", map[string]any{"browser_session_id": sid, "tab_id": "T2"})
+		h.callOK(t, "tab_close", map[string]any{"browser_session_id": sid, "tab_id": "T2"})
+		sess, _ = h.env.st.GetSession(sid)
+		if sess.SelectedTab != "" {
+			t.Errorf("SelectedTab after closing selected tab = %q, want cleared", sess.SelectedTab)
+		}
+		info = h.callOK(t, "page_info", map[string]any{"browser_session_id": sid})
+		if info["title"] != "TAB3" {
+			t.Errorf("page_info after closing selected tab should follow remaining active tab: %+v", info)
+		}
+		snap3 := h.callOK(t, "snapshot", map[string]any{"browser_session_id": sid})
+		s3, _ := snap3["snapshot"].(string)
+		if !strings.Contains(s3, "tab p3") || !strings.Contains(s3, "clicks=1") || !strings.Contains(s3, "value="+val3) {
+			t.Errorf("remaining tab3 state after closing selected tab = %q", s3)
+		}
+		if r := h.call("page_info", map[string]any{"browser_session_id": sid}); r.IsError {
+			t.Errorf("page_info after closing selected tab failed: %+v", r.StructuredContent)
+		}
+	})
+
+	t.Run("selected_target_invalid_is_explicit_error", func(t *testing.T) {
+		h := newHarnessEnv(t, "")
+		sid := h.callOK(t, "session_create", nil)["session_id"].(string)
+		h.callOK(t, "navigate", map[string]any{"browser_session_id": sid, "url": "http://127.0.0.1:18080/index.html?title=ONLY"})
+		h.callOK(t, "fill", map[string]any{"browser_session_id": sid, "selector": "#name-input", "value": "KEEP-STATE"})
+		// Simulate a stored selection whose target disappeared externally.
+		sess, _ := h.env.st.GetSession(sid)
+		sess.SelectedTab = "T-gone"
+		if err := h.env.st.UpdateSession(sess); err != nil {
+			t.Fatal(err)
+		}
+		for _, call := range []struct {
+			tool string
+			args map[string]any
+		}{
+			{"page_info", map[string]any{"browser_session_id": sid}},
+			{"snapshot", map[string]any{"browser_session_id": sid}},
+			{"fill", map[string]any{"browser_session_id": sid, "selector": "#name-input", "value": "SHOULD-NOT-APPLY"}},
+			{"click", map[string]any{"browser_session_id": sid, "selector": "#start-btn"}},
+		} {
+			r := h.call(call.tool, call.args)
+			if !r.IsError || r.ErrorCode != "tab_target_invalid" {
+				t.Errorf("%s with stale target = %+v, want tab_target_invalid", call.tool, r.StructuredContent)
+			}
+		}
+		// No page action was performed on any tab; existing state is intact.
+		log := h.readLog(t)
+		for _, api := range []string{"page.url", "page.title", "page.snapshot", "page.fill", "page.click", "page.goto"} {
+			if n := len(callsByAPI(log, api)); n != 0 {
+				t.Errorf("stale target call touched %s (%d calls): %+v", api, n, log.Calls)
+			}
+		}
+		// Explicit rebind via tab_select recovers; original state preserved.
+		h.callOK(t, "tab_select", map[string]any{"browser_session_id": sid, "tab_id": "T1"})
+		snap := h.callOK(t, "snapshot", map[string]any{"browser_session_id": sid})
+		st, _ := snap["snapshot"].(string)
+		if !strings.Contains(st, "value=KEEP-STATE") || !strings.Contains(st, "clicks=0") {
+			t.Errorf("state after recovering selection = %q", st)
+		}
+		// Unknown tab ids for select/close are explicit errors and do not
+		// mutate session selection or close anything.
+		for _, tool := range []string{"tab_select", "tab_close"} {
+			r := h.call(tool, map[string]any{"browser_session_id": sid, "tab_id": "T-unknown"})
+			if !r.IsError || r.ErrorCode != "tab_target_invalid" {
+				t.Errorf("%s unknown tab = %+v, want tab_target_invalid", tool, r.StructuredContent)
+			}
+		}
+		sess, _ = h.env.st.GetSession(sid)
+		if sess.SelectedTab != "T1" {
+			t.Errorf("selection changed after invalid tab ops: %q", sess.SelectedTab)
+		}
+		if tabs := h.tabs(t, sid); len(tabs) != 1 {
+			t.Errorf("tabs mutated by invalid close: %+v", tabs)
+		}
+	})
 }

@@ -1,18 +1,24 @@
 #!/usr/bin/env node
 // Sanitized ego-lite nodejs runtime test double for generated adapter scripts.
 // It reproduces the real API shapes/option validation recorded by the Intel
-// Mac acceptance report:
+// Mac acceptance reports:
 //   - profiles() returns [{id, name, isDefault}]
 //   - createTaskSpace(name, {profileId}) only; rejects legacy {profile}
 //   - task.pages()/page.url() return Promises and must be awaited
+//   - task.pages()[0] is NOT necessarily the selected tab; task.tabs() returns
+//     [{active, label, openedBy, page, targetId, title, url}] and selection uses
+//     task.page(label)
+//   - task.newPage() accepts no arguments; navigate the returned page afterwards
 //   - page.fill(target, value) accepts no options object (no submit option)
 //   - page.click target options only accept positive timeout
 //   - page.evaluate(string expr) accepts no second argument
-//   - no page.bringToFront; tab activation via tab.activate()
+//   - no page.bringToFront
 //   - CDP requires DOM/CSS/Performance enable first; DOM.querySelector is not
 //     available, DOM.getDocument returns a node tree that must be traversed
 //   - page.screenshot() returns a PNG file path string
 //   - download uses waitForEvent('download') + saveAs(path)
+//   - each tab has independent page URL/title/click/fill state; closing one
+//     tab leaves other tabs intact
 'use strict';
 const fs = require('fs');
 const path = require('path');
@@ -29,11 +35,10 @@ const downloadContent = process.env.HARNESS_DOWNLOAD_CONTENT || 'sample download
 function defaultProfiles() {
   return [{ id: 'Default', name: 'Sanitized Display Name', isDefault: true }];
 }
+let initialProfiles = defaultProfiles();
 if (process.env.HARNESS_PROFILES_JSON) {
-  // Initial profiles are seeded on first invocation when state has no profiles.
   try { initialProfiles = JSON.parse(process.env.HARNESS_PROFILES_JSON); } catch (e) {}
 }
-var initialProfiles = initialProfiles || defaultProfiles();
 
 let state = null;
 if (stateFile && fs.existsSync(stateFile)) {
@@ -58,6 +63,25 @@ function save() {
 function findSpace(name) {
   return state.spaces[String(name)] || null;
 }
+function newTab(space, active) {
+  const seq = space.nextTab || 2;
+  space.nextTab = seq + 1;
+  return {
+    targetId: 'T' + seq,
+    label: 'p' + seq,
+    active: !!active,
+    url: 'about:blank',
+    title: '',
+    state: { clicks: 0, value: '' }
+  };
+}
+function activeTab(space) {
+  return space.tabs.find((t) => t.active) || space.tabs[0] || null;
+}
+function setActiveTab(space, tab) {
+  for (const t of space.tabs) t.active = (t === tab);
+}
+
 function snapTree() {
   return {
     nodeId: 1, nodeType: 9, nodeName: '#document', children: [{
@@ -96,68 +120,33 @@ function makeDownload() {
     }
   };
 }
-
-function makeTask(space) {
-  const task = {
-    get spaceId() { return space.spaceId; },
-    get id() { return space.spaceId; },
-    get name() { return space.name; },
-    get profileId() { return space.profileId; },
-    get profileName() { return space.profileName; },
-    get ownership() { return space.ownership; },
-    pages: async () => { rec('task.pages', { space: space.name }); return [makePage(space)]; },
-    tabs: async () => {
-      rec('task.tabs', { space: space.name });
-      if (!space.tabs) {
-        space.tabs = [
-          { id: 'tab-1', title: space.title || '测试页', url: space.url || 'about:blank' },
-          { id: 'tab-2', title: '新标签页', url: 'about:blank' }
-        ];
-      }
-      return space.tabs.map((t) => ({
-        id: t.id, tabId: t.id, title: t.title, url: t.url,
-        activate: async () => { rec('tab.activate', { space: space.name, tabId: t.id }); space.activeTab = t.id; }
-      }));
-    },
-    newPage: async (url) => { rec('task.newPage', { space: space.name, url }); space.url = url; return makePage(space); },
-    handOff: async () => {
-      rec('task.handOff', { space: space.name });
-      space.ownership = 'agentDelegatedToUser';
-      return {};
-    },
-    finish: async (opts) => {
-      rec('task.finish', { space: space.name, options: opts });
-      if (opts && opts.keep !== undefined && !Array.isArray(opts.keep)) throw new Error('keep must be an array');
-      space.closed = true;
-      space.ownership = 'agent';
-      return { spaceId: space.spaceId, closedSpace: true, ownership: space.ownership };
-    }
-  };
-  return task;
+function pageBody(space, tab) {
+  return 'tab ' + tab.label + ' title=' + (tab.title || '') + ' clicks=' + tab.state.clicks + ' value=' + tab.state.value;
 }
 
-function makePage(space) {
+function makePage(space, tab) {
   const page = {
-    url: async () => { rec('page.url', { space: space.name }); return space.url || 'about:blank'; },
-    title: async () => { rec('page.title', { space: space.name }); return space.title || ''; },
+    url: async () => { rec('page.url', { space: space.name, tab: tab.label }); return tab.url || 'about:blank'; },
+    title: async () => { rec('page.title', { space: space.name, tab: tab.label }); return tab.title || ''; },
     goto: async (url) => {
-      rec('page.goto', { url });
-      space.url = url;
-      if (url && url.indexOf('title=') >= 0) space.title = decodeURIComponent(url.split('title=')[1].split('&')[0]);
-      else if (!space.title) space.title = 'EgoLite MCP 测试页';
-      resolvePendingDownload();
+      rec('page.goto', { tab: tab.label, url });
+      tab.url = url;
+      if (url && url.indexOf('title=') >= 0) tab.title = decodeURIComponent(url.split('title=')[1].split('&')[0]);
+      else if (!tab.title) tab.title = 'EgoLite MCP 测试页';
+      resolvePendingDownload(space);
       return {};
     },
     snapshot: async (opts) => {
-      rec('page.snapshot', { options: opts === undefined ? null : opts });
+      rec('page.snapshot', { tab: tab.label, options: opts === undefined ? null : opts });
       return [
+        '- region "' + pageBody(space, tab) + '"',
         '- button "运行测试" [ref=1, loc=role:button[name="运行测试"]]',
         '- textbox "姓名输入" [ref=2, loc=role:textbox[name="姓名输入"]]',
         '- link "下载 sample.txt" [ref=3, loc=role:link[name="下载 sample.txt"]]'
       ].join('\n');
     },
     click: async function (target, options) {
-      rec('page.click', { target, options: options === undefined ? null : options, argCount: arguments.length });
+      rec('page.click', { tab: tab.label, target, options: options === undefined ? null : options, argCount: arguments.length });
       if (!target || typeof target !== 'string') throw new Error('click target must be a non-empty string');
       if (target.startsWith('@')) throw new Error('click target ref must be resolved to loc or selector');
       if (options !== undefined) {
@@ -171,31 +160,40 @@ function makePage(space) {
           }
         }
       }
+      tab.state.clicks += 1;
       if (space.pendingDownload && (target.indexOf('download') >= 0 || target.indexOf('role:link') >= 0)) {
-        resolvePendingDownload();
+        resolvePendingDownload(space);
       }
-      return { clicked: target };
+      return { clicked: target, tab: tab.label, clicks: tab.state.clicks };
     },
     fill: async function (target, value) {
-      rec('page.fill', { target, value, argCount: arguments.length });
+      rec('page.fill', { tab: tab.label, target, value, argCount: arguments.length });
       if (arguments.length > 2) throw new Error('page.fill received unknown option: submit');
       if (!target || typeof target !== 'string') throw new Error('fill target must be a non-empty string');
       if (typeof value !== 'string') throw new Error('fill value must be a string');
-      return { filled: true };
+      tab.state.value = value;
+      return { filled: true, tab: tab.label };
     },
-    press: async (target, key) => { rec('page.press', { target, key }); return {}; },
+    press: async (target, key) => { rec('page.press', { tab: tab.label, target, key }); return {}; },
     evaluate: async function (arg, ...rest) {
-      rec('page.evaluate', { argType: typeof arg, restCount: rest.length, value: typeof arg === 'string' ? arg : null });
+      rec('page.evaluate', { tab: tab.label, argType: typeof arg, restCount: rest.length, value: typeof arg === 'string' ? arg : null });
       if (typeof arg === 'string') {
         if (rest.length > 0) throw new Error('page.evaluate string expression does not accept an argument');
         const expr = arg.trim();
         if (expr === '1+2') return 3;
-        if (expr === 'document.title') return space.title || '';
-        if (expr === 'location.href') return space.url || '';
+        if (expr === 'document.title') return tab.title || '';
+        if (expr === 'location.href') return tab.url || '';
+        if (expr === 'document.body.innerText') return pageBody(space, tab);
         return null;
       }
       if (typeof arg === 'function') {
-        try { return await arg(rest[0]); } catch (e) { return { items: [] }; }
+        const prev = sandbox.document;
+        sandbox.document = {
+          body: { innerText: pageBody(space, tab) },
+          querySelector: () => ({ innerText: pageBody(space, tab), querySelectorAll: () => [] }),
+          querySelectorAll: () => []
+        };
+        try { return await arg(rest[0]); } catch (e) { return { items: [] }; } finally { sandbox.document = prev; }
       }
       return null;
     },
@@ -210,7 +208,7 @@ function makePage(space) {
       state.shotSeq = (state.shotSeq || 0) + 1;
       const out = path.join(workdir, 'screenshot-' + state.shotSeq + '.png');
       fs.copyFileSync(pngPath, out);
-      rec('page.screenshot', { options: args.length > 0 ? args[0] : null, returnedPath: out });
+      rec('page.screenshot', { tab: tab.label, options: args.length > 0 ? args[0] : null, returnedPath: out });
       return out;
     },
     setInputFiles: async (selector, files) => {
@@ -220,14 +218,14 @@ function makePage(space) {
         const data = fs.readFileSync(f);
         results.push({ path: f, size: data.length });
       }
-      rec('page.setInputFiles', { selector, files: list, sizes: results.map((r) => r.size) });
+      rec('page.setInputFiles', { tab: tab.label, selector, files: list, sizes: results.map((r) => r.size) });
       return {};
     },
     waitForFileChooser: async () => ({
-      setFiles: async (files) => { rec('fileChooser.setFiles', { files: Array.isArray(files) ? files : [files] }); }
+      setFiles: async (files) => { rec('fileChooser.setFiles', { tab: tab.label, files: Array.isArray(files) ? files : [files] }); }
     }),
     waitForEvent: (event, opts) => {
-      rec('page.waitForEvent', { event, options: opts === undefined ? null : opts });
+      rec('page.waitForEvent', { tab: tab.label, event, options: opts === undefined ? null : opts });
       if (event !== 'download') return Promise.reject(new Error('unsupported event ' + event));
       return new Promise((resolve) => {
         space.pendingDownload = true;
@@ -239,16 +237,24 @@ function makePage(space) {
       });
     },
     waitForSelector: async (selector, opts) => {
-      rec('page.waitForSelector', { selector, options: opts === undefined ? null : opts });
+      rec('page.waitForSelector', { tab: tab.label, selector, options: opts === undefined ? null : opts });
       if (opts && typeof opts.timeout === 'number' && !(opts.timeout > 0)) throw new Error('timeout must be positive');
       return {};
     },
-    waitForFunction: async (fn, arg, opts) => { rec('page.waitForFunction', { options: opts === undefined ? null : opts }); return {}; },
-    waitForURL: async (fn, opts) => { rec('page.waitForURL', { options: opts === undefined ? null : opts }); return {}; },
-    waitForLoadState: async (stateName, opts) => { rec('page.waitForLoadState', { stateName }); return {}; },
-    close: async () => { rec('page.close', {}); return {}; },
+    waitForFunction: async (fn, arg, opts) => { rec('page.waitForFunction', { tab: tab.label, options: opts === undefined ? null : opts }); return {}; },
+    waitForURL: async (fn, opts) => { rec('page.waitForURL', { tab: tab.label, options: opts === undefined ? null : opts }); return {}; },
+    waitForLoadState: async (stateName, opts) => { rec('page.waitForLoadState', { tab: tab.label, stateName }); return {}; },
+    close: async () => {
+      rec('page.close', { tab: tab.label, targetId: tab.targetId });
+      const idx = space.tabs.indexOf(tab);
+      if (idx >= 0) space.tabs.splice(idx, 1);
+      if (space.tabs.length > 0) {
+        if (!space.tabs.some((t) => t.active)) space.tabs[0].active = true;
+      }
+      return { closed: true, tab: tab.label };
+    },
     cdp: async (method, params) => {
-      rec('page.cdp', { method, params: params === undefined ? null : params });
+      rec('page.cdp', { tab: tab.label, method, params: params === undefined ? null : params });
       if (!method || typeof method !== 'string') throw new Error('cdp method must be a non-empty string');
       if (method === 'DOM.enable') { enabled.add('DOM'); return {}; }
       if (method === 'CSS.enable') {
@@ -260,13 +266,9 @@ function makePage(space) {
       if (method === 'DOM.querySelector') throw new Error("'DOM.querySelector' wasn't found");
       if (method.startsWith('DOM.')) {
         if (!enabled.has('DOM')) throw new Error('DOM agent needs to be enabled first.');
-        if (method === 'DOM.getDocument') {
-          return { root: snapTree() };
-        }
+        if (method === 'DOM.getDocument') return { root: snapTree() };
         const nodeId = params && params.nodeId;
-        if (typeof nodeId !== 'number' || !findNodeInTree(snapTree(), nodeId)) {
-          throw new Error('DOM node not found: ' + nodeId);
-        }
+        if (typeof nodeId !== 'number' || !findNodeInTree(snapTree(), nodeId)) throw new Error('DOM node not found: ' + nodeId);
         if (method === 'DOM.describeNode') return { node: { nodeId, nodeName: 'DIV', attributes: [] } };
         if (method === 'DOM.getBoxModel') return { model: { content: [1, 2, 3, 4, 5, 6, 7, 8] } };
         throw new Error("'" + method + "' wasn't found");
@@ -287,7 +289,7 @@ function makePage(space) {
       }
       if (method === 'Browser.getVersion') return { product: 'HeadlessChrome/158.0.0.0', revision: '@abc', protocolVersion: '1.3' };
       if (method === 'Page.getLayoutMetrics') return { cssLayoutViewport: { clientWidth: 800, clientHeight: 600 }, cssContentSize: { width: 800, height: 1200 } };
-      if (method === 'Page.getNavigationHistory') return { currentIndex: 0, entries: [{ id: 1, url: space.url || 'about:blank', title: space.title || '' }] };
+      if (method === 'Page.getNavigationHistory') return { currentIndex: 0, entries: [{ id: 1, url: tab.url || 'about:blank', title: tab.title || '' }] };
       if (method === 'Runtime.getHeapUsage') return { usedSize: 1024, totalSize: 4096 };
       throw new Error("'" + method + "' wasn't found");
     }
@@ -295,9 +297,64 @@ function makePage(space) {
   return page;
 }
 
+function makeTask(space) {
+  const task = {
+    get spaceId() { return space.spaceId; },
+    get id() { return space.spaceId; },
+    get name() { return space.name; },
+    get profileId() { return space.profileId; },
+    get profileName() { return space.profileName; },
+    get ownership() { return space.ownership; },
+    // Deliberately returns tabs in creation order (first tab is always p1) so
+    // generated scripts must use task.tabs()/task.page(label) for the selected
+    // target instead of relying on pages[0].
+    pages: async () => { rec('task.pages', { space: space.name }); return space.tabs.map((t) => makePage(space, t)); },
+    tabs: async () => {
+      rec('task.tabs', { space: space.name });
+      return space.tabs.map((t) => ({
+        active: t.active === true,
+        label: t.label,
+        openedBy: 'agent',
+        page: t.label,
+        targetId: t.targetId,
+        title: t.title,
+        url: t.url
+      }));
+    },
+    page: async function (which) {
+      rec('task.page', { space: space.name, which: String(which) });
+      const tab = space.tabs.find((t) => t.label === String(which) || t.targetId === String(which));
+      if (!tab) throw new Error('no page for tab: ' + which);
+      setActiveTab(space, tab);
+      return makePage(space, tab);
+    },
+    newPage: async function () {
+      rec('task.newPage', { space: space.name, argCount: arguments.length });
+      if (arguments.length > 0) throw new Error('task.newPage does not accept arguments');
+      const tab = newTab(space, false);
+      space.tabs.push(tab);
+      setActiveTab(space, tab);
+      return makePage(space, tab);
+    },
+    handOff: async () => {
+      rec('task.handOff', { space: space.name });
+      space.ownership = 'agentDelegatedToUser';
+      return {};
+    },
+    finish: async (opts) => {
+      rec('task.finish', { space: space.name, options: opts });
+      if (opts && opts.keep !== undefined && !Array.isArray(opts.keep)) throw new Error('keep must be an array');
+      space.closed = true;
+      space.ownership = 'agent';
+      return { spaceId: space.spaceId, closedSpace: true, ownership: space.ownership };
+    }
+  };
+  return task;
+}
+
 const enabled = new Set();
 let pendingDownloadResolve = null;
-function resolvePendingDownload() {
+function resolvePendingDownload(space) {
   if (pendingDownloadResolve) pendingDownloadResolve();
 }
 
@@ -334,9 +391,10 @@ setAPI('createTaskSpace', async function (name, options) {
   const prof = state.profiles.find((p) => p.id === profileId);
   if (!prof) throw new Error('createTaskSpace unknown profileId: ' + profileId);
   const spaceId = state.nextSpaceId++;
+  const t1 = { targetId: 'T1', label: 'p1', active: true, url: 'about:blank', title: '', state: { clicks: 0, value: '' } };
   const space = {
     spaceId, name, ownership: 'agent', profileId: prof.id, profileName: prof.name,
-    url: 'about:blank', title: '', closed: false, activeTab: 'tab-1'
+    closed: false, tabs: [t1], nextTab: 2
   };
   state.spaces[name] = space;
   return makeTask(space);
