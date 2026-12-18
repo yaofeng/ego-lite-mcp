@@ -489,3 +489,215 @@ func TestDomainNewTabAndBatchNavigationRedirects(t *testing.T) {
 		}
 	})
 }
+
+func TestDomainInitialChromeNewTabAndFirstNavigation(t *testing.T) {
+	t.Run("preset_allowlist_new_session_first_navigate_allowed_then_302_blocks", func(t *testing.T) {
+		env := newTestEnv(t)
+		// Preset the allowlist before creating the new session (the real
+		// regression scenario: a fresh Space starts on chrome://newtab/).
+		setDomainPerm(env, []string{"allowed.test"}, policy.Advanced{})
+		sid := env.createSession()
+		tabsURL := "chrome://newtab/"
+		navigateCalls := 0
+		env.ego.setHandler(func(op string, args map[string]any) (ego.OpResult, *ego.OpError, bool) {
+			switch op {
+			case "tabs_list":
+				return ego.OpResult{Data: json.RawMessage(`{"tabs":[{"url":"` + tabsURL + `"}]}`)}, nil, true
+			case "navigate":
+				navigateCalls++
+				u, _ := args["url"].(string)
+				if strings.HasSuffix(u, "/redirect") {
+					tabsURL = "http://localhost:47391/secret?q=" + redirectPageSentinel
+					return ego.OpResult{Data: json.RawMessage(`{"url":"http://localhost:47391/secret"}`)}, nil, true
+				}
+				tabsURL = u
+				return ego.OpResult{Data: json.RawMessage(`{"url":"` + u + `"}`)}, nil, true
+			case "snapshot":
+				return ego.OpResult{Data: json.RawMessage(`"- heading \"` + redirectPageSentinel + `\""`)}, nil, true
+			}
+			return ego.OpResult{}, nil, false
+		})
+		// First allowed navigation from the chrome://newtab/ placeholder must
+		// NOT be blocked.
+		res := env.callTool("navigate", map[string]any{"browser_session_id": sid, "url": "https://allowed.test/start"})
+		if res.IsError {
+			t.Fatalf("first allowed navigate with chrome://newtab/ placeholder failed: %+v", res.StructuredContent)
+		}
+		sess, _ := env.st.GetSession(sid)
+		if sess.State != session.StateActive {
+			t.Fatalf("state after first allowed navigate = %q, want active", sess.State)
+		}
+		if navigateCalls != 1 || env.ego.count("navigate") != 1 {
+			t.Errorf("navigate runtime calls = %d/%d, want 1", navigateCalls, env.ego.count("navigate"))
+		}
+		if sess.CurrentURL != "https://allowed.test/start" {
+			t.Errorf("CurrentURL = %q", sess.CurrentURL)
+		}
+
+		// Now the actual 302 to a disallowed host must fail on this call.
+		res2 := env.callTool("navigate", map[string]any{"browser_session_id": sid, "url": "https://allowed.test/redirect"})
+		if !res2.IsError || errCode(res2) != "domain_not_allowed" || res2.Decision != "deny" {
+			t.Fatalf("302 navigate = %+v, want domain_not_allowed/deny", res2.StructuredContent)
+		}
+		if strings.Contains(resultText(res2), redirectPageSentinel) {
+			t.Errorf("302 error leaked content")
+		}
+		sess, _ = env.st.GetSession(sid)
+		if sess.State != session.StateDomainBlocked {
+			t.Errorf("state after 302 = %q, want domain_blocked", sess.State)
+		}
+		if sess.CurrentURL != "https://allowed.test/start" {
+			t.Errorf("CurrentURL updated to disallowed redirect: %q", sess.CurrentURL)
+		}
+		before := env.ego.count("snapshot")
+		if r := env.callTool("snapshot", map[string]any{"browser_session_id": sid}); !r.IsError || errCode(r) != "domain_not_allowed" || strings.Contains(resultText(r), redirectPageSentinel) {
+			t.Errorf("snapshot after 302 block = %+v", r.StructuredContent)
+		}
+		if env.ego.count("snapshot") != before {
+			t.Errorf("blocked snapshot reached runtime")
+		}
+		finishBefore := env.ego.count("finish")
+		if r := env.callTool("session_close", map[string]any{"browser_session_id": sid}); r.IsError {
+			t.Errorf("session_close failed: %+v", r.StructuredContent)
+		}
+		if env.ego.count("finish")-finishBefore != 1 {
+			t.Errorf("finish not called exactly once")
+		}
+	})
+
+	t.Run("explicit_internal_navigation_still_rejected", func(t *testing.T) {
+		env := newTestEnv(t)
+		setDomainPerm(env, []string{"allowed.test"}, policy.Advanced{})
+		sid := env.createSession()
+		env.ego.setHandler(func(op string, args map[string]any) (ego.OpResult, *ego.OpError, bool) {
+			switch op {
+			case "tabs_list":
+				return ego.OpResult{Data: json.RawMessage(`{"tabs":[{"url":"chrome://newtab/"}]}`)}, nil, true
+			case "navigate":
+				return ego.OpResult{}, nil, true
+			}
+			return ego.OpResult{}, nil, false
+		})
+		for _, target := range []string{"chrome://newtab/", "chrome://settings/", "chrome://newtab", "about:blank", "file:///etc/passwd", "data:text/html,hi"} {
+			before := env.ego.count("navigate")
+			r := env.callTool("navigate", map[string]any{"browser_session_id": sid, "url": target})
+			if !r.IsError || errCode(r) != "domain_not_allowed" {
+				t.Errorf("explicit navigate %q = %+v, want domain_not_allowed", target, r.StructuredContent)
+			}
+			if env.ego.count("navigate") != before {
+				t.Errorf("explicit navigate %q reached runtime", target)
+			}
+		}
+		sess, _ := env.st.GetSession(sid)
+		if sess.State != session.StateActive {
+			t.Errorf("state after rejected internal targets = %q, want active", sess.State)
+		}
+		// Allowed navigation still works after the rejected internal attempts.
+		if r := env.callTool("navigate", map[string]any{"browser_session_id": sid, "url": "https://allowed.test/ok"}); r.IsError {
+			t.Errorf("allowed navigate after rejected internal targets failed: %+v", r.StructuredContent)
+		}
+	})
+
+	t.Run("placeholder_does_not_skip_other_tabs_and_exact_match_only", func(t *testing.T) {
+		for _, tabs := range []string{
+			`{"tabs":[{"url":"chrome://newtab/"},{"url":"http://localhost:47391/evil"}]}`,
+			`{"tabs":[{"url":"chrome://settings/"}]}`,
+			`{"tabs":[{"url":"chrome://newtab"}]}`,
+			`{"tabs":[{"url":"chrome://newtab/?x=1"}]}`,
+		} {
+			env := newTestEnv(t)
+			setDomainPerm(env, []string{"allowed.test"}, policy.Advanced{})
+			sid := env.createSession()
+			env.ego.setHandler(func(op string, args map[string]any) (ego.OpResult, *ego.OpError, bool) {
+				if op == "tabs_list" {
+					return ego.OpResult{Data: json.RawMessage(tabs)}, nil, true
+				}
+				return ego.OpResult{}, nil, false
+			})
+			r := env.callTool("navigate", map[string]any{"browser_session_id": sid, "url": "https://allowed.test/start"})
+			if !r.IsError || errCode(r) != "domain_not_allowed" {
+				t.Errorf("tabs %s: navigate result = %+v, want domain_not_allowed", tabs, r.StructuredContent)
+			}
+			if env.ego.count("navigate") != 0 {
+				t.Errorf("tabs %s: navigate reached runtime", tabs)
+			}
+			sess, _ := env.st.GetSession(sid)
+			if sess.State != session.StateDomainBlocked {
+				t.Errorf("tabs %s: state = %q, want domain_blocked", tabs, sess.State)
+			}
+		}
+	})
+}
+
+func TestDomainWaitForTimeoutPaths(t *testing.T) {
+	t.Run("same_domain_timeout_preserves_upstream_error", func(t *testing.T) {
+		env := newTestEnv(t)
+		sid := env.createSession()
+		setDomainPerm(env, []string{"allowed.test"}, policy.Advanced{})
+		const timeoutMsg = "timeout waiting for selector \"#missing\""
+		env.ego.setHandler(func(op string, args map[string]any) (ego.OpResult, *ego.OpError, bool) {
+			switch op {
+			case "tabs_list":
+				return ego.OpResult{Data: json.RawMessage(`{"tabs":[{"url":"https://allowed.test/page"}]}`)}, nil, true
+			case "wait_for":
+				return ego.OpResult{}, &ego.OpError{Code: "upstream_error", Message: timeoutMsg}, true
+			}
+			return ego.OpResult{}, nil, false
+		})
+		r := env.callTool("wait_for", map[string]any{"browser_session_id": sid, "selector": "#missing", "timeout_ms": 100})
+		if !r.IsError || errCode(r) != "upstream_error" {
+			t.Fatalf("same-domain wait timeout = %+v, want upstream_error", r.StructuredContent)
+		}
+		if r.StructuredContent["message"] != timeoutMsg {
+			t.Errorf("timeout message = %v, want %q", r.StructuredContent["message"], timeoutMsg)
+		}
+		sess, _ := env.st.GetSession(sid)
+		if sess.State != session.StateActive {
+			t.Errorf("state = %q, want active", sess.State)
+		}
+	})
+
+	t.Run("off_domain_redirect_on_timeout_blocks_and_hides_error_page_text", func(t *testing.T) {
+		env := newTestEnv(t)
+		sid := env.createSession()
+		setDomainPerm(env, []string{"allowed.test"}, policy.Advanced{})
+		redirected := false
+		snapshotCalls := 0
+		env.ego.setHandler(func(op string, args map[string]any) (ego.OpResult, *ego.OpError, bool) {
+			switch op {
+			case "tabs_list":
+				if redirected {
+					return disallowedTabs(), nil, true
+				}
+				return allowedTabs(), nil, true
+			case "wait_for":
+				redirected = true
+				return ego.OpResult{}, &ego.OpError{Code: "upstream_error", Message: "timeout on page with " + redirectPageSentinel}, true
+			case "snapshot":
+				snapshotCalls++
+				return ego.OpResult{Data: json.RawMessage(`"- heading \"` + redirectPageSentinel + `\""`)}, nil, true
+			}
+			return ego.OpResult{}, nil, false
+		})
+		if r := env.callTool("navigate", map[string]any{"browser_session_id": sid, "url": "https://allowed.test/wait"}); r.IsError {
+			t.Fatalf("navigate allowed failed: %+v", r.StructuredContent)
+		}
+		r := env.callTool("wait_for", map[string]any{"browser_session_id": sid, "selector": "#never", "timeout_ms": 100})
+		if !r.IsError || errCode(r) != "domain_not_allowed" || r.Decision != "deny" {
+			t.Fatalf("off-domain wait timeout = %+v, want domain_not_allowed/deny", r.StructuredContent)
+		}
+		if strings.Contains(resultText(r), redirectPageSentinel) {
+			t.Errorf("off-domain wait error leaked original page text: %s", resultText(r))
+		}
+		sess, _ := env.st.GetSession(sid)
+		if sess.State != session.StateDomainBlocked {
+			t.Errorf("state = %q, want domain_blocked", sess.State)
+		}
+		if snapshotCalls != 0 {
+			t.Errorf("blocked snapshot reached runtime %d times", snapshotCalls)
+		}
+		if r2 := env.callTool("snapshot", map[string]any{"browser_session_id": sid}); !r2.IsError || errCode(r2) != "domain_not_allowed" || strings.Contains(resultText(r2), redirectPageSentinel) {
+			t.Errorf("snapshot after blocked wait = %+v", r2.StructuredContent)
+		}
+	})
+}

@@ -258,10 +258,13 @@ func (l *Lease) VerifyDomainsAfterAction(ctx context.Context) *policy.ToolError 
 		return policy.ToolErr("session_handed_off", "control of this task space is with the user")
 	}
 	for _, rawURL := range extractTabURLs(res.Data) {
-		// A freshly created tab/space may legitimately report about:blank
-		// before the first navigation; it is not an external page and must not
-		// trip the allowlist (and would otherwise block the first navigate).
-		if u := strings.TrimSpace(rawURL); u == "" || strings.EqualFold(u, "about:blank") {
+		// A freshly created tab/space may report about:blank or the exact
+		// browser new-tab placeholder chrome://newtab/ before the first
+		// navigation. Recognize only that exact internal placeholder when
+		// inspecting existing tabs (explicit navigation targets are validated
+		// separately and internal schemes remain rejected); all other tabs are
+		// still checked.
+		if u := strings.TrimSpace(rawURL); u == "" || strings.EqualFold(u, "about:blank") || u == "chrome://newtab/" {
 			continue
 		}
 		if _, terr := policy.ValidateURL(rawURL, l.Permission.AllowedDomains); terr != nil {

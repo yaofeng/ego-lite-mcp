@@ -106,3 +106,10 @@ Athena 要求在当前 M0 测试夹具中加入两类场景，并据此约束 Ta
 - 暂停分发 `0.1.0-internal.1`，版本号升级为 `0.1.0-internal.2`（Go buildinfo、Cargo.toml/Cargo.lock、Info.plist `CFBundleVersion=2`、打包脚本默认版本、包 README、README/compatibility 文档同步）。
 - 域名校验补强：`navigate`、`wait_for`、`page_evaluate`、`cdp_command`、`file_download` 动作/返回后复核；所有浏览器工具（含全部读取）在运行时调用前复核当前标签 URL；批量每个步骤执行前复核。越域当次调用即返回 `domain_not_allowed`、会话进入 `domain_blocked` 且不更新导航 URL；后续读取在触达运行时前被拒，不返回页面内容；`session_close` 保持可用并正常 `finish`；审计仅记 `error_code` 等白名单摘要，不泄露哨兵页面内容。
 - 客户端文档按实测更新：Claude Code 2.1.347 HTTP 直连全链路通过；Codex 0.148.0-alpha.9 使用 `bearer_token_env_var`（旧 `http_headers` 模板不适用于该版本），配置/列表/传输识别通过，但未登录 OpenAI 模型账户时 `codex exec` 在模型请求阶段 401，MCP 工具全链路待已登录环境补测；回环 HTTPS 反向代理通过，跨主机/VPN 留缺口。
+
+
+## 域名初始占位页与 wait_for 超时修复（2026-12-19，0.1.0-internal.2 新 SHA）
+
+- 真实 ego-lite 新建 Space 初始标签为 `chrome://newtab/`：现有标签检查精确跳过该占位页（及既有 `about:blank`/空 URL），不跳过其余标签；显式导航到任何内部/非 http(s) 地址仍被 `ValidateURL` 拒绝且不触达运行时。
+- `wait_for` 超时/错误返回路径也执行动作后域名复核：等待期间越域延迟跳转时当次以 `domain_not_allowed` 阻断并记录脱敏拒绝审计（不泄露原始错误中的页面文本）；同域超时保留原 `upstream_error`。
+- 新增 `TestDomainInitialChromeNewTabAndFirstNavigation`、`TestDomainWaitForTimeoutPaths`、`TestDomainWaitForTimeoutAudit`；版本保持 `0.1.0-internal.2`，提交新 SHA 供 Intel Mac 重新构建复验。

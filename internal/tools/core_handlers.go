@@ -375,11 +375,18 @@ func (r *Registry) toolWaitFor(ctx context.Context, call Call, lease *session.Le
 		args["load_state"] = a.LoadState
 	}
 	runTimeout := time.Duration(timeoutMS)*time.Millisecond + 3*time.Second
-	if _, terr := lease.RunOp(ctx, "wait_for", args, runTimeout); terr != nil {
-		return errorResult(terr)
+	_, terr := lease.RunOp(ctx, "wait_for", args, runTimeout)
+	// A delayed redirect may complete while waiting — including when wait_for
+	// itself times out or fails. Check domains on every return path so an
+	// off-domain redirect blocks this call (domain_not_allowed) instead of
+	// surfacing only a generic timeout; a same-domain timeout keeps its
+	// original upstream error unchanged.
+	if ctx.Err() == nil {
+		if verr := lease.VerifyDomainsAfterAction(ctx); verr != nil {
+			return errorResult(verr)
+		}
 	}
-	// A delayed redirect may complete while waiting.
-	if terr := lease.VerifyDomainsAfterAction(ctx); terr != nil {
+	if terr != nil {
 		return errorResult(terr)
 	}
 	return OKResult(map[string]any{"session_id": lease.Session.ID, "waited": true})

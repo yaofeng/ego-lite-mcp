@@ -191,3 +191,131 @@ func TestDomainRedirectAuditNoLeakAndSafeClose(t *testing.T) {
 		t.Errorf("audit contains redirect page content: %s", allJSON)
 	}
 }
+
+func TestDomainWaitForTimeoutAudit(t *testing.T) {
+	const sentinel = "UNIQUE_WAIT_TIMEOUT_PAGE_BODY_3d7e"
+	ts := newTestServer(t)
+	perm := policy.DefaultPermission("Default")
+	perm.AllowedDomains = []string{"allowed.test"}
+	_, _, token, _ := ts.addKey("wait-domain-key", perm)
+	hdr := map[string]string{"MCP-Protocol-Version": version20260728}
+
+	var mode atomic.Value // "same" or "off"
+	mode.Store("same")
+	var redirected atomic.Bool
+	ts.ego.setHandler(func(op string, args map[string]any) (ego.OpResult, *ego.OpError, bool) {
+		switch op {
+		case "tabs_list":
+			if redirected.Load() {
+				data, _ := json.Marshal(map[string]any{"tabs": []map[string]any{{
+					"url": "http://localhost:47391/secret?q=" + sentinel, "title": sentinel,
+				}}})
+				return ego.OpResult{Data: data}, nil, true
+			}
+			return ego.OpResult{Data: json.RawMessage(`{"tabs":[{"url":"https://allowed.test/page"}]}`)}, nil, true
+		case "wait_for":
+			if mode.Load().(string) == "off" {
+				redirected.Store(true)
+				return ego.OpResult{}, &ego.OpError{Code: "upstream_error", Message: "timeout on page containing " + sentinel}, true
+			}
+			return ego.OpResult{}, &ego.OpError{Code: "upstream_error", Message: "timeout waiting for selector"}, true
+		}
+		return ego.OpResult{}, nil, false
+	})
+	postTool := func(id int, name string, args map[string]any) (map[string]any, string) {
+		t.Helper()
+		body := ts.rpc(version20260728, id, "tools/call", map[string]any{"name": name, "arguments": args})
+		rr := ts.rawDo(http.MethodPost, token, hdr, body)
+		if rr.resp.StatusCode != 200 {
+			t.Fatalf("%s HTTP %d: %s", name, rr.resp.StatusCode, rr.body)
+		}
+		frame := parseRPC(t, rr)
+		res, _ := frame["result"].(map[string]any)
+		if res == nil {
+			t.Fatalf("%s missing result: %+v", name, frame)
+		}
+		sc, _ := res["structuredContent"].(map[string]any)
+		return sc, string(rr.body)
+	}
+	scA, _ := postTool(1, "session_create", map[string]any{})
+	sidA, _ := scA["session_id"].(string)
+	scB, _ := postTool(2, "session_create", map[string]any{})
+	sidB, _ := scB["session_id"].(string)
+	if sidA == "" || sidB == "" || sidA == sidB {
+		t.Fatalf("sessions invalid: %q %q", sidA, sidB)
+	}
+
+	// Same-domain wait_for timeout preserves the original upstream error and
+	// leaves the session active.
+	sc, body := postTool(3, "wait_for", map[string]any{
+		"browser_session_id": sidA, "selector": "#missing", "timeout_ms": 50,
+	})
+	if sc["error_code"] != "upstream_error" || sc["message"] != "timeout waiting for selector" {
+		t.Fatalf("same-domain wait timeout = %+v", sc)
+	}
+	if strings.Contains(body, sentinel) {
+		t.Errorf("same-domain timeout body contains sentinel")
+	}
+	sessA, _ := ts.st.GetSession(sidA)
+	if sessA.State != session.StateActive {
+		t.Errorf("same-domain timeout state = %q, want active", sessA.State)
+	}
+
+	// Off-domain redirect during a wait_for timeout blocks on that same call;
+	// the original upstream timeout message (with page text sentinel) must not
+	// leak into the response or audit.
+	mode.Store("off")
+	sc2, body2 := postTool(4, "wait_for", map[string]any{
+		"browser_session_id": sidB, "selector": "#never", "timeout_ms": 50,
+	})
+	if sc2["error_code"] != "domain_not_allowed" {
+		t.Fatalf("off-domain wait timeout = %+v, want domain_not_allowed", sc2)
+	}
+	if strings.Contains(body2, sentinel) {
+		t.Errorf("off-domain wait timeout response leaked page content: %s", body2)
+	}
+	sessB, _ := ts.st.GetSession(sidB)
+	if sessB.State != session.StateDomainBlocked {
+		t.Errorf("off-domain timeout state = %q, want domain_blocked", sessB.State)
+	}
+	sc3, body3 := postTool(5, "snapshot", map[string]any{"browser_session_id": sidB})
+	if sc3["error_code"] != "domain_not_allowed" || strings.Contains(body3, sentinel) {
+		t.Errorf("snapshot after blocked wait = %+v body=%s", sc3, body3)
+	}
+	sc4, _ := postTool(6, "session_close", map[string]any{"browser_session_id": sidB})
+	if sc4["state"] != session.StateClosed {
+		t.Errorf("session_close after blocked wait = %+v", sc4)
+	}
+
+	page, err := ts.rec.Query(store.AuditFilter{Tool: "wait_for", Limit: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(page.Items) != 2 {
+		t.Fatalf("wait_for audit rows = %d, want 2", len(page.Items))
+	}
+	for _, row := range page.Items {
+		if strings.Contains(row.ResultSummary, sentinel) || strings.Contains(row.ParamsRedacted, sentinel) || strings.Contains(row.ErrorCode, sentinel) {
+			t.Errorf("wait_for audit row leaked page content: %+v", row)
+		}
+		if row.ResultStatus == "denied" {
+			// Off-domain timeout row.
+			if row.BrowserSessionID != sidB || row.Decision != "deny" || row.ErrorCode != "domain_not_allowed" {
+				t.Errorf("off-domain wait_for audit = %+v", row)
+			}
+			if strings.Contains(row.ResultSummary, "timeout on page") || strings.Contains(row.ResultSummary, "message") {
+				t.Errorf("off-domain wait_for result summary leaked upstream message: %s", row.ResultSummary)
+			}
+		} else {
+			// Same-domain timeout row keeps upstream_error and is not denied.
+			if row.BrowserSessionID != sidA || row.Decision != "allow" || row.ResultStatus != "error" || row.ErrorCode != "upstream_error" {
+				t.Errorf("same-domain wait_for audit = %+v", row)
+			}
+		}
+	}
+	allPage, _ := ts.rec.Query(store.AuditFilter{Limit: 50})
+	allJSON, _ := json.Marshal(allPage.Items)
+	if strings.Contains(string(allJSON), sentinel) {
+		t.Errorf("audit contains wait timeout page content: %s", allJSON)
+	}
+}

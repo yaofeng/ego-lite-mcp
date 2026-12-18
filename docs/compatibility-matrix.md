@@ -83,3 +83,10 @@
   - `TestDomainDelayedRedirectBlocksReadsAndWait`：空闲延迟跳转后首次读取（`page_info`/`snapshot`/`extract`）即触发阻断且不泄露，后续读取不再触达运行时；`wait_for` 等待期间跳转当次失败并阻断。
   - `TestDomainNewTabAndBatchNavigationRedirects`：新标签越域 302 被拒且不持久化 `SelectedTab`/不返回 `tab_id`，同域新标签成功；批量导航越域时当次失败、后续 `extract` 记为 skipped 且未调用运行时、审计步骤 `denied/domain_not_allowed` + `skipped`，同域批量成功。
   - `TestDomainRedirectAuditNoLeakAndSafeClose`（真实 `/mcp` HTTP + 审计）：`navigate` 与后续 `page_info/snapshot/extract/tabs_list/click` 审计行均为 `decision=deny`/`result_status=denied`/`error_code=domain_not_allowed`，`result_summary` 仅错误码、无哨兵页面内容；`session_close` 审计 `success/allow`、`finish` 一次、关闭后读取 `session_closed` 且无内容。
+
+
+### 7.1 初始占位页与 `wait_for` 超时路径补强（`0.1.0-internal.2` 新 SHA）
+
+- **初始占位页**：真实新建 Space 初始标签 URL 为 `chrome://newtab/`（不是 `about:blank`）。现有标签检查（`VerifyDomainsAfterAction`）仅精确跳过空 URL、`about:blank` 与 `chrome://newtab/` 这一初始占位页，且不因一个占位页跳过其余标签的校验；`chrome://settings/`、`chrome://newtab`（无斜杠）、`chrome://newtab/?x=1` 及其它内部地址仍被拒绝。显式 `navigate` 目标仍走 `ValidateURL`（仅 http/https），`chrome://newtab/` 等内部地址显式导航继续返回 `domain_not_allowed` 且不触达运行时。
+- **`wait_for` 超时/错误路径**：`wait_for` 无论成功、超时还是上游错误，在请求上下文未取消时都执行动作后域名复核。若等待期间页面延迟跳转到非允许域：当次调用返回 `domain_not_allowed`（`decision=deny`）、会话置 `domain_blocked`，原始上游错误文案（可能含页面文本）不返回给客户端、不写入审计；审计 `wait_for` 行为 `deny/denied/domain_not_allowed`，`result_summary` 仅错误码，无页面内容/越域 URL/标题。若为同域超时：保留原始错误（`upstream_error` 及原始 message），会话保持 `active`，审计为 `allow/error/upstream_error`。
+- **回归测试**：`TestDomainInitialChromeNewTabAndFirstNavigation`（预设白名单新会话：初始 `chrome://newtab/` 下首次允许 `navigate` 成功且 `active`，随后 302 当次 `domain_not_allowed` + `domain_blocked`；显式内部地址全部拒绝且不触达运行时；占位页不掩盖其它越域标签）；`TestDomainWaitForTimeoutPaths`（同域超时保留 `upstream_error`；越域延迟跳转+超时当次阻断且覆盖含哨兵的上游错误）；`TestDomainWaitForTimeoutAudit`（真实 MCP：同域超时 `allow/error/upstream_error`，越域超时 `deny/denied/domain_not_allowed`，响应与审计无哨兵、`result_summary` 仅错误码，安全关闭成功）。
