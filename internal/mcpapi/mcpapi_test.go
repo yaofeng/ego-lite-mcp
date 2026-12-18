@@ -27,8 +27,15 @@ import (
 )
 
 type stubEgo struct {
-	mu    sync.Mutex
-	calls map[string]int
+	mu      sync.Mutex
+	calls   map[string]int
+	handler func(op string, args map[string]any) (ego.OpResult, *ego.OpError, bool)
+}
+
+func (s *stubEgo) setHandler(h func(op string, args map[string]any) (ego.OpResult, *ego.OpError, bool)) {
+	s.mu.Lock()
+	s.handler = h
+	s.mu.Unlock()
 }
 
 func newStubEgo() *stubEgo { return &stubEgo{calls: map[string]int{}} }
@@ -36,9 +43,19 @@ func newStubEgo() *stubEgo { return &stubEgo{calls: map[string]int{}} }
 func (s *stubEgo) RunOp(ctx context.Context, op string, args map[string]any, timeout time.Duration, env []string) (ego.OpResult, *ego.OpError) {
 	s.mu.Lock()
 	s.calls[op]++
+	h := s.handler
+	cp := map[string]any{}
+	for k, v := range args {
+		cp[k] = v
+	}
 	s.mu.Unlock()
 	if ctx != nil && ctx.Err() != nil {
 		return ego.OpResult{}, &ego.OpError{Code: "canceled", Message: "canceled"}
+	}
+	if h != nil {
+		if res, err, handled := h(op, cp); handled {
+			return res, err
+		}
 	}
 	switch op {
 	case "profiles":

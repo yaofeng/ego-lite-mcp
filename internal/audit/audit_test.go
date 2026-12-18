@@ -345,3 +345,165 @@ func TestNoSecretsInDBOrLogs(t *testing.T) {
 		}
 	}
 }
+
+func TestRedactResultSummaryPerToolAllowlistNoPageContent(t *testing.T) {
+	const secret = "UNIQUE_PAGE_BODY_7f3a9c"
+	const secret2 = "UNIQUE_EVAL_VALUE_4b2d"
+	cases := []struct {
+		name        string
+		tool        string
+		result      map[string]any
+		wantPresent []string
+		wantAbsent  []string
+	}{
+		{
+			name: "snapshot",
+			tool: "snapshot",
+			result: map[string]any{
+				"session_id": "s1", "snapshot_id": "snap1",
+				"snapshot": "- textbox " + secret + " " + secret2, "extra": secret,
+			},
+			wantPresent: []string{`"session_id":"s1"`, `"snapshot_id":"snap1"`, `"snapshot_len":`},
+			wantAbsent:  []string{secret, secret2, `"snapshot":`},
+		},
+		{
+			name: "page_evaluate",
+			tool: "page_evaluate",
+			result: map[string]any{
+				"session_id": "s1", "result": map[string]any{"text": secret2},
+				"size_bytes": 42, "await_promise": true,
+			},
+			wantPresent: []string{`"session_id":"s1"`, `"result_sha256":`, `"result_bytes":`, `"size_bytes":42`},
+			wantAbsent:  []string{secret2, secret, `"result":`},
+		},
+		{
+			name: "extract",
+			tool: "extract",
+			result: map[string]any{
+				"session_id": "s1", "mode": "text",
+				"items": []any{map[string]any{"text": secret}, secret2}, "next_cursor": "offset:2",
+			},
+			wantPresent: []string{`"session_id":"s1"`, `"mode":"text"`, `"item_count":2`, `"next_cursor":"offset:2"`},
+			wantAbsent:  []string{secret, secret2, `"items":`},
+		},
+		{
+			name: "batch_steps",
+			tool: "batch_steps",
+			result: map[string]any{
+				"session_id": "s1", "total": 2, "succeeded": 1, "failed": 0, "skipped": 0, "stopped_early": false,
+				"steps": []any{map[string]any{"index": 0, "tool": "extract", "result": secret2}}, "message": secret,
+			},
+			wantPresent: []string{`"total":2`, `"succeeded":1`, `"session_id":"s1"`},
+			wantAbsent:  []string{secret, secret2, `"steps":`, `"message":`},
+		},
+		{
+			name: "click_result_payload",
+			tool: "click",
+			result: map[string]any{
+				"session_id": "s1", "action": "click", "selector": "#btn", "result": map[string]any{"text": secret},
+			},
+			wantPresent: []string{`"action":"click"`, `"selector":"#btn"`},
+			wantAbsent:  []string{secret, `"result":`},
+		},
+		{
+			name: "cdp_result",
+			tool: "cdp_command",
+			result: map[string]any{
+				"session_id": "s1", "method": "DOM.getDocument", "size_bytes": 99,
+				"result": map[string]any{"root": secret},
+			},
+			wantPresent: []string{`"method":"DOM.getDocument"`, `"size_bytes":99`},
+			wantAbsent:  []string{secret, `"root"`},
+		},
+		{
+			name: "tabs_list_metadata_only",
+			tool: "tabs_list",
+			result: map[string]any{
+				"session_id": "s1",
+				"tabs": []any{
+					map[string]any{"targetId": "T1", "label": "p1", "active": true, "title": secret, "url": "https://x.test/" + secret},
+				},
+			},
+			wantPresent: []string{`"tab_count":1`, `"active_tab_id":"T1"`},
+			wantAbsent:  []string{secret},
+		},
+		{
+			name: "page_info_title_omitted",
+			tool: "page_info",
+			result: map[string]any{
+				"session_id": "s1", "state": "active", "url": "https://example.com/path?q=" + secret, "title": secret,
+			},
+			wantPresent: []string{`"session_id":"s1"`, `"state":"active"`, `"url":"https://example.com/path?`, `redacted:1_params`},
+			wantAbsent:  []string{secret, `"title":`},
+		},
+		{
+			name:       "unknown_tool_empty",
+			tool:       "not_a_tool",
+			result:     map[string]any{"session_id": "s1", "text": secret},
+			wantAbsent: []string{secret, "s1"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := RedactResultSummary(tc.tool, tc.result)
+			for _, want := range tc.wantPresent {
+				if !strings.Contains(got, want) {
+					t.Errorf("summary missing %q: %s", want, got)
+				}
+			}
+			for _, absent := range tc.wantAbsent {
+				if strings.Contains(got, absent) {
+					t.Errorf("summary leaked %q: %s", absent, got)
+				}
+			}
+		})
+	}
+
+	// Every error path keeps only allowlisted metadata (error_code), never the
+	// error message or page content, for all relevant tools.
+	errTools := []string{"snapshot", "page_evaluate", "extract", "batch_steps", "click", "fill", "navigate", "screenshot", "cdp_command", "file_download"}
+	for _, tool := range errTools {
+		t.Run("error_path_"+tool, func(t *testing.T) {
+			res := map[string]any{
+				"error_code": "upstream_error",
+				"message":    "failed on page " + secret + " / eval " + secret2,
+				"body":       secret, "result": secret2, "items": []any{secret},
+				"steps": []any{secret}, "snapshot": secret, "request_canceled": true, "underlying_transfer": "completed", "delivered": false,
+			}
+			got := RedactResultSummary(tool, res)
+			if !strings.Contains(got, `"error_code":"upstream_error"`) {
+				t.Errorf("error summary missing error_code: %s", got)
+			}
+			for _, bad := range []string{secret, secret2, `"message":`, `"body":`, `"result":`, `"items":`, `"steps":`, `"snapshot":`} {
+				if strings.Contains(got, bad) {
+					t.Errorf("error summary leaked %q: %s", bad, got)
+				}
+			}
+		})
+	}
+}
+
+func TestRedactParamsBatchStepsRedactsNestedToolArgs(t *testing.T) {
+	const secret = "UNIQUE_PAGE_BODY_batch_9e1"
+	raw := json.RawMessage(`{
+		"browser_session_id":"s1",
+		"steps":[
+			{"tool":"fill","args":{"browser_session_id":"s1","selector":"#name-input","value":"` + secret + `"}},
+			{"tool":"page_evaluate","args":{"browser_session_id":"s1","expression":"document.body.innerText + '` + secret + `'"}},
+			{"tool":"extract","args":{"browser_session_id":"s1","mode":"text","selector":"#body"}}
+		],
+		"stop_on_error":false
+	}`)
+	out := RedactParams("batch_steps", raw)
+	if strings.Contains(out, secret) {
+		t.Fatalf("batch_steps params leaked nested args: %s", out)
+	}
+	for _, want := range []string{`"step_count":3`, `"tool":"fill"`, `"tool":"page_evaluate"`, `"tool":"extract"`, `"args_redacted":`, `"stop_on_error":false`, `redacted:26_chars`, `value_len`} {
+		if !strings.Contains(out, want) {
+			t.Errorf("batch params missing %q: %s", want, out)
+		}
+	}
+	if !strings.Contains(out, "expression_sha256") {
+		t.Errorf("batch params should keep page_evaluate expression hash: %s", out)
+	}
+}

@@ -167,6 +167,37 @@ func RedactParams(tool string, raw json.RawMessage) string {
 			}
 		}
 		out = red
+	case "batch_steps":
+		var typed struct {
+			Steps []struct {
+				Tool string          `json:"tool"`
+				Args json.RawMessage `json:"args"`
+			} `json:"steps"`
+			StopOnError *bool `json:"stop_on_error"`
+		}
+		red := map[string]any{}
+		if err := json.Unmarshal(raw, &typed); err == nil {
+			steps := make([]map[string]any, 0, len(typed.Steps))
+			for _, st := range typed.Steps {
+				stepRed := map[string]any{"tool": st.Tool}
+				// Surface tool redaction errors as a safe placeholder.
+				if len(strings.TrimSpace(string(st.Args))) == 0 {
+					stepRed["args_redacted"] = "{}"
+				} else {
+					stepRed["args_redacted"] = RedactParams(st.Tool, st.Args)
+				}
+				steps = append(steps, stepRed)
+			}
+			red["step_count"] = len(typed.Steps)
+			red["steps"] = steps
+			red["stop_on_error"] = true
+			if typed.StopOnError != nil {
+				red["stop_on_error"] = *typed.StopOnError
+			}
+		} else {
+			red["redacted"] = "<unparseable>"
+		}
+		out = red
 	default:
 		if u, ok := out["url"].(string); ok {
 			out["url"] = RedactURL(u)
@@ -186,21 +217,160 @@ func RedactParams(tool string, raw json.RawMessage) string {
 	return string(data)
 }
 
-// RedactResultSummary produces a compact <= 8 KiB summary of a tool result.
+// resultSummaryAllowlist is the per-tool allowlist of metadata fields that may
+// be persisted in audit result_summary. Page-derived content (snapshot trees,
+// evaluation results, extracted items, batch step results, action "result"
+// payloads, page titles, error messages and any unknown fields) is never
+// copied; only the listed metadata (plus derived counts/hashes) is stored.
+var resultSummaryAllowlist = map[string][]string{
+	"session_create": {"session_id", "space_id", "space_name", "profile", "state", "ownership", "fresh_read_required"},
+	"session_list":   {"session_count"},
+	"session_close":  {"session_id", "state"},
+	"handoff":        {"session_id", "state", "ownership"},
+	"resume_request": {"session_id", "approval_id", "status", "expires_in_seconds"},
+	"navigate":       {"session_id", "url"},
+	"page_info":      {"session_id", "state", "url", "title_len"},
+	"snapshot":       {"session_id", "snapshot_id", "snapshot_len"},
+	"tabs_list":      {"session_id", "tab_count", "active_tab_id"},
+	"tab_new":        {"session_id", "url", "tab_id"},
+	"tab_select":     {"session_id", "tab_id", "target_id", "label"},
+	"tab_close":      {"session_id", "tab_id", "target_id", "label", "closed"},
+	"click":          {"session_id", "action", "ref", "selector"},
+	"fill":           {"session_id", "action", "submitted", "ref", "selector"},
+	"wait_for":       {"session_id", "waited"},
+	"extract":        {"session_id", "mode", "item_count", "next_cursor"},
+	"screenshot":     {"stored", "session_id", "screenshot_id", "mime", "size_bytes", "storage_mode"},
+	"page_evaluate":  {"session_id", "size_bytes", "await_promise", "result_sha256", "result_bytes"},
+	"cdp_command":    {"session_id", "method", "size_bytes"},
+	"file_upload":    {"session_id", "name", "root_label", "size_bytes", "sha256"},
+	"file_download":  {"session_id", "name", "size_bytes", "sha256", "request_canceled", "underlying_transfer", "delivered"},
+	"batch_steps":    {"session_id", "total", "succeeded", "failed", "skipped", "stopped_early", "ok", "error_code"},
+}
+
+func summaryScalar(v any) bool {
+	switch v.(type) {
+	case string, bool, float64, float32, int, int64, int32, uint64:
+		return true
+	default:
+		return false
+	}
+}
+
+func firstString(m map[string]any, keys ...string) string {
+	for _, k := range keys {
+		if s, ok := m[k].(string); ok && s != "" {
+			return s
+		}
+	}
+	return ""
+}
+
+// RedactResultSummary produces a compact <= 8 KiB summary of a tool result
+// containing only the per-tool allowlisted metadata. It never stores page
+// body/content (snapshot text, evaluation values, extracted items, batch step
+// results, action result payloads or error messages).
 func RedactResultSummary(tool string, result any) string {
 	if result == nil {
 		return ""
 	}
-	var v any
-	switch tool {
-	case "screenshot":
-		v = map[string]any{"stored": true}
-	default:
-		v = scrubAny(result)
+	m, ok := result.(map[string]any)
+	if !ok {
+		return "{}"
 	}
-	data, err := json.Marshal(v)
+	allow, known := resultSummaryAllowlist[tool]
+	if !known {
+		return "{}"
+	}
+	allowed := make(map[string]bool, len(allow)+1)
+	for _, k := range allow {
+		allowed[k] = true
+	}
+	// error_code is common metadata for every tool (including error paths).
+	allowed["error_code"] = true
+	isError := false
+	if ec, ok := m["error_code"].(string); ok && ec != "" {
+		isError = true
+	}
+	out := make(map[string]any)
+	copyAllowed := func(keys ...string) {
+		for _, k := range keys {
+			if !allowed[k] {
+				continue
+			}
+			v, ok := m[k]
+			if !ok || v == nil || !summaryScalar(v) {
+				continue
+			}
+			if s, isStr := v.(string); isStr {
+				if s == "" {
+					continue
+				}
+				if k == "url" {
+					s = RedactURL(s)
+				}
+				v = SanitizeErrorText(s)
+			}
+			out[k] = v
+		}
+	}
+	copyAllowed(allow...)
+	copyAllowed("error_code")
+
+	// Derived metadata (never raw content). Error results skip content-derived
+	// metadata (counts/hashes) so error paths only carry allowlisted scalars.
+	if !isError {
+		switch tool {
+		case "snapshot":
+			if s, ok := m["snapshot"].(string); ok {
+				out["snapshot_len"] = len([]rune(s))
+			}
+		case "page_evaluate":
+			if v, ok := m["result"]; ok && v != nil {
+				if b, err := json.Marshal(v); err == nil {
+					sum := sha256.Sum256(b)
+					out["result_sha256"] = hex.EncodeToString(sum[:])
+					out["result_bytes"] = len(b)
+				}
+			}
+		case "extract":
+			if items, ok := m["items"].([]any); ok {
+				out["item_count"] = len(items)
+			}
+		case "tabs_list":
+			if tabs, ok := m["tabs"].([]any); ok {
+				out["tab_count"] = len(tabs)
+				active := ""
+				for _, t := range tabs {
+					if tm, ok := t.(map[string]any); ok && tm["active"] == true {
+						active = firstString(tm, "targetId", "id", "tabId", "label")
+						if active != "" {
+							break
+						}
+					}
+				}
+				if active != "" {
+					out["active_tab_id"] = SanitizeErrorText(active)
+				}
+			}
+		case "session_list":
+			if sessions, ok := m["sessions"].([]any); ok {
+				out["session_count"] = len(sessions)
+			}
+		case "page_info":
+			if t, ok := m["title"].(string); ok {
+				out["title_len"] = len([]rune(t))
+			}
+		}
+	}
+	// Ensure only allowlisted keys survive.
+	for k := range out {
+		if !allowed[k] {
+			delete(out, k)
+		}
+	}
+	data, err := json.Marshal(out)
 	if err != nil {
-		return ""
+		return "{}"
 	}
 	s := string(data)
 	if len(s) > MaxAuditFieldBytes {
