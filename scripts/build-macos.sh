@@ -74,6 +74,14 @@ cp "$WORK/egomcp" "$APP/Contents/Resources/egomcp"
 cp "$WORK/egosmoke" "$APP/Contents/Resources/egosmoke"
 cp packaging/macos/Info.plist "$APP/Contents/Info.plist"
 cp packaging/macos/README.txt "$APP/Contents/Resources/README.txt"
+cat > "$APP/Contents/Resources/build-info.txt" <<INFO
+version=${VERSION}
+arch=${ARCH}
+commit=${COMMIT}
+build_time=${BUILD_TIME}
+platform=macos
+deployment_target=${MACOSX_DEPLOYMENT_TARGET}
+INFO
 chmod +x "$APP/Contents/MacOS/EgoLiteMCP" "$APP/Contents/Resources/egomcp" "$APP/Contents/Resources/egosmoke"
 
 # Info.plist version follows the requested package version.

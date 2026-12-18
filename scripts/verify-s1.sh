@@ -43,6 +43,10 @@ echo
 echo "== cargo test --manifest-path desktop/Cargo.toml =="
 "$CARGO" test --manifest-path desktop/Cargo.toml
 
+echo
+echo "== package script regression tests (arch-aware smoke/manifest) =="
+"$ROOT/scripts/test-package-scripts.sh"
+
 if [ "$(uname -s)" != "Darwin" ]; then
   echo
   echo "== GUI build/runtime checks skipped on $(uname -s); run this script on macOS for the S1 GUI checks =="

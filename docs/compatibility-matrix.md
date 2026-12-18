@@ -60,3 +60,12 @@
 - Go 测试：`go test -count=1 ./...`（含 cmd/egosmoke 真实 sidecar 测试）全部通过；`./testdata/fakeego` 通过；`scripts/e2e_m1.py` fakeego `ALL PASS (12 steps)`。
 - 产物与 SHA-256 见交付评论及 `dist/SHA256SUMS.txt`（Linux 暂存侧车 zip；`dist/` 不入库，可在本地按脚本复现相同构建流程，哈希随构建元数据/Go 版本可能变化）。
 - 本机无法链接 macOS/Windows GUI 二进制：`.app/.zip/.dmg` 与 Windows 完整 zip 由 `scripts/build-macos.sh` / `scripts/build-windows.ps1` 在原生平台构建；Intel Mac 复验执行 `scripts/package-internal.sh --all-arches`（含自动冒烟与 SHA256SUMS）。
+
+
+## 6. 双架构打包脚本校验规则（2026-12-19 修复）
+
+- **按宿主与二进制架构决定是否运行**：`scripts/lib/arch.sh` 用 `file`（macOS 上结合 `lipo -archs`）识别 Mach-O/ELF/PE 与 x86_64/arm64/universal；`scripts/smoke-sidecar.sh` 仅在宿主 OS/架构与二进制格式/架构匹配（Darwin+Mach-O 同架构、universal 含宿主架构；Linux+ELF 同架构）时执行动态运行。
+- **异架构静态校验并标明待实跑**：构建产物在 `build-info.txt` 写入 `version/arch/platform/commit/build_time`；冒烟脚本校验 Info.plist/README、所有二进制格式与架构一致且匹配 expected arch，异架构时只做静态校验，输出 `STATIC PASS`、`PENDING real run on <arch> host` 与 `RESULT runtime=pending ... status=pass`（退出 0）；`--require-run` 时异架构返回非零（供 Apple Silicon/Intel 定向实跑门禁）。
+- **本机运行失败仍报错**：同宿主可运行包若 `--print-resolution` 校验失败或 `egosmoke` 非 0/未输出 `ALL PASS (egosmoke)`，脚本输出 `RESULT runtime=tested ... status=fail` 并以非零退出；静态校验不通过（如 build-info 与二进制架构不一致、混用格式、非可执行文件）无论宿主/异架构均非零退出。
+- **完整校验清单**：`scripts/package-internal.sh` 累积本次实际构建的全部产物（macOS 每个架构的 zip 与 dmg；Linux 各 sidecar staging zip），即使某架构构建或本机冒烟失败也会生成 `dist/SHA256SUMS.txt`（排序、原子写入）与 `dist/VERIFICATION.txt`（host、各 arch `RESULT runtime=tested|pending|none status=pass|fail`），之后才以非零退出；Windows 对应 `SHA256SUMS-windows.txt` 与 `VERIFICATION-windows.txt`。
+- **回归测试**：新增 `scripts/test-package-scripts.sh`（7 项）：架构识别、异架构静态通过+PENDING、`--require-run` 拒绝、build-info/架构不匹配静态失败、同宿主包动态验证通过、同宿主运行时失败非零退出、SHA-256 清单完整性与 args/list 两种生成方式一致。Linux 实测 `ALL PASS (7 script regression checks)`；Linux 打包输出 `VERIFICATION.txt` 中 macos-amd64/arm64、windows-amd64 标为 `runtime=pending`（静态通过），linux-amd64 与安装布局标为 `runtime=tested status=pass`。

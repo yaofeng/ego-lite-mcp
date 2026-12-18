@@ -69,7 +69,12 @@ powershell -ExecutionPolicy Bypass -File scripts\build-windows.ps1
 
 # Linux/CI（无原生 GUI 链接器）：生成侧车暂存 zip + 安装目录解析/冒烟证据
 scripts/package-internal.sh
+
+# 打包/冒烟脚本回归（架构判定、异架构静态校验待实跑、本机运行失败报错、完整清单）
+scripts/test-package-scripts.sh
 ```
+
+打包脚本按宿主与二进制架构决定运行/静态校验：异架构产物做静态校验并明确标记 `PENDING real run`；本机可运行包运行失败会非零退出；`package-internal.sh` 无论单个架构成败都会生成完整 `SHA256SUMS.txt` 与 `VERIFICATION.txt`（Windows 为 `SHA256SUMS-windows.txt` / `VERIFICATION-windows.txt`）。
 
 - 安装目录启动时桌面端自动定位内嵌 `egomcp`（macOS `Contents/Resources/egomcp` / Windows 同目录 `egomcp.exe`）与本机 `ego-browser`（`EGOMCP_EGO_BROWSER_PATH` → 应用目录/PATH → 常见安装位置）；可用 `EgoLiteMCP --print-resolution` 查看结果。
 - 文档：远程接入 `docs/remote-access.md`、客户端 `docs/clients.md`、权限与审计 `docs/permissions-and-audit.md`、工具矩阵 `docs/tool-matrix.md`、故障排查 `docs/troubleshooting.md`、兼容性矩阵 `docs/compatibility-matrix.md`。

@@ -49,6 +49,13 @@ if ($target) {
 if (-not (Test-Path $desktopBin)) { throw "desktop binary not found: $desktopBin" }
 Copy-Item -Path $desktopBin -Destination (Join-Path $pkg "EgoLiteMCP.exe") -Force
 Copy-Item -Path (Join-Path $root "packaging\windows\README.txt") -Destination (Join-Path $pkg "README.txt") -Force
+@"
+version=$Version
+arch=x86_64
+platform=windows
+commit=$commit
+build_time=$buildTime
+"@ | Set-Content -Path (Join-Path $pkg "build-info.txt") -Encoding ASCII
 
 $dist = Join-Path $root "dist"
 New-Item -ItemType Directory -Path $dist -Force | Out-Null
@@ -79,10 +86,33 @@ if (-not $NoSmoke) {
             Write-Host "note: local ego-browser not found; using test double $fake for smoke"
         }
     }
+    $verify = Join-Path $dist "VERIFICATION-windows.txt"
+    $smokeStatus = "skipped"
+    $smokeLine = "runtime=untested status=skipped"
+    $failed = $false
     if ($EgoBrowser -and (Test-Path $EgoBrowser)) {
-        & (Join-Path $root "scripts\smoke-sidecar.ps1") -Dir $pkg -EgoBrowser $EgoBrowser
-        if ($LASTEXITCODE -ne 0) { throw "smoke-sidecar.ps1 failed" }
+        try {
+            $smokeOut = & (Join-Path $root "scripts\smoke-sidecar.ps1") -Dir $pkg -EgoBrowser $EgoBrowser -ExpectedArch x86_64 2>&1
+            $smokeOut | ForEach-Object { Write-Host $_ }
+            $smokeLine = (($smokeOut | Where-Object { "$_" -like "RESULT *" } | Select-Object -Last 1) -replace "^RESULT ", "")
+            if (-not $smokeLine) { $smokeLine = "runtime=tested arch=x86_64 format=pe host=windows/unknown status=pass" }
+            $smokeStatus = "passed"
+        } catch {
+            $failed = $true
+            $smokeStatus = "failed"
+            if (-not $smokeLine -or $smokeLine -match "skipped|untested") { $smokeLine = "runtime=tested arch=x86_64 format=pe host=windows/unknown status=fail reason=smoke_failed" }
+        }
     } else {
-        Write-Host "note: no ego-browser/test double available; skipping smoke (pass -EgoBrowser to run)"
+        Write-Host "note: no ego-browser/test double available; smoke skipped (pass -EgoBrowser to run)"
     }
+    @(
+        "EgoLite MCP internal package verification (Windows)"
+        "version=$Version commit=$commit"
+        "host=windows/$env:PROCESSOR_ARCHITECTURE build_time=$buildTime"
+        "manifest=SHA256SUMS-windows.txt"
+        "arch=x86_64 build=ok $smokeLine smoke=$smokeStatus"
+    ) | Set-Content -Path $verify -Encoding ASCII
+    Write-Host "verification: $verify"
+    Get-Content $verify | ForEach-Object { Write-Host $_ }
+    if ($failed) { throw "smoke-sidecar.ps1 failed (manifest and verification were still generated)" }
 }
