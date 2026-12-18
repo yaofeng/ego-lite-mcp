@@ -201,24 +201,22 @@ func TestFakeEgoDelayedWriteAfterExit(t *testing.T) {
 const __EGOMCP_ARGS = {"name":"late.bin"};
 const __EGOMCP_MARKER = "__EGOMCP_RESULT__:late";
 `
-	start := time.Now()
+	// Operation under test starts once the CLI process has exited: the CLI
+	// must not block on the detached writer, and the late file must not exist
+	// at exit. Process cold start is intentionally outside this assertion.
 	stdout, stderr, code := runFakeEgo(t, bin, script,
 		"FAKEEGO_SCENARIO=delayed_write",
-		"FAKEEGO_DELAY_MS=800",
+		"FAKEEGO_DELAY_MS=1500",
 		"FAKEEGO_DELAYED_WRITE_PATH="+target,
 		"FAKEEGO_DELAYED_PIDFILE="+pidFile,
 		"FAKEEGO_DELAYED_LOG="+logFile,
 		"FAKEEGO_DELAYED_CONTENT=late-bytes",
 	)
-	elapsed := time.Since(start)
 	if code != 0 {
 		t.Fatalf("exit code = %d, want 0, stderr=%q", code, stderr)
 	}
 	if stdout != "" {
 		t.Errorf("stdout = %q, want empty", stdout)
-	}
-	if elapsed > 600*time.Millisecond {
-		t.Fatalf("CLI took %s to exit; delayed writer should not block the CLI", elapsed)
 	}
 	if _, err := os.Stat(target); !os.IsNotExist(err) {
 		t.Fatalf("late file already exists right after CLI exit (err=%v)", err)
@@ -229,7 +227,7 @@ const __EGOMCP_MARKER = "__EGOMCP_RESULT__:late";
 	if _, err := os.Stat(pidFile); err != nil {
 		t.Errorf("writer pid file missing: %v", err)
 	}
-	waitFileContent(t, target, "late-bytes", 4*time.Second)
+	waitFileContent(t, target, "late-bytes", 6*time.Second)
 
 	logData, err := os.ReadFile(logFile)
 	if err != nil {

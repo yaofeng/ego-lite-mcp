@@ -34,3 +34,8 @@ Athena 要求在当前 M0 测试夹具中加入两类场景，并据此约束 Ta
 - **上传**：运行时对不存在文件/目录不报错（缺失变 0 字节、目录按文件处理）、相对路径抛 TypeError，因此服务端必须先做路径边界、普通文件、大小校验并复制到每请求独立暂存目录，再把暂存路径交给运行时，调用后清理。
 - **导航等待**：先 `click` 再 `waitForURL` 并核对 URL（并发 `waitForURL` + `click` 存在超时竞态）。
 - **下载与取消**：`download.cancel()` 不可用；杀 CLI 不会中止浏览器侧传输，迟到写入会在 CLI 退出后继续发生（S2 实测 SIGKILL 后约 5.9s 才完成 `saveAs`）。处理规则：文件先写入每请求独立暂存目录；仅当 CLI 成功**且**请求未被取消/Key 仍获授权时才原子交付到 `download_root`；取消后迟到写入不得交付；审计分别记录“请求取消”与“底层传输结果”（completed / canceled / failed / unknown），底层结果未知时如实记录并安排清理。清理安全时机：等待传输进入终态、临时 `.crdownload` 与 waiter 自动消失/心跳停止后再删除暂存文件；不在传输中手动删除 `waiters/<helper-pid>`。
+## S1 复测修复裁决（2026-12-18，对应报告 `01a2890f`）
+
+- **窗口状态归属**：`AppView` 只持有 `SharedViewModel` 句柄；共享 model 与持久 `AppView` 实体在 `start()` 创建一次，`show_window()` 挂载该持久实体（不新建视图）。所有窗口共享同一份实时状态；事件/状态接线由 `WindowLifecycle::wire_once()` 锁定为整个进程生命周期一次，反复开关窗口不会新增订阅。代价：窗口关闭期间 model 仍持续更新（符合托盘驻留预期）。
+- **Runner 超时语义**：`RunOptions.Timeout` 计时从子进程 launch（`startProcessTree`）成功后开始，不包含进程启动前开销；调用方 `context` 截止/取消语义不变。测试用 `FAKEEGO_READY_FILE` 与自定义 `readyDeadlineContext` 把冷启动等待与被测超时/取消计时分开，保留退出时限（stdin EOF/shutdown 2s、清理 1s/5s）。
+- **测试夹具**：`fakeego` 新增 `FAKEEGO_READY_FILE`、`FAKEEGO_STARTUP_DELAY_MS`（仅测试用）；`scripts/verify-s1.sh` 显式运行 `go test ./testdata/fakeego`（`./...` 不遍历 `testdata`）。

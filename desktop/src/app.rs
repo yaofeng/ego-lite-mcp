@@ -3,10 +3,16 @@
 //!
 //! Behaviour implemented here:
 //! - The window shows live sidecar status (queried over IPC) and the latest
-//!   sidecar events.
+//!   sidecar events. One persistent `AppView` entity, bound to a shared
+//!   `SharedViewModel`, is mounted by the first window and by every window
+//!   reopened from the tray, so both always render the same live state.
 //! - Closing the window keeps the app and sidecar alive (QuitMode::Explicit);
-//!   the tray menu "显示窗口" recreates the window, "退出" stops the sidecar
-//!   (system.shutdown, then force kill after 3s) and quits.
+//!   the tray menu "显示窗口" reopens the window with the same wired view,
+//!   "退出" stops the sidecar (system.shutdown, then force kill after 3s) and
+//!   quits.
+//! - Sidecar event forwarding and status polling are wired exactly once for
+//!   the lifetime of the app (`WindowLifecycle::wire_once`); opening/closing
+//!   windows repeatedly never creates duplicate subscriptions.
 //! - If the GUI process dies, the sidecar notices stdin EOF and exits on its
 //!   own (verified by the Go sidecar tests).
 //! - If the sidecar dies, the next status refresh shows 已停止 with the reason.
@@ -20,7 +26,7 @@ use gpui::{
     WindowBounds, WindowHandle, WindowOptions, div, prelude::*, px, rgb, size,
 };
 use gpui_platform::application;
-use serde_json::{Value, json};
+use serde_json::json;
 use tray_icon::TrayIcon;
 use tray_icon::menu::{Menu, MenuEvent, MenuItem as TrayMenuItem, PredefinedMenuItem};
 use tray_icon::TrayIconBuilder;
@@ -28,23 +34,32 @@ use tray_icon::TrayIconBuilder;
 use crate::ipc::Event;
 use crate::sidecar::{Sidecar, SidecarConfig, SidecarError, SidecarState};
 use crate::tray_protocol::{MENU_ID_QUIT, MENU_ID_SHOW, TrayCommand, parse_menu_id};
+use crate::ui_model::{SharedViewModel, WindowLifecycle};
 
 const STATUS_REFRESH_INTERVAL: Duration = Duration::from_millis(1500);
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
 
 struct AppState {
     sidecar: Arc<Sidecar>,
+    view: Entity<AppView>,
 }
 impl Global for AppState {}
 
 struct WindowRegistry {
     handle: Option<WindowHandle<AppView>>,
+    lifecycle: WindowLifecycle,
 }
 impl Global for WindowRegistry {}
 
+impl WindowRegistry {
+    fn record_closed(&mut self) {
+        self.handle = None;
+        self.lifecycle.on_window_closed();
+    }
+}
+
 struct TrayHolder {
     tray: Option<TrayIcon>,
-    line: String,
 }
 impl Global for TrayHolder {}
 
@@ -54,78 +69,22 @@ struct QuitState {
 impl Global for QuitState {}
 
 struct AppView {
-    sidecar_line: SharedString,
-    status_line: SharedString,
-    tray_line: SharedString,
-    events: Vec<SharedString>,
+    model: SharedViewModel,
 }
 
 impl AppView {
-    fn new(tray_line: String) -> Self {
-        Self {
-            sidecar_line: "sidecar: 启动中…".into(),
-            status_line: "正在通过 IPC 查询 sidecar 状态…".into(),
-            tray_line: tray_line.into(),
-            events: Vec::new(),
-        }
-    }
-
-    fn show_status(&mut self, state: SidecarState, result: Result<Value, SidecarError>) {
-        match state {
-            SidecarState::Running => {
-                self.sidecar_line = "sidecar: 运行中".into();
-                match result {
-                    Ok(status) => {
-                        let version = status
-                            .get("version")
-                            .and_then(Value::as_str)
-                            .unwrap_or("?");
-                        let pid = status.get("pid").and_then(Value::as_u64).unwrap_or(0);
-                        let active = status
-                            .get("active_children")
-                            .and_then(Value::as_u64)
-                            .unwrap_or(0);
-                        let ego = status
-                            .get("ego_browser_path")
-                            .and_then(Value::as_str)
-                            .unwrap_or("(未配置)");
-                        self.status_line = format!(
-                            "版本 {version} · pid {pid} · 活跃子进程 {active} · ego-browser: {ego}"
-                        )
-                        .into();
-                    }
-                    Err(err) => {
-                        self.status_line = format!("状态查询失败: {err}").into();
-                    }
-                }
-            }
-            SidecarState::Stopped { reason } => {
-                self.sidecar_line = format!("sidecar: 已停止（{reason}）").into();
-                self.status_line = "sidecar 已退出；请退出并重新启动应用。".into();
-            }
-        }
-    }
-
-    fn push_event(&mut self, event: &Event) {
-        let data = event
-            .data
-            .as_ref()
-            .map(|value| value.to_string())
-            .unwrap_or_default();
-        self.events
-            .push(format!("#{} {} {}", event.seq, event.event, data).into());
-        if self.events.len() > 8 {
-            self.events.remove(0);
-        }
+    fn new(model: SharedViewModel) -> Self {
+        Self { model }
     }
 }
 
 impl Render for AppView {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        let events_text: SharedString = if self.events.is_empty() {
+        let snap = self.model.snapshot();
+        let events_text: SharedString = if snap.events.is_empty() {
             "（暂无）".into()
         } else {
-            self.events.join("\n").into()
+            snap.events.join("\n").into()
         };
         div()
             .flex()
@@ -158,14 +117,14 @@ impl Render for AppView {
                     .child(
                         div()
                             .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child(self.sidecar_line.clone()),
+                            .child(snap.sidecar_line),
                     )
-                    .child(div().mt_1().child(self.status_line.clone()))
+                    .child(div().mt_1().child(snap.status_line))
                     .child(
                         div()
                             .mt_1()
                             .text_color(rgb(0x57606a))
-                            .child(self.tray_line.clone()),
+                            .child(snap.tray_line),
                     ),
             )
             .child(
@@ -216,19 +175,24 @@ fn start(cx: &mut App) -> Result<(), String> {
         }
     };
 
-    let view = cx.new(|_| AppView::new(tray_line.clone()));
+    // Single shared model + single persistent view entity for the app's
+    // lifetime. Windows mount this entity; updates mutate the shared model and
+    // notify the entity, so first open and tray reopen show identical state.
+    let model = SharedViewModel::new(tray_line);
+    let view = cx.new(|_| AppView::new(model.clone()));
     cx.set_global(AppState {
         sidecar: sidecar.clone(),
+        view: view.clone(),
     });
-    cx.set_global(WindowRegistry { handle: None });
-    cx.set_global(TrayHolder {
-        tray,
-        line: tray_line,
+    cx.set_global(WindowRegistry {
+        handle: None,
+        lifecycle: WindowLifecycle::new(),
     });
+    cx.set_global(TrayHolder { tray });
     cx.set_global(QuitState { quitting: false });
 
     cx.on_window_closed(|cx, _window_id| {
-        cx.global_mut::<WindowRegistry>().handle = None;
+        cx.global_mut::<WindowRegistry>().record_closed();
     })
     .detach();
 
@@ -243,8 +207,13 @@ fn start(cx: &mut App) -> Result<(), String> {
     })
     .detach();
 
-    wire_events(cx, sidecar.clone(), view.clone());
-    wire_status_loop(cx, sidecar.clone(), view);
+    // Wire sidecar events + status polling exactly once. Reopening windows
+    // must never claim another wiring slot (regression: no duplicate
+    // subscriptions after repeated open/close).
+    if cx.global_mut::<WindowRegistry>().lifecycle.wire_once() {
+        wire_events(cx, sidecar.clone(), model.clone(), view.clone());
+        wire_status_loop(cx, sidecar.clone(), model, view);
+    }
     show_window(cx);
     Ok(())
 }
@@ -325,7 +294,12 @@ fn build_tray_icon() -> Result<tray_icon::Icon, String> {
     tray_icon::Icon::from_rgba(rgba, SIZE, SIZE).map_err(|e| format!("icon: {e:?}"))
 }
 
-fn wire_events(cx: &mut App, sidecar: Arc<Sidecar>, view: Entity<AppView>) {
+fn wire_events(
+    cx: &mut App,
+    sidecar: Arc<Sidecar>,
+    model: SharedViewModel,
+    view: Entity<AppView>,
+) {
     let Some(event_rx) = sidecar.take_events() else {
         return;
     };
@@ -340,17 +314,20 @@ fn wire_events(cx: &mut App, sidecar: Arc<Sidecar>, view: Entity<AppView>) {
     cx.spawn(async move |async_cx| {
         while let Ok(event) = rx.recv().await {
             async_cx.update(|cx| {
-                view.update(cx, |view, cx| {
-                    view.push_event(&event);
-                    cx.notify();
-                });
+                model.push_event(&event);
+                view.update(cx, |_view, cx| cx.notify());
             });
         }
     })
     .detach();
 }
 
-fn wire_status_loop(cx: &mut App, sidecar: Arc<Sidecar>, view: Entity<AppView>) {
+fn wire_status_loop(
+    cx: &mut App,
+    sidecar: Arc<Sidecar>,
+    model: SharedViewModel,
+    view: Entity<AppView>,
+) {
     cx.spawn(async move |async_cx| {
         loop {
             let state_before = sidecar.state();
@@ -365,10 +342,8 @@ fn wire_status_loop(cx: &mut App, sidecar: Arc<Sidecar>, view: Entity<AppView>) 
             };
             let state_after = sidecar.state();
             async_cx.update(|cx| {
-                view.update(cx, |view, cx| {
-                    view.show_status(state_after, result);
-                    cx.notify();
-                });
+                model.show_status(state_after, result);
+                view.update(cx, |_view, cx| cx.notify());
             });
             async_cx
                 .background_executor()
@@ -393,6 +368,11 @@ fn show_window(cx: &mut App) {
         }
     }
 
+    // Mount the single persistent AppView entity created and wired in
+    // `start()`. Never construct a fresh, unwired AppView here: doing so was
+    // the S1 defect where the window stayed on the initial placeholder state.
+    let view = cx.global::<AppState>().view.clone();
+    cx.global_mut::<WindowRegistry>().lifecycle.on_window_opened();
     let bounds = Bounds::centered(None, size(px(760.0), px(460.0)), cx);
     let opening = cx.open_window(
         WindowOptions {
@@ -403,16 +383,16 @@ fn show_window(cx: &mut App) {
             }),
             ..Default::default()
         },
-        |_window, cx| {
-            let tray_line = cx.global::<TrayHolder>().line.clone();
-            cx.new(|_| AppView::new(tray_line))
-        },
+        move |_window, _cx| view,
     );
     cx.spawn(async move |async_cx| match opening.await {
         Ok(handle) => async_cx.update(|cx| {
             cx.global_mut::<WindowRegistry>().handle = Some(handle);
         }),
-        Err(err) => eprintln!("ego-lite-mcp-desktop: failed to open window: {err:#}"),
+        Err(err) => {
+            eprintln!("ego-lite-mcp-desktop: failed to open window: {err:#}");
+            async_cx.update(|cx| cx.global_mut::<WindowRegistry>().record_closed());
+        }
     })
     .detach();
     cx.activate(true);
@@ -422,6 +402,7 @@ fn begin_quit(cx: &mut App) {
     if cx.global_mut::<QuitState>().quitting {
         return;
     }
+    cx.global_mut::<QuitState>().quitting = true;
     let sidecar = cx.global::<AppState>().sidecar.clone();
     let (done_tx, done_rx) = async_channel::bounded::<()>(1);
     std::thread::spawn(move || {

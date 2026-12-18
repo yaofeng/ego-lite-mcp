@@ -17,6 +17,14 @@ import (
 	"time"
 )
 
+const (
+	// coldStartWait bounds waits for a freshly built fakeego child to start
+	// and reach its ready point. It is intentionally generous: it absorbs
+	// cold start and parallel `go test ./...` load and is NOT an assertion
+	// about operation latency.
+	coldStartWait = 30 * time.Second
+)
+
 const probeScript = `const __EGOMCP_OP = "probe";
 const __EGOMCP_ARGS = {"k":"v"};
 const __EGOMCP_MARKER = "__EGOMCP_RESULT__:runner";
@@ -92,6 +100,69 @@ func pidFromStderr(t *testing.T, stderr []byte) int {
 	return pid
 }
 
+// readyDeadlineContext has no deadline until readyFile exists. Once readyFile
+// appears (child cold start finished), it waits opTimeout and then reports
+// context.DeadlineExceeded and closes Done. Tests use it to keep cold-start
+// waiting out of the timeout under test.
+type readyDeadlineContext struct {
+	done    chan struct{}
+	mu      sync.Mutex
+	err     error
+	readyAt time.Time
+	ready   bool
+}
+
+func newReadyDeadlineContext(readyFile string, opTimeout time.Duration) *readyDeadlineContext {
+	c := &readyDeadlineContext{done: make(chan struct{})}
+	go func() {
+		deadline := time.Now().Add(coldStartWait)
+		for {
+			if _, err := os.Stat(readyFile); err == nil {
+				break
+			}
+			if time.Now().After(deadline) {
+				c.finish(errors.New("fakeego did not reach ready state within cold-start wait"))
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		c.mu.Lock()
+		c.readyAt = time.Now()
+		c.ready = true
+		c.mu.Unlock()
+		time.Sleep(opTimeout)
+		c.finish(context.DeadlineExceeded)
+	}()
+	return c
+}
+
+func (c *readyDeadlineContext) finish(err error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.err == nil {
+		c.err = err
+		close(c.done)
+	}
+}
+
+func (c *readyDeadlineContext) Done() <-chan struct{} { return c.done }
+
+func (c *readyDeadlineContext) Err() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.err
+}
+
+func (c *readyDeadlineContext) Deadline() (time.Time, bool) { return time.Time{}, false }
+
+func (c *readyDeadlineContext) Value(any) any { return nil }
+
+func (c *readyDeadlineContext) ReadyAt() (time.Time, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.readyAt, c.ready
+}
+
 func TestExecRunnerSuccess(t *testing.T) {
 	bin := buildFakeEgo(t)
 	r := NewExecRunner(bin)
@@ -163,25 +234,40 @@ func TestExecRunnerMissingBinary(t *testing.T) {
 func TestExecRunnerTimeoutKillsTree(t *testing.T) {
 	bin := buildFakeEgo(t)
 	r := NewExecRunner(bin)
-	pidFile := filepath.Join(t.TempDir(), "grandchild.pid")
-	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
-	defer cancel()
-	start := time.Now()
+	dir := t.TempDir()
+	pidFile := filepath.Join(dir, "grandchild.pid")
+	readyFile := filepath.Join(dir, "ready")
+	const opTimeout = 500 * time.Millisecond
+	// Cold start (process launch, script read, grandchild spawn) is waited on
+	// separately: the 500ms deadline under test is armed only after fakeego
+	// reports ready via FAKEEGO_READY_FILE. The 800ms startup delay is longer
+	// than the timeout itself, proving cold start is not counted into it.
+	ctx := newReadyDeadlineContext(readyFile, opTimeout)
 	res, err := r.Run(ctx, probeScript, RunOptions{
-		Env: []string{"FAKEEGO_SCENARIO=hang", "FAKEEGO_HANG_MS=60000", "FAKEEGO_GRANDCHILD_PIDFILE=" + pidFile},
+		Env: []string{
+			"FAKEEGO_SCENARIO=hang",
+			"FAKEEGO_HANG_MS=60000",
+			"FAKEEGO_GRANDCHILD_PIDFILE=" + pidFile,
+			"FAKEEGO_READY_FILE=" + readyFile,
+			"FAKEEGO_STARTUP_DELAY_MS=800",
+		},
 	})
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
-	elapsed := time.Since(start)
-	if !res.TimedOut || res.Canceled {
-		t.Errorf("TimedOut=%v Canceled=%v, want TimedOut=true Canceled=false", res.TimedOut, res.Canceled)
+	readyAt, ready := ctx.ReadyAt()
+	if !ready {
+		t.Fatalf("fakeego never reached ready state; ctxErr=%v result=%+v", ctx.Err(), res)
 	}
-	if elapsed > 5*time.Second {
-		t.Errorf("timeout took too long: %s", elapsed)
+	opElapsed := time.Since(readyAt)
+	if !res.TimedOut || res.Canceled {
+		t.Errorf("TimedOut=%v Canceled=%v (ctxErr=%v), want TimedOut=true Canceled=false", res.TimedOut, res.Canceled, ctx.Err())
+	}
+	if opElapsed > 5*time.Second {
+		t.Errorf("timeout teardown took %s after ready, want <= 5s", opElapsed)
 	}
 	fakePID := pidFromStderr(t, res.Stderr)
-	grandPID := waitFileInt(t, pidFile, 2*time.Second)
+	grandPID := waitFileInt(t, pidFile, time.Second)
 	waitProcessGone(t, fakePID, time.Second)
 	waitProcessGone(t, grandPID, time.Second)
 }
@@ -189,19 +275,67 @@ func TestExecRunnerTimeoutKillsTree(t *testing.T) {
 func TestExecRunnerOptionTimeoutKillsTree(t *testing.T) {
 	bin := buildFakeEgo(t)
 	r := NewExecRunner(bin)
-	pidFile := filepath.Join(t.TempDir(), "grandchild.pid")
-	res, err := r.Run(context.Background(), probeScript, RunOptions{
-		Timeout: 500 * time.Millisecond,
-		Env:     []string{"FAKEEGO_SCENARIO=hang", "FAKEEGO_HANG_MS=60000", "FAKEEGO_GRANDCHILD_PIDFILE=" + pidFile},
-	})
-	if err != nil {
-		t.Fatalf("Run: %v", err)
+	dir := t.TempDir()
+	pidFile := filepath.Join(dir, "grandchild.pid")
+	readyFile := filepath.Join(dir, "ready")
+	const opTimeout = 1500 * time.Millisecond
+	type outcome struct {
+		res RunResult
+		err error
 	}
-	if !res.TimedOut {
-		t.Errorf("TimedOut = false, want true; result=%+v", res)
+	ch := make(chan outcome, 1)
+	go func() {
+		res, err := r.Run(context.Background(), probeScript, RunOptions{
+			Timeout: opTimeout,
+			Env: []string{
+				"FAKEEGO_SCENARIO=hang",
+				"FAKEEGO_HANG_MS=60000",
+				"FAKEEGO_GRANDCHILD_PIDFILE=" + pidFile,
+				"FAKEEGO_READY_FILE=" + readyFile,
+			},
+		})
+		ch <- outcome{res, err}
+	}()
+
+	// Cold-start wait, separate from the timeout under test. If Run returns
+	// first, the timeout preempted child startup and the failure says so
+	// explicitly instead of surfacing as an empty stderr.
+	var readyAt time.Time
+	readyDeadline := time.Now().Add(coldStartWait)
+	for readyAt.IsZero() {
+		if _, err := os.Stat(readyFile); err == nil {
+			readyAt = time.Now()
+			break
+		}
+		select {
+		case out := <-ch:
+			t.Fatalf("Run returned before fakeego became ready (timed_out=%v canceled=%v): timeout %s fired during cold start",
+				out.res.TimedOut, out.res.Canceled, opTimeout)
+		default:
+		}
+		if time.Now().After(readyDeadline) {
+			t.Fatalf("fakeego ready file %s did not appear within cold-start wait %s", readyFile, coldStartWait)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
-	fakePID := pidFromStderr(t, res.Stderr)
-	grandPID := waitFileInt(t, pidFile, 2*time.Second)
+
+	var out outcome
+	select {
+	case out = <-ch:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run did not return within 5s after fakeego became ready")
+	}
+	if out.err != nil {
+		t.Fatalf("Run: %v", out.err)
+	}
+	if !out.res.TimedOut || out.res.Canceled {
+		t.Errorf("TimedOut=%v Canceled=%v, want TimedOut=true Canceled=false; result=%+v", out.res.TimedOut, out.res.Canceled, out.res)
+	}
+	if elapsed := time.Since(readyAt); elapsed > 5*time.Second {
+		t.Errorf("timeout teardown took %s after ready, want <= 5s", elapsed)
+	}
+	fakePID := pidFromStderr(t, out.res.Stderr)
+	grandPID := waitFileInt(t, pidFile, time.Second)
 	waitProcessGone(t, fakePID, time.Second)
 	waitProcessGone(t, grandPID, time.Second)
 }
@@ -224,7 +358,7 @@ func TestExecRunnerCancelKillsTree(t *testing.T) {
 		})
 		ch <- outcome{res, err}
 	}()
-	grandPID := waitFileInt(t, pidFile, 3*time.Second)
+	grandPID := waitFileInt(t, pidFile, coldStartWait)
 	cancel()
 	select {
 	case out := <-ch:
@@ -258,7 +392,7 @@ func TestExecRunnerKillAll(t *testing.T) {
 		})
 		ch <- outcome{res, err}
 	}()
-	grandPID := waitFileInt(t, pidFile, 3*time.Second)
+	grandPID := waitFileInt(t, pidFile, coldStartWait)
 	r.KillAll()
 	select {
 	case out := <-ch:
@@ -286,7 +420,7 @@ func TestExecRunnerConcurrentFour(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			res, err := r.Run(context.Background(), probeScript, RunOptions{
-				Timeout: 5 * time.Second,
+				Timeout: coldStartWait,
 				Env:     []string{"FAKEEGO_SCENARIO=ok"},
 			})
 			if err != nil {
@@ -312,7 +446,9 @@ func TestExecRunnerDelayedWriteSurvivesProcessTreeKill(t *testing.T) {
 	target := filepath.Join(dir, "staging", "late.bin")
 	pidFile := filepath.Join(dir, "writer.pid")
 	res, err := r.Run(context.Background(), probeScript, RunOptions{
-		Timeout: 3 * time.Second,
+		// Safety bound only; delayed_write exits promptly and the delayed
+		// write timing is handled below after Run returns.
+		Timeout: coldStartWait,
 		Env: []string{
 			"FAKEEGO_SCENARIO=delayed_write",
 			"FAKEEGO_DELAY_MS=600",
@@ -330,7 +466,7 @@ func TestExecRunnerDelayedWriteSurvivesProcessTreeKill(t *testing.T) {
 	if _, err := os.Stat(target); !os.IsNotExist(err) {
 		t.Fatalf("late file must not exist immediately after CLI exit (err=%v)", err)
 	}
-	writerPID := waitFileInt(t, pidFile, 2*time.Second)
+	writerPID := waitFileInt(t, pidFile, coldStartWait)
 	// The runner killed the CLI's process group in Close(); the detached
 	// writer must still complete its late write (the hazard the download
 	// staging/atomic-delivery flow has to defend against).

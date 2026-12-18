@@ -28,8 +28,9 @@ if command -v "$GO" >/dev/null 2>&1; then
   CGO_ENABLED=0 "$GO" build -trimpath -o bin/fakeego ./testdata/fakeego
 
   echo
-  echo "== go test ./... =="
+  echo "== go test ./... (plus testdata/fakeego, which ./... skips) =="
   "$GO" test ./...
+  "$GO" test ./testdata/fakeego
 else
   echo "go toolchain not found: skipping Go build/tests (install Go >= 1.26 for the full run)"
   if [ ! -x bin/egomcp ] || [ ! -x bin/fakeego ]; then

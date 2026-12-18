@@ -81,11 +81,6 @@ func (r *ExecRunner) Run(ctx context.Context, script string, opts RunOptions) (R
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if opts.Timeout > 0 {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, opts.Timeout)
-		defer cancel()
-	}
 	if err := ctx.Err(); err != nil {
 		markContextOutcome(&res, err)
 		return res, nil
@@ -117,6 +112,15 @@ func (r *ExecRunner) Run(ctx context.Context, script string, opts RunOptions) (R
 	defer r.untrack(proc)
 
 	start := time.Now()
+	// opts.Timeout bounds the execution phase after the child has launched;
+	// process launch/cold start is outside this timer. Caller context
+	// cancellation still applies end-to-end.
+	var timeoutCh <-chan time.Time
+	if opts.Timeout > 0 {
+		timer := time.NewTimer(opts.Timeout)
+		defer timer.Stop()
+		timeoutCh = timer.C
+	}
 	done := make(chan error, 1)
 	go func() { done <- cmd.Wait() }()
 
@@ -130,6 +134,14 @@ func (r *ExecRunner) Run(ctx context.Context, script string, opts RunOptions) (R
 		proc.Kill()
 		waitErr = <-done
 		markContextOutcome(&res, ctx.Err())
+	case <-timeoutCh:
+		proc.Kill()
+		waitErr = <-done
+		if err := ctx.Err(); err != nil {
+			markContextOutcome(&res, err)
+		} else {
+			res.TimedOut = true
+		}
 	}
 	// Reap any grandchildren still alive in the process tree.
 	proc.Close()

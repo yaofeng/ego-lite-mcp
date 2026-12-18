@@ -80,13 +80,14 @@ Rust（本环境 `rustc 1.100.1` / `cargo 1.100.1`，由 `static.rust-lang.org` 
 ./scripts/verify-s1.sh
 # 等价于：
 go test ./...
+go test ./testdata/fakeego   # Go ./... skips directories named testdata
 cargo test --manifest-path desktop/Cargo.toml
 ```
 
 | 验证项 | 结果 | 证据摘要 |
 | --- | --- | --- |
-| `go test ./...` | **PASS** | `cmd/egomcp`（IPC 往返/状态、shutdown 杀进程树、stdin EOF 2s 内退出并杀进程树、cancel_children、probe 超时、pause/exit1/ok 场景、缺 ego 路径报错）；`cmd/testpage`（三个页面与必需元素、404、缺失目录）；`internal/buildinfo`；`internal/ego`（成功、exit1、pause+exit0 检测、超时杀树、取消杀树、KillAll、4 并发、**delayed_write 独立 writer 在进程组清理后仍完成迟到写入**）；`internal/ipc`；`testdata/fakeego`（输出通道/退出码/暂停/`delayed_write`/`node_reuse` 跨调用编号复用与按需域启用） |
-| `cargo test --manifest-path desktop/Cargo.toml` | **PASS** | 13 passed：IPC 解析/编码 7、托盘菜单映射 2、sidecar 进程管理 4（请求/响应/事件/错误、退出检测、请求超时、顽固 sidecar 强制终止） |
+| `go test ./...` + `go test ./testdata/fakeego` | **PASS** | `cmd/egomcp`（IPC 往返/状态、shutdown 杀进程树、stdin EOF 2s 内退出并杀进程树、cancel_children、probe 超时、pause/exit1/ok 场景、缺 ego 路径报错）；`cmd/testpage`（三个页面与必需元素、404、缺失目录）；`internal/buildinfo`；`internal/ego`（成功、exit1、pause+exit0 检测、超时杀树、取消杀树、KillAll、4 并发、**delayed_write 独立 writer 在进程组清理后仍完成迟到写入**）；`internal/ipc`；`testdata/fakeego`（输出通道/退出码/暂停/`delayed_write`/`node_reuse` 跨调用编号复用与按需域启用） |
+| `cargo test --manifest-path desktop/Cargo.toml` | **PASS** | 18 passed：IPC 解析/编码 7、托盘菜单映射 2、sidecar 进程管理 4（请求/响应/事件/错误、退出检测、请求超时、顽固 sidecar 强制终止）、`ui_model` 回归 5（窗口共享状态/事件保留/活跃子进程 0→1→0/反复开关不重复接线/停止态） |
 | `go vet ./...` | PASS | — |
 | Go 交叉编译（`CGO_ENABLED=0`） | **PASS** | `darwin/amd64`、`darwin/arm64`、`windows/amd64` 的 `cmd/...` 全部编译通过（含 Windows Job Object 代码） |
 | macOS 目标 Rust 类型检查 | **PASS** | `MACOSX_DEPLOYMENT_TARGET=13.0 cargo check --target x86_64-apple-darwin` 与 `--target aarch64-apple-darwin` 均 0 错误 0 警告（见下方限制） |
@@ -156,3 +157,61 @@ otool -l desktop/target/release/ego-lite-mcp-desktop | grep -A3 LC_BUILD_VERSION
 - 手工清单第 1–6 项逐项结果 + 窗口与托盘菜单截图。
 - `MACOSX_DEPLOYMENT_TARGET` 各候选值构建结果与 `LC_BUILD_VERSION` 输出。
 - 任何失败项的完整 stderr/日志与复现命令。
+
+## 6. Intel Mac 复测问题修复（2026-12-18，对应报告 `01a2890f`）
+
+### 6.1 S1 窗口刷新缺陷修复
+
+- **根因**：旧实现 `start()` 创建并接线了一个 `AppView`（`wire_events`/`wire_status_loop` 都更新它），但 `show_window()` 每次都用 `cx.new(|_| AppView::new(...))` 新建一个**未接线**的视图挂到窗口上；因此窗口永久停在初始占位态，托盘重开也会再建一个未接线视图。
+- **修复**（`desktop/src/app.rs`）：
+  - 提取平台无关的 `desktop/src/ui_model.rs`：`SharedViewModel`（`Rc<RefCell<ViewModel>>`，持 `sidecar_line`/`status_line`/`tray_line`/`events`）与 `WindowLifecycle`（`wire_once()` 保证事件转发与状态轮询整个进程生命周期只接线一次；记录窗口开/关次数）。
+  - `start()` 只创建**一个** `SharedViewModel` 和**一个**持久 `AppView` 实体（绑定该 model），把 view 存入 `AppState`；事件与状态任务更新共享 model 并 `view.update(... cx.notify())`。
+  - `show_window()` 通过 `AppState.view.clone()` 挂载同一个持久视图，不再新建视图；首次打开与托盘“显示窗口”重开渲染同一份实时状态。关闭窗口时仅 `WindowRegistry.record_closed()` 清空 handle 并通知 `WindowLifecycle`；model 仍持续接收事件/状态，重开后立即可见。
+  - `begin_quit` 保持原有 3s `shutdown` 宽限与退出流程。
+- **回归测试**（`desktop/src/ui_model.rs`，Linux/macOS 均可运行）：
+  - `first_open_and_tray_reopen_show_same_live_state`：首次与重开视图绑定同一共享 model，更新后快照一致且含实时版本/pid/活跃子进程/事件。
+  - `events_are_retained_while_window_closed_and_across_reopen`：窗口关闭期间到达的事件保留到重开，并验证上限 8 条保留最新。
+  - `active_children_count_tracks_zero_one_zero`：状态 0→1→0 更新后 `活跃子进程 0/1/0` 与“运行中”正确。
+  - `repeated_window_open_close_never_rewires`：`wire_once()` 仅首次成功；10 次开关循环后 `wire_calls=1`，事件仍保留。
+  - `stopped_sidecar_state_shows_reason`：sidecar 退出后显示已停止与原因。
+- **真机复测点**：S1 手工清单第 2、5 项——首次启动窗口应显示 `sidecar: 运行中`、版本/pid/活跃子进程/ego-browser 路径及 `#1 service.started`；关窗再用托盘“显示窗口”后窗口显示同一份实时状态（可注入 `system.probe_child` 观察 `活跃子进程 0→1→0` 变化）；截图应不再与初始占位态相同。
+
+### 6.2 Go 测试时序修复（冷启动等待 vs 被测操作计时）
+
+- **原则**：冷启动/进程启动/首次事件/子进程 ready 等准备阶段使用独立的宽松预算（`coldStartWait = 30s`，不作为延迟断言）；被测操作（500ms 超时、取消/超时后清理、退出时限）单独计时。**退出时限保持不变**：sidecar 在 stdin EOF / shutdown 后 2s 内退出（`exitDeadline = 2s`）的断言原样保留；超时/取消后进程清理上限仍为 1s/5s。
+- **`internal/ego/runner.go`**：`RunOptions.Timeout` 的计时器改为在子进程 launch（`startProcessTree`）成功后才启动；调用方 `context` 取消/截止语义不变。
+- **`internal/ego/runner_test.go`**：
+  - 新增 `FAKEEGO_READY_FILE`（hang 场景派生孙进程并写完 pid 文件后落盘）与 `readyDeadlineContext`：`TestExecRunnerTimeoutKillsTree` 在 ready 之前不设 500ms 截止，ready 后才开始计时；测试注入 `FAKEEGO_STARTUP_DELAY_MS=800`（大于被测 500ms 超时）证明冷启动不再被计入超时，随后仍断言 5s 内完成清理与进程树消失。
+  - `TestExecRunnerOptionTimeoutKillsTree`：1.5s 超时 + 独立冷启动等待（若 Run 在 ready 前返回则给出明确诊断），ready 后计时清理；`Cancel`/`KillAll`/`DelayedWrite`/`ConcurrentFour` 的准备等待改用 `coldStartWait`，退出/清理时限不变。
+- **`cmd/egomcp/main_test.go`**：`waitStarted(t)` 以 `coldStartWait` 等待 `service.started`（修复 2s 冷启动偶发失败）；`waitPidFile`/`waitActiveChildCount(1)` 等准备等待使用 `coldStartWait`；普通 IPC 请求使用 `requestWait=10s`；`TestStdinEOFExitsWithin2sAndKillsChildren` 仍在 `Close` 前启动计时并断言 ≤ `exitDeadline`（2s）；`TestProbeTimeoutKillsTree` 等待 `FAKEEGO_READY_FILE`（注入 800ms 慢启动 + 2000ms probe 超时），ready 后才断言超时清理时长 ≤5s，并保持子进程/孙进程 1s 内消失、`waitActiveChildCount(0, exitDeadline)`。
+- **`testdata/fakeego`**：新增 `FAKEEGO_READY_FILE`、`FAKEEGO_STARTUP_DELAY_MS`（详见 `testdata/fakeego/README.md`）；`TestFakeEgoDelayedWriteAfterExit` 移除包含冷启动的总耗时断言，改为断言“CLI 退出时迟到文件尚不存在、随后延迟写入出现”。
+- **`scripts/verify-s1.sh`**：显式追加 `go test ./testdata/fakeego`（Go `./...` 会跳过 `testdata` 目录，之前未被 `./...` 覆盖）。
+
+### 6.3 本环境重复测试结果（Linux x86_64，Go 1.26.0 / Rust 1.100.1）
+
+| 命令 | 结果 |
+| --- | --- |
+| `go test -count=1 ./...` + `go test -count=1 ./testdata/fakeego` | **PASS**（全部包；`internal/ego` 约 6.2s，`cmd/egomcp` 约 2.8s，fakeego 约 3.0s） |
+| `go test -count=5 ./...`（并行包） | **PASS**（`cmd/egomcp` 11.7s、`internal/ego` 30.1s；无失败） |
+| `go test -count=5 ./testdata/fakeego` | **PASS**（14.8s） |
+| `GOMAXPROCS=2 go test -count=4 ./... ./testdata/fakeego` | **PASS**（`cmd/egomcp` 9.6s、`internal/ego` 24.2s、fakeego 11.9s） |
+| `cargo test --manifest-path desktop/Cargo.toml` 连续 5 次 | **PASS**，每次 18 passed / 0 failed |
+| `cargo check --target x86_64-apple-darwin` 与 `aarch64-apple-darwin`（`MACOSX_DEPLOYMENT_TARGET=13.0`，类型检查桩同上） | **PASS**，0 错误 0 警告 |
+| Go 交叉编译 `darwin/amd64`、`darwin/arm64`、`windows/amd64`（`cmd/...` + `testdata/fakeego`，`CGO_ENABLED=0`） | **PASS** |
+
+> 以上仍为 Linux 环境验证；`app.rs` 仅通过 macOS 目标类型检查，窗口/托盘真实行为待 Intel Mac 复测确认。
+
+### 6.4 Intel Mac 复测步骤（修复版）
+
+```bash
+git pull   # 修复提交（见验收评论中的 commit）
+./scripts/verify-s1.sh
+# 重点复测 S1 手工清单第 2、5 项：
+#  - 首次打开窗口 2s 内显示 sidecar: 运行中、版本/pid/活跃子进程/ego-browser、#1 service.started
+#  - 托盘注入活动 fakeego 子进程后，活跃子进程显示 0→1→0
+#  - 关闭窗口→托盘“显示窗口”：新窗口立即显示与首次一致的实时状态与已保留事件；截图不再等于初始占位态
+#  - 反复关窗/重开多次：事件不重复、无重复订阅（状态请求频率不翻倍）
+#  - 托盘“退出”仍为 2s 级退出且无残留 sidecar/fakeego
+go test -count=5 ./... && go test -count=5 ./testdata/fakeego
+cargo test --manifest-path desktop/Cargo.toml
+```

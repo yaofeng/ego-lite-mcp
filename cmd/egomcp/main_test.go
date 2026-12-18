@@ -21,6 +21,26 @@ import (
 	"github.com/yaofeng/ego-lite-mcp/internal/ipc"
 )
 
+const (
+	// coldStartWait bounds setup/startup waits (process spawn, first IPC
+	// event, fakeego ready, child tracking). Generous on purpose: it absorbs
+	// cold start and parallel `go test ./...` load and is NOT an assertion
+	// about operation latency.
+	coldStartWait = 30 * time.Second
+	// exitDeadline preserves the acceptance limit for sidecar exit after
+	// stdin EOF / shutdown (2s).
+	exitDeadline = 2 * time.Second
+	// requestWait bounds ordinary IPC request/response calls that are not
+	// operations under test.
+	requestWait = 10 * time.Second
+	// inFlightRequestWait keeps background request goroutines from leaking
+	// while the test waits on setup or exit conditions.
+	inFlightRequestWait = time.Minute
+	// probeScenarioTimeoutMS is a generous scenario timeout for ok/pause/exit1
+	// probes; it is not testing timeout behavior.
+	probeScenarioTimeoutMS = 30000
+)
+
 var (
 	egomcpBin  string
 	fakeegoBin string
@@ -213,6 +233,16 @@ func (p *sidecarProc) waitEvent(name string, timeout time.Duration) (ipc.Event, 
 	return ipc.Event{}, false
 }
 
+// waitStarted waits for the sidecar's first event with the cold-start budget.
+func (p *sidecarProc) waitStarted(t *testing.T) ipc.Event {
+	t.Helper()
+	ev, ok := p.waitEvent("service.started", coldStartWait)
+	if !ok {
+		t.Fatalf("missing service.started event within cold-start wait %s; stderr=%s", coldStartWait, p.stderr.String())
+	}
+	return ev
+}
+
 func (p *sidecarProc) waitExit(timeout time.Duration) (int, bool) {
 	select {
 	case <-p.done:
@@ -257,7 +287,7 @@ func waitPidFile(t *testing.T, path string, timeout time.Duration) int {
 
 func activeChildPIDs(t *testing.T, p *sidecarProc) []int {
 	t.Helper()
-	resp := p.request("system.status", nil, 2*time.Second)
+	resp := p.request("system.status", nil, requestWait)
 	var status struct {
 		ActiveChildren int `json:"active_children"`
 		Children       []struct {
@@ -339,15 +369,12 @@ func makeProbeParams(env map[string]string, timeoutMS int) map[string]any {
 
 func TestIPCRoundTripAndStatus(t *testing.T) {
 	p := startSidecar(t, fakeegoBin)
-	ev, ok := p.waitEvent("service.started", 2*time.Second)
-	if !ok {
-		t.Fatalf("missing service.started event; stderr=%s", p.stderr.String())
-	}
+	ev := p.waitStarted(t)
 	if ev.V != 1 || ev.Seq != 1 {
 		t.Errorf("unexpected event envelope: %+v", ev)
 	}
 
-	resp := p.request("system.status", nil, 2*time.Second)
+	resp := p.request("system.status", nil, requestWait)
 	var status struct {
 		Version        string `json:"version"`
 		PID            int    `json:"pid"`
@@ -374,32 +401,30 @@ func TestIPCRoundTripAndStatus(t *testing.T) {
 		t.Errorf("unexpected status fields: %+v", status)
 	}
 
-	echo := p.request("system.echo", map[string]any{"hello": "世界", "n": 3}, 2*time.Second)
+	echo := p.request("system.echo", map[string]any{"hello": "世界", "n": 3}, requestWait)
 	var echoed map[string]any
 	decodeResult(t, echo, &echoed)
 	if echoed["hello"] != "世界" || echoed["n"] != float64(3) {
 		t.Errorf("echo result = %+v", echoed)
 	}
 
-	unknown := p.request("system.does_not_exist", nil, 2*time.Second)
+	unknown := p.request("system.does_not_exist", nil, requestWait)
 	if unknown.OK || unknown.Error == nil || unknown.Error.Code != "method_not_found" {
 		t.Errorf("unknown method response = %+v, want method_not_found", unknown)
 	}
 
-	shutdown := p.request("system.shutdown", nil, 2*time.Second)
+	shutdown := p.request("system.shutdown", nil, requestWait)
 	if !shutdown.OK {
 		t.Errorf("shutdown failed: %+v", shutdown.Error)
 	}
-	if code, exited := p.waitExit(2 * time.Second); !exited || code != 0 {
+	if code, exited := p.waitExit(exitDeadline); !exited || code != 0 {
 		t.Errorf("exit code=%d exited=%v, want 0/true; stderr=%s", code, exited, p.stderr.String())
 	}
 }
 
 func TestShutdownKillsChildrenAndExits(t *testing.T) {
 	p := startSidecar(t, fakeegoBin)
-	if _, ok := p.waitEvent("service.started", 2*time.Second); !ok {
-		t.Fatalf("missing service.started event; stderr=%s", p.stderr.String())
-	}
+	p.waitStarted(t)
 	pidFile := filepath.Join(t.TempDir(), "grandchild.pid")
 	type outcome struct {
 		resp ipc.Response
@@ -410,14 +435,14 @@ func TestShutdownKillsChildrenAndExits(t *testing.T) {
 			"FAKEEGO_SCENARIO":           "hang",
 			"FAKEEGO_HANG_MS":            "60000",
 			"FAKEEGO_GRANDCHILD_PIDFILE": pidFile,
-		}, 0), 10*time.Second)}
+		}, 0), inFlightRequestWait)}
 	}()
 
-	grandPID := waitPidFile(t, pidFile, 3*time.Second)
-	pids := waitActiveChildCount(t, p, 1, 3*time.Second)
+	grandPID := waitPidFile(t, pidFile, coldStartWait)
+	pids := waitActiveChildCount(t, p, 1, coldStartWait)
 	fakePID := pids[0]
 
-	shutdown := p.request("system.shutdown", nil, 2*time.Second)
+	shutdown := p.request("system.shutdown", nil, requestWait)
 	var res struct {
 		Stopping bool `json:"stopping"`
 	}
@@ -425,7 +450,7 @@ func TestShutdownKillsChildrenAndExits(t *testing.T) {
 	if !res.Stopping {
 		t.Errorf("shutdown result = %+v, want stopping=true", res)
 	}
-	code, exited := p.waitExit(2 * time.Second)
+	code, exited := p.waitExit(exitDeadline)
 	if !exited || code != 0 {
 		t.Fatalf("sidecar exit code=%d exited=%v, want 0/true; stderr=%s", code, exited, p.stderr.String())
 	}
@@ -439,16 +464,14 @@ func TestShutdownKillsChildrenAndExits(t *testing.T) {
 		if !pr.Canceled {
 			t.Errorf("in-flight probe after shutdown: canceled=false, result=%+v", pr)
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(coldStartWait):
 		t.Error("in-flight probe request never received a response")
 	}
 }
 
 func TestStdinEOFExitsWithin2sAndKillsChildren(t *testing.T) {
 	p := startSidecar(t, fakeegoBin)
-	if _, ok := p.waitEvent("service.started", 2*time.Second); !ok {
-		t.Fatalf("missing service.started event; stderr=%s", p.stderr.String())
-	}
+	p.waitStarted(t)
 	pidFile := filepath.Join(t.TempDir(), "grandchild.pid")
 	probeCh := make(chan ipc.Response, 1)
 	go func() {
@@ -456,18 +479,18 @@ func TestStdinEOFExitsWithin2sAndKillsChildren(t *testing.T) {
 			"FAKEEGO_SCENARIO":           "hang",
 			"FAKEEGO_HANG_MS":            "60000",
 			"FAKEEGO_GRANDCHILD_PIDFILE": pidFile,
-		}, 0), 10*time.Second)
+		}, 0), inFlightRequestWait)
 	}()
 
-	grandPID := waitPidFile(t, pidFile, 3*time.Second)
-	pids := waitActiveChildCount(t, p, 1, 3*time.Second)
+	grandPID := waitPidFile(t, pidFile, coldStartWait)
+	pids := waitActiveChildCount(t, p, 1, coldStartWait)
 	fakePID := pids[0]
 
 	start := time.Now()
 	if err := p.stdin.Close(); err != nil {
 		t.Fatalf("close stdin: %v", err)
 	}
-	code, exited := p.waitExit(2 * time.Second)
+	code, exited := p.waitExit(exitDeadline)
 	elapsed := time.Since(start)
 	if !exited {
 		t.Fatalf("sidecar did not exit within 2s of stdin EOF; stderr=%s", p.stderr.String())
@@ -475,7 +498,7 @@ func TestStdinEOFExitsWithin2sAndKillsChildren(t *testing.T) {
 	if code != 0 {
 		t.Errorf("sidecar exit code = %d, want 0; stderr=%s", code, p.stderr.String())
 	}
-	if elapsed > 2*time.Second {
+	if elapsed > exitDeadline {
 		t.Errorf("sidecar took %s to exit after stdin EOF", elapsed)
 	}
 	waitProcessGone(t, fakePID, time.Second)
@@ -487,16 +510,14 @@ func TestStdinEOFExitsWithin2sAndKillsChildren(t *testing.T) {
 		if !pr.Canceled {
 			t.Errorf("probe after stdin EOF: canceled=false, result=%+v", pr)
 		}
-	case <-time.After(time.Second):
+	case <-time.After(coldStartWait):
 		t.Error("in-flight probe request never received a response")
 	}
 }
 
 func TestCancelChildren(t *testing.T) {
 	p := startSidecar(t, fakeegoBin)
-	if _, ok := p.waitEvent("service.started", 2*time.Second); !ok {
-		t.Fatalf("missing service.started event; stderr=%s", p.stderr.String())
-	}
+	p.waitStarted(t)
 	pidFile := filepath.Join(t.TempDir(), "grandchild.pid")
 	probeCh := make(chan ipc.Response, 1)
 	go func() {
@@ -504,13 +525,13 @@ func TestCancelChildren(t *testing.T) {
 			"FAKEEGO_SCENARIO":           "hang",
 			"FAKEEGO_HANG_MS":            "60000",
 			"FAKEEGO_GRANDCHILD_PIDFILE": pidFile,
-		}, 0), 10*time.Second)
+		}, 0), inFlightRequestWait)
 	}()
-	grandPID := waitPidFile(t, pidFile, 3*time.Second)
-	pids := waitActiveChildCount(t, p, 1, 3*time.Second)
+	grandPID := waitPidFile(t, pidFile, coldStartWait)
+	pids := waitActiveChildCount(t, p, 1, coldStartWait)
 	fakePID := pids[0]
 
-	cancelResp := p.request("system.cancel_children", nil, 2*time.Second)
+	cancelResp := p.request("system.cancel_children", nil, requestWait)
 	var cancelRes struct {
 		Killed int `json:"killed"`
 	}
@@ -533,32 +554,67 @@ func TestCancelChildren(t *testing.T) {
 	}
 	waitProcessGone(t, fakePID, time.Second)
 	waitProcessGone(t, grandPID, time.Second)
-	waitActiveChildCount(t, p, 0, 2*time.Second)
+	waitActiveChildCount(t, p, 0, exitDeadline)
 
-	shutdown := p.request("system.shutdown", nil, 2*time.Second)
+	shutdown := p.request("system.shutdown", nil, requestWait)
 	if !shutdown.OK {
 		t.Errorf("shutdown failed: %+v", shutdown.Error)
 	}
-	if code, exited := p.waitExit(2 * time.Second); !exited || code != 0 {
+	if code, exited := p.waitExit(exitDeadline); !exited || code != 0 {
 		t.Errorf("exit code=%d exited=%v, want 0/true", code, exited)
 	}
 }
 
 func TestProbeTimeoutKillsTree(t *testing.T) {
 	p := startSidecar(t, fakeegoBin)
-	if _, ok := p.waitEvent("service.started", 2*time.Second); !ok {
-		t.Fatalf("missing service.started event; stderr=%s", p.stderr.String())
+	p.waitStarted(t)
+	dir := t.TempDir()
+	pidFile := filepath.Join(dir, "grandchild.pid")
+	readyFile := filepath.Join(dir, "ready")
+	const probeTimeoutMS = 2000
+	respCh := make(chan ipc.Response, 1)
+	go func() {
+		respCh <- p.request("system.probe_child", makeProbeParams(map[string]string{
+			"FAKEEGO_SCENARIO":           "hang",
+			"FAKEEGO_HANG_MS":            "60000",
+			"FAKEEGO_GRANDCHILD_PIDFILE": pidFile,
+			"FAKEEGO_READY_FILE":         readyFile,
+			// Slow cold start (800ms) is absorbed by the cold-start wait and
+			// not asserted as part of the timeout teardown timing below.
+			"FAKEEGO_STARTUP_DELAY_MS": "800",
+		}, probeTimeoutMS), inFlightRequestWait)
+	}()
+
+	// Cold-start wait: wait until fakeego reports ready before treating the
+	// timeout as the operation under test. If the probe returns first, the
+	// timeout preempted child cold start and the failure says so explicitly.
+	var readyAt time.Time
+	readyDeadline := time.Now().Add(coldStartWait)
+	for readyAt.IsZero() {
+		if _, err := os.Stat(readyFile); err == nil {
+			readyAt = time.Now()
+			break
+		}
+		select {
+		case resp := <-respCh:
+			t.Fatalf("probe returned before fakeego became ready (timeout_ms=%d fired during cold start): %+v", probeTimeoutMS, resp)
+		default:
+		}
+		if time.Now().After(readyDeadline) {
+			t.Fatalf("fakeego ready file %s did not appear within cold-start wait %s", readyFile, coldStartWait)
+		}
+		time.Sleep(15 * time.Millisecond)
 	}
-	pidFile := filepath.Join(t.TempDir(), "grandchild.pid")
-	start := time.Now()
-	resp := p.request("system.probe_child", makeProbeParams(map[string]string{
-		"FAKEEGO_SCENARIO":           "hang",
-		"FAKEEGO_HANG_MS":            "60000",
-		"FAKEEGO_GRANDCHILD_PIDFILE": pidFile,
-	}, 500), 5*time.Second)
-	elapsed := time.Since(start)
-	if elapsed > 5*time.Second {
-		t.Errorf("probe timeout took %s", elapsed)
+
+	var resp ipc.Response
+	select {
+	case resp = <-respCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("probe request did not return within 5s after fakeego became ready")
+	}
+	opElapsed := time.Since(readyAt)
+	if opElapsed > 5*time.Second {
+		t.Errorf("probe timeout teardown took %s after ready, want <= 5s", opElapsed)
 	}
 	var pr probeResultView
 	decodeResult(t, resp, &pr)
@@ -571,26 +627,24 @@ func TestProbeTimeoutKillsTree(t *testing.T) {
 	if pr.ChildPID <= 0 {
 		t.Errorf("child_pid = %d, want > 0", pr.ChildPID)
 	}
-	grandPID := waitPidFile(t, pidFile, 2*time.Second)
+	grandPID := waitPidFile(t, pidFile, time.Second)
 	waitProcessGone(t, pr.ChildPID, time.Second)
 	waitProcessGone(t, grandPID, time.Second)
-	waitActiveChildCount(t, p, 0, 2*time.Second)
+	waitActiveChildCount(t, p, 0, exitDeadline)
 
-	shutdown := p.request("system.shutdown", nil, 2*time.Second)
+	shutdown := p.request("system.shutdown", nil, requestWait)
 	if !shutdown.OK {
 		t.Errorf("shutdown failed: %+v", shutdown.Error)
 	}
-	_, _ = p.waitExit(2 * time.Second)
+	_, _ = p.waitExit(exitDeadline)
 }
 
 func TestProbeScenarios(t *testing.T) {
 	p := startSidecar(t, fakeegoBin)
-	if _, ok := p.waitEvent("service.started", 2*time.Second); !ok {
-		t.Fatalf("missing service.started event; stderr=%s", p.stderr.String())
-	}
+	p.waitStarted(t)
 
 	t.Run("ok", func(t *testing.T) {
-		resp := p.request("system.probe_child", makeProbeParams(map[string]string{"FAKEEGO_SCENARIO": "ok"}, 5000), 5*time.Second)
+		resp := p.request("system.probe_child", makeProbeParams(map[string]string{"FAKEEGO_SCENARIO": "ok"}, probeScenarioTimeoutMS), requestWait)
 		var pr probeResultView
 		decodeResult(t, resp, &pr)
 		if pr.ExitCode != 0 || pr.Paused || pr.TimedOut || pr.Canceled {
@@ -608,7 +662,7 @@ func TestProbeScenarios(t *testing.T) {
 	})
 
 	t.Run("pause", func(t *testing.T) {
-		resp := p.request("system.probe_child", makeProbeParams(map[string]string{"FAKEEGO_SCENARIO": "pause"}, 5000), 5*time.Second)
+		resp := p.request("system.probe_child", makeProbeParams(map[string]string{"FAKEEGO_SCENARIO": "pause"}, probeScenarioTimeoutMS), requestWait)
 		var pr probeResultView
 		decodeResult(t, resp, &pr)
 		if pr.ExitCode != 0 {
@@ -623,7 +677,7 @@ func TestProbeScenarios(t *testing.T) {
 	})
 
 	t.Run("exit1", func(t *testing.T) {
-		resp := p.request("system.probe_child", makeProbeParams(map[string]string{"FAKEEGO_SCENARIO": "exit1"}, 5000), 5*time.Second)
+		resp := p.request("system.probe_child", makeProbeParams(map[string]string{"FAKEEGO_SCENARIO": "exit1"}, probeScenarioTimeoutMS), requestWait)
 		var pr probeResultView
 		decodeResult(t, resp, &pr)
 		if pr.ExitCode != 1 {
@@ -634,22 +688,20 @@ func TestProbeScenarios(t *testing.T) {
 		}
 	})
 
-	shutdown := p.request("system.shutdown", nil, 2*time.Second)
+	shutdown := p.request("system.shutdown", nil, requestWait)
 	if !shutdown.OK {
 		t.Errorf("shutdown failed: %+v", shutdown.Error)
 	}
-	_, _ = p.waitExit(2 * time.Second)
+	_, _ = p.waitExit(exitDeadline)
 }
 
 func TestProbeWithoutEgoPathReturnsError(t *testing.T) {
 	p := startSidecar(t, "")
-	if _, ok := p.waitEvent("service.started", 2*time.Second); !ok {
-		t.Fatalf("missing service.started event; stderr=%s", p.stderr.String())
-	}
-	resp := p.request("system.probe_child", makeProbeParams(map[string]string{"FAKEEGO_SCENARIO": "ok"}, 1000), 2*time.Second)
+	p.waitStarted(t)
+	resp := p.request("system.probe_child", makeProbeParams(map[string]string{"FAKEEGO_SCENARIO": "ok"}, 1000), requestWait)
 	if resp.OK || resp.Error == nil || resp.Error.Code != "ego_unavailable" {
 		t.Errorf("response = %+v, want error ego_unavailable", resp)
 	}
-	_ = p.request("system.shutdown", nil, 2*time.Second)
-	_, _ = p.waitExit(2 * time.Second)
+	_ = p.request("system.shutdown", nil, requestWait)
+	_, _ = p.waitExit(exitDeadline)
 }

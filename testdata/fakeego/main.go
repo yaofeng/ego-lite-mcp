@@ -14,6 +14,8 @@
 //	FAKEEGO_LOG        append one JSON line per invocation to this file
 //	FAKEEGO_HANG_MS    hang duration (default 60000)
 //	FAKEEGO_GRANDCHILD_PIDFILE  write the spawned grandchild PID here ("hang")
+//	FAKEEGO_READY_FILE          write "<self-pid> <grandchild-pid>" once "hang" is ready
+//	FAKEEGO_STARTUP_DELAY_MS    delay before any output (simulate slow cold start)
 //
 // The two M0 acceptance scenarios are documented in delayed_write.go and
 // node_reuse.go:
@@ -191,6 +193,18 @@ func grandchildCommand() *exec.Cmd {
 	return exec.Command("sleep", "600")
 }
 
+// writeReadyFile marks the point where the hang scenario has finished its
+// cold start (pid line printed, grandchild spawned, pid-file written). Tests
+// wait for this file before starting the operation timer (timeout/cancel), so
+// process cold start is not conflated with the latency under test.
+func writeReadyFile(grandchildPID int) {
+	readyPath := strings.TrimSpace(os.Getenv("FAKEEGO_READY_FILE"))
+	if readyPath == "" {
+		return
+	}
+	_ = os.WriteFile(readyPath, []byte(fmt.Sprintf("%d %d\n", os.Getpid(), grandchildPID)), 0o600)
+}
+
 func emitResult(marker string, env resultEnvelope) {
 	data, err := json.Marshal(env)
 	if err != nil {
@@ -218,6 +232,10 @@ func main() {
 	scenario := strings.TrimSpace(os.Getenv("FAKEEGO_SCENARIO"))
 	if scenario == "" {
 		scenario = "ok"
+	}
+	// Test hook: simulate a slow CLI cold start before any output is emitted.
+	if delay := envInt("FAKEEGO_STARTUP_DELAY_MS", 0); delay > 0 {
+		time.Sleep(time.Duration(delay) * time.Millisecond)
 	}
 
 	appendLog(sc, scenario, len(scriptBytes))
@@ -257,6 +275,7 @@ func main() {
 			_ = os.WriteFile(pidFile, []byte(strconv.Itoa(child.Process.Pid)+"\n"), 0o600)
 		}
 		fmt.Fprintf(os.Stderr, "[fakeego] grandchild pid=%d\n", child.Process.Pid)
+		writeReadyFile(child.Process.Pid)
 		time.Sleep(time.Duration(envInt("FAKEEGO_HANG_MS", 60000)) * time.Millisecond)
 		emitResult(sc.Marker, resultEnvelope{OK: true, Op: sc.Op, Args: sc.Args})
 	default:
