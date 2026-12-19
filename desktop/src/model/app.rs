@@ -463,6 +463,11 @@ pub struct AppModel {
     /// states are identical regardless of wall-clock time or host timezone.
     pub clock_unix_override: Option<i64>,
     pub utc_offset_override: Option<i64>,
+    /// Recent requests retained by the offscreen driver so acceptance checks
+    /// can verify the operation produced by a real control click and apply a
+    /// deterministic fixture response.
+    #[cfg(feature = "acceptance")]
+    pub request_log: Vec<RequestSpec>,
 }
 
 impl Default for AppModel {
@@ -496,6 +501,8 @@ impl AppModel {
             status_poll_count: 0,
             clock_unix_override: None,
             utc_offset_override: None,
+            #[cfg(feature = "acceptance")]
+            request_log: Vec::new(),
         }
     }
 
@@ -1049,6 +1056,13 @@ impl AppModel {
     pub fn issue_request(&mut self, mut spec: RequestSpec) -> RequestSpec {
         self.next_request_seq += 1;
         spec.seq = self.next_request_seq;
+        #[cfg(feature = "acceptance")]
+        {
+            self.request_log.push(spec.clone());
+            if self.request_log.len() > 64 {
+                self.request_log.remove(0);
+            }
+        }
         spec
     }
 

@@ -70,4 +70,4 @@ python3 scripts/client-smoke/claude_https_gpui.py \
 - 不显示运行时长（以版本/pid/活跃子进程代替）、概览不显示每会话调用数、无“打开浏览器 Space/帮助与诊断/设置”入口、无“暂不处理”文案（改为“查看会话”）。
 - Windows 11：`set_window_appearance` 为空操作，强制非 System 偏好时原生标题栏仍随系统（默认 System 跟随系统不受影响）；`WM_SETTINGCHANGE` 系统切换、Microsoft YaHei UI 字体换行与托盘需 Windows 11 真机验证。
 - Apple Silicon：同 Task 21 缺口，需 arm64 真机运行上述验收。
-- GPUI 0.3.0 外部集成测试无法取得 `TestWindow` 触发 `simulate_appearance_change`（`test_window()` 为 `pub(crate)`），因此外观变化路径由 `ThemeState` 单测 + 离屏驱动 `simulate-appearance` 命令 + 真机系统切换共同覆盖。
+- GPUI 0.3.0 外部集成测试无法取得 `TestWindow` 触发 `simulate_appearance_change`（`test_window()` 为 `pub(crate)`）。离屏驱动改用 macOS `set_window_appearance` 触发真实窗口观察者，验证模拟外观 → `ThemeState` → `notify` → 截图重绘；用户偏好与模拟系统值分别断言。真实操作系统外观通知、原生标题栏和托盘生命周期仍由真机系统切换覆盖。

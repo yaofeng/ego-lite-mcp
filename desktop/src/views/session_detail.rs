@@ -62,7 +62,7 @@ fn detail_row(
 }
 
 pub(crate) fn render(
-    _view: &AppView,
+    view: &AppView,
     model: &AppModel,
     theme: &Theme,
     cx: &mut Context<AppView>,
@@ -152,9 +152,12 @@ pub(crate) fn render(
                 .items_center()
                 .gap(px(8.0))
                 .child(
-                    secondary_button("session-refresh", "刷新", theme)
-                        .flex_none()
-                        .on_click(cx.listener(|view, _, _, cx| view.refresh_session_detail(cx))),
+                    view.record_control_flex_none(
+                        "session-refresh",
+                        secondary_button("session-refresh", "刷新", theme)
+                            .flex_none()
+                            .on_click(cx.listener(|view, _, _, cx| view.refresh_session_detail(cx))),
+                    ),
                 ),
         );
     content = content.child(title_bar);

@@ -23,8 +23,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use gpui::{
     App, Bounds, ClipboardItem, Context, Entity, FocusHandle, Global, KeyDownEvent, QuitMode,
-    Render, Subscription, TitlebarOptions, Window, WindowAppearance, WindowBounds, WindowHandle,
-    WindowId, WindowOptions, div, prelude::*, px, rgb, size,
+    Render, Subscription, TitlebarOptions, Window, WindowAppearance, WindowBounds,
+    WindowHandle, WindowId, WindowOptions, div, prelude::*, px, rgb, size,
 };
 use gpui_platform::application;
 use serde_json::json;
@@ -112,6 +112,14 @@ pub(crate) struct AppView {
     appearance_sub: Option<Subscription>,
     appearance_window: Option<WindowId>,
     prefs_path: PathBuf,
+    #[cfg(feature = "acceptance")]
+    pub(crate) workspace_scroll: gpui::ScrollHandle,
+    #[cfg(feature = "acceptance")]
+    pub(crate) control_bounds: Rc<RefCell<HashMap<String, Bounds<gpui::Pixels>>>>,
+    #[cfg(feature = "acceptance")]
+    simulated_system_appearance: Option<SystemAppearance>,
+    #[cfg(feature = "acceptance")]
+    pub(crate) appearance_notifications: u64,
 }
 
 fn map_gpui_appearance(appearance: WindowAppearance) -> SystemAppearance {
@@ -147,6 +155,14 @@ impl AppView {
             appearance_sub: None,
             appearance_window: None,
             prefs_path,
+            #[cfg(feature = "acceptance")]
+            workspace_scroll: gpui::ScrollHandle::new(),
+            #[cfg(feature = "acceptance")]
+            control_bounds: Rc::new(RefCell::new(HashMap::new())),
+            #[cfg(feature = "acceptance")]
+            simulated_system_appearance: None,
+            #[cfg(feature = "acceptance")]
+            appearance_notifications: 0,
         }
     }
 
@@ -169,6 +185,60 @@ impl AppView {
         self.theme_state.system_mode
     }
 
+    /// Record the painted bounds of a named control in acceptance builds.
+    /// Production builds return the element unchanged.
+    pub(crate) fn record_control(
+        &self,
+        id: impl Into<String>,
+        element: impl IntoElement,
+    ) -> impl IntoElement {
+        self.record_control_inner(id, element, false)
+    }
+
+    /// Record a control that must keep `flex_none` in its parent layout.
+    pub(crate) fn record_control_flex_none(
+        &self,
+        id: impl Into<String>,
+        element: impl IntoElement,
+    ) -> impl IntoElement {
+        self.record_control_inner(id, element, true)
+    }
+
+    fn record_control_inner(
+        &self,
+        #[cfg_attr(not(feature = "acceptance"), allow(unused_variables))]
+        id: impl Into<String>,
+        element: impl IntoElement,
+        #[cfg_attr(not(feature = "acceptance"), allow(unused_variables))]
+        flex_none: bool,
+    ) -> impl IntoElement {
+        #[cfg(feature = "acceptance")]
+        {
+            let id = id.into();
+            let control_bounds = self.control_bounds.clone();
+            let wrapper = if flex_none { div().flex_none() } else { div() };
+            wrapper
+                .on_children_prepainted(move |children, _window, _cx| {
+                    if let Some(bounds) = children.first() {
+                        control_bounds.borrow_mut().insert(id.clone(), *bounds);
+                    }
+                })
+                .child(element)
+        }
+        #[cfg(not(feature = "acceptance"))]
+        {
+            element
+        }
+    }
+
+    fn observed_system_appearance(&self, appearance: SystemAppearance) -> SystemAppearance {
+        #[cfg(feature = "acceptance")]
+        if let Some(simulated) = self.simulated_system_appearance {
+            return simulated;
+        }
+        appearance
+    }
+
     /// System appearance callback path: updates only theme fields and never
     /// touches `AppModel` (drafts/filters/selections/dialog/countdown stay).
     pub(crate) fn apply_system_appearance(
@@ -176,18 +246,31 @@ impl AppView {
         appearance: SystemAppearance,
         cx: &mut Context<Self>,
     ) {
+        #[cfg(feature = "acceptance")]
+        {
+            self.appearance_notifications += 1;
+        }
         if self.theme_state.apply_system_appearance(appearance) {
             cx.notify();
         }
     }
 
-    /// Test/acceptance hook mirroring the platform appearance observer.
+    /// Test/acceptance hook for a platform appearance override. Acceptance
+    /// builds only record the simulated value here; the driver changes the
+    /// platform appearance separately so the normal observer and redraw path
+    /// must run before the new theme becomes visible.
     #[allow(dead_code)]
     pub(crate) fn simulate_system_appearance(
         &mut self,
         appearance: SystemAppearance,
         cx: &mut Context<Self>,
     ) {
+        #[cfg(feature = "acceptance")]
+        {
+            self.simulated_system_appearance = Some(appearance);
+            let _ = cx;
+        }
+        #[cfg(not(feature = "acceptance"))]
         self.apply_system_appearance(appearance, cx);
     }
 
@@ -212,7 +295,7 @@ impl AppView {
         cx.set_window_appearance(forced_appearance);
 
         let appearance = if preference == ThemePreference::System {
-            map_gpui_appearance(cx.window_appearance())
+            self.observed_system_appearance(map_gpui_appearance(cx.window_appearance()))
         } else {
             // While a forced preference is active the platform value may
             // report the forced appearance; keep the tracked system mode.
@@ -234,10 +317,11 @@ impl AppView {
             return;
         }
         self.appearance_window = Some(window_id);
-        let appearance = map_gpui_appearance(window.appearance());
+        let appearance = self.observed_system_appearance(map_gpui_appearance(window.appearance()));
         self.theme_state.apply_system_appearance(appearance);
         self.appearance_sub = Some(cx.observe_window_appearance(window, |view, window, cx| {
-            let appearance = map_gpui_appearance(window.appearance());
+            let appearance = view
+                .observed_system_appearance(map_gpui_appearance(window.appearance()));
             view.apply_system_appearance(appearance, cx);
         }));
         #[cfg(target_os = "macos")]
@@ -740,6 +824,17 @@ impl Render for AppView {
             banners = banners.child(views::info_box(notice, &theme));
         }
 
+        let workspace_scroll = div()
+            .id("workspace-scroll")
+            .flex_1()
+            .min_h(px(0.0))
+            .overflow_y_scroll()
+            .px(px(22.0))
+            .py(px(18.0))
+            .child(views::render_workspace(self, &model, &theme, cx));
+        #[cfg(feature = "acceptance")]
+        let workspace_scroll = workspace_scroll.track_scroll(&self.workspace_scroll);
+
         let content_area = div()
             .flex_1()
             .min_w(px(0.0))
@@ -749,16 +844,7 @@ impl Render for AppView {
             .overflow_hidden()
             .child(views::shell::page_header(self, &model, &theme, cx))
             .child(banners)
-            .child(
-                div()
-                    .id("workspace-scroll")
-                    .flex_1()
-                    .min_h(px(0.0))
-                    .overflow_y_scroll()
-                    .px(px(22.0))
-                    .py(px(18.0))
-                    .child(views::render_workspace(self, &model, &theme, cx)),
-            );
+            .child(workspace_scroll);
 
         let modal = if model.sessions.dialog.is_some() {
             Some(

@@ -62,8 +62,11 @@ pub(crate) fn render(
                             }),
                     )
                     .child(
-                        secondary_button("settings-copy-url", "复制 URL", theme)
-                            .on_click(cx.listener(|view, _, _, cx| view.copy_url(cx))),
+                        view.record_control(
+                            "settings-copy-url",
+                            secondary_button("settings-copy-url", "复制 URL", theme)
+                                .on_click(cx.listener(|view, _, _, cx| view.copy_url(cx))),
+                        ),
                     ),
             )
             .child(faint(

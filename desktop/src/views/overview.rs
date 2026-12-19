@@ -112,7 +112,7 @@ fn in_card(
 }
 
 pub(crate) fn render(
-    _view: &AppView,
+    view: &AppView,
     model: &AppModel,
     theme: &Theme,
     cx: &mut Context<AppView>,
@@ -267,21 +267,30 @@ pub(crate) fn render(
         );
     if stopped {
         actions = actions.child(
-            secondary_button("ov-restart", "重新启动服务", theme)
-                .flex_none()
-                .on_click(cx.listener(|view, _, _, cx| view.restart_sidecar(cx))),
+            view.record_control_flex_none(
+                "ov-restart",
+                secondary_button("ov-restart", "重新启动服务", theme)
+                    .flex_none()
+                    .on_click(cx.listener(|view, _, _, cx| view.restart_sidecar(cx))),
+            ),
         );
     } else if paused {
         actions = actions.child(
-            super::button("ov-pause", "恢复服务", theme)
-                .flex_none()
-                .on_click(cx.listener(|view, _, _, cx| view.toggle_pause(cx))),
+            view.record_control_flex_none(
+                "ov-pause",
+                super::button("ov-pause", "恢复服务", theme)
+                    .flex_none()
+                    .on_click(cx.listener(|view, _, _, cx| view.toggle_pause(cx))),
+            ),
         );
     } else {
         actions = actions.child(
-            secondary_button("ov-pause", "暂停服务", theme)
-                .flex_none()
-                .on_click(cx.listener(|view, _, _, cx| view.toggle_pause(cx))),
+            view.record_control_flex_none(
+                "ov-pause",
+                secondary_button("ov-pause", "暂停服务", theme)
+                    .flex_none()
+                    .on_click(cx.listener(|view, _, _, cx| view.toggle_pause(cx))),
+            ),
         );
     }
     hero = hero.child(actions);

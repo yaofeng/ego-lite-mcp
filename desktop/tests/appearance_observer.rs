@@ -8,8 +8,9 @@
 //! integration test cannot obtain a `TestWindow` to fire the simulated
 //! callback. The change path is therefore covered by:
 //!   * `ThemeState::apply_system_appearance` unit tests (all variants), and
-//!   * the offscreen acceptance driver commands `simulate-appearance` /
-//!     `theme` (Task 7/8 on the Intel Mac).
+//!   * the offscreen acceptance driver, which changes the macOS platform
+//!     appearance so the real window observer, `ThemeState`, notify and redraw
+//!     path run without accessing GPUI's private `TestWindow` (Task 7/8).
 //!
 //! Run on macOS/Windows: `cargo test --manifest-path desktop/Cargo.toml --test appearance_observer`
 //! (on Linux this file compiles to an empty target because GPUI is desktop-only).

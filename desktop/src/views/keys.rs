@@ -390,9 +390,12 @@ pub(crate) fn render(
                                     .on_click(cx.listener(|view, _, _, cx| view.rotate_selected_key(cx))),
                             )
                             .child(
-                                danger_button("key-revoke", "撤销 Key", theme)
-                                    .flex_none()
-                                    .on_click(cx.listener(|view, _, _, cx| view.revoke_selected_key(cx))),
+                                view.record_control_flex_none(
+                                    "key-revoke",
+                                    danger_button("key-revoke", "撤销 Key", theme)
+                                        .flex_none()
+                                        .on_click(cx.listener(|view, _, _, cx| view.revoke_selected_key(cx))),
+                                ),
                             ),
                     ),
             )
@@ -481,8 +484,11 @@ pub(crate) fn render(
             detail = detail.child(error_box("新增开启高级能力前必须勾选风险确认。", theme));
         }
         detail = detail.child(
-            button("key-save-edit", "保存权限", theme)
-                .on_click(cx.listener(|view, _, _, cx| view.save_key_edit(cx))),
+            view.record_control(
+                "key-save-edit",
+                button("key-save-edit", "保存权限", theme)
+                    .on_click(cx.listener(|view, _, _, cx| view.save_key_edit(cx))),
+            ),
         );
         content = content.child(
             div()

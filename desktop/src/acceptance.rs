@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     AppContext, Modifiers, Point, ScrollDelta, ScrollEvent, TouchPhase, VisualTestAppContext,
-    WindowHandle, point, px, size,
+    WindowAppearance, WindowHandle, point, px, size,
 };
 use gpui_platform::current_platform;
 use serde_json::{Value, json};
@@ -37,6 +37,12 @@ use crate::theme::{SystemAppearance, ThemePreference};
 use crate::tray_protocol::TrayCommand;
 
 fn model_json(m: &AppModel) -> Value {
+    let requests: Vec<Value> = m.request_log.iter().map(|spec| {
+        json!({
+            "seq": spec.seq, "method": spec.method, "kind": format!("{:?}", spec.kind),
+            "origin": format!("{:?}", spec.origin), "params": spec.params,
+        })
+    }).collect();
     let keys: Vec<Value> = m.keys.keys.iter().map(|k| json!({
         "id": k.id, "name": k.name, "profile": k.profile, "scopes": k.scopes,
         "advanced": k.advanced, "allowed_domains": k.allowed_domains,
@@ -80,6 +86,7 @@ fn model_json(m: &AppModel) -> Value {
             "next_request_seq": m.next_request_seq,
             "last_feedback_seq": m.last_feedback_seq,
             "domain_seq": m.domain_seq,
+            "requests": requests,
         },
         "tray_line": m.tray_line,
         "sidecar_line": m.sidecar_line,
@@ -301,6 +308,15 @@ fn parse_appearance(s: &str) -> Option<SystemAppearance> {
     }
 }
 
+fn gpui_appearance(appearance: SystemAppearance) -> WindowAppearance {
+    match appearance {
+        SystemAppearance::Light => WindowAppearance::Light,
+        SystemAppearance::VibrantLight => WindowAppearance::VibrantLight,
+        SystemAppearance::Dark => WindowAppearance::Dark,
+        SystemAppearance::VibrantDark => WindowAppearance::VibrantDark,
+    }
+}
+
 /// Parse `--fixture <path> [--screen <id>] [--width N] [--height N]` (or
 /// `--size WxH`) from process arguments. Default window size is 1280x800.
 fn parse_driver_args() -> (Option<PathBuf>, Option<FixtureScreen>, f32, f32) {
@@ -493,11 +509,13 @@ pub fn run_cli() {
                 let clipboard = cx.read_from_clipboard().and_then(|item| item.text());
                 let theme_json = window_theme_json(&window, &mut cx);
                 let mut v = model_json(&m);
+                let layout = window_layout_json(&window, &mut cx);
                 v["clipboard"] = json!(clipboard);
                 v["window_open"] = json!(true);
                 v["theme"] = theme_json;
                 v["fixture_mode"] = json!(fixture_data.is_some());
                 v["window_size"] = json!({"width": win_width, "height": win_height});
+                v["scroll"] = layout["scroll"].clone();
                 if let Some((base, elapsed)) = fixture_clock {
                     v["fixture_clock_unix"] = json!(base + elapsed / 1000);
                 }
@@ -614,6 +632,38 @@ pub fn run_cli() {
                     .flatten();
                 ok(id, json!({"tree": tree}))
             }
+            "layout" => {
+                let _ = cx.update_window(window.into(), |_, window, _| window.refresh());
+                cx.run_until_parked();
+                ok(id, window_layout_json(&window, &mut cx))
+            }
+            "respond" => {
+                let request: Value = serde_json::from_str(arg).unwrap_or(Value::Null);
+                let seq = request.get("seq").and_then(|v| v.as_u64());
+                let response = request.get("value").cloned();
+                let spec = seq.and_then(|seq| {
+                    model.borrow().request_log.iter().find(|spec| spec.seq == seq).cloned()
+                });
+                match (fixture_data.is_some(), spec, response) {
+                    (true, Some(spec), Some(response)) => {
+                        {
+                            let mut m = model.borrow_mut();
+                            m.apply_response(&spec, Ok(response));
+                        }
+                        let _ = window.update(&mut cx, |_view, _window, cx| cx.notify());
+                        cx.run_until_parked();
+                        let m = model.borrow();
+                        ok(id, json!({
+                            "seq": seq, "last_action": m.last_action, "last_error": m.last_error,
+                            "keys": {"last_result": m.keys.last_result, "error": m.keys.error},
+                            "sessions": {"last_result": m.sessions.last_result, "error": m.sessions.error},
+                        }))
+                    }
+                    (false, _, _) => err(id, "respond command is disabled outside fixture mode"),
+                    (true, None, _) => err(id, format!("request not found for seq: {seq:?}")),
+                    (true, _, None) => err(id, "usage: respond {\"seq\":N,\"value\":{...}}"),
+                }
+            }
             "fixture" => {
                 let mut it = arg.split_whitespace();
                 let path = it.next().unwrap_or("");
@@ -652,6 +702,7 @@ pub fn run_cli() {
                 Some(appearance) => {
                     let _ = window.update(&mut cx, |view, _window, cx| {
                         view.simulate_system_appearance(appearance, cx);
+                        cx.set_window_appearance(Some(gpui_appearance(appearance)));
                     });
                     cx.run_until_parked();
                     let theme_json = window_theme_json(&window, &mut cx);
@@ -827,6 +878,31 @@ fn window_theme_json(window: &WindowHandle<AppView>, cx: &mut VisualTestAppConte
                 "mode": view.theme_mode().as_str(),
                 "system_mode": view.system_mode().as_str(),
                 "focused_field": view.focused_field.map(|f| f.key()),
+                "appearance_notifications": view.appearance_notifications,
+            })
+        })
+        .unwrap_or_else(|_| json!({"error": "window not readable"}))
+}
+
+fn window_layout_json(window: &WindowHandle<AppView>, cx: &mut VisualTestAppContext) -> Value {
+    window
+        .read_with(cx, |view, _cx| {
+            let offset = view.workspace_scroll.offset();
+            let max_offset = view.workspace_scroll.max_offset();
+            let controls = view.control_bounds.borrow();
+            let control_bounds: serde_json::Map<String, Value> = controls.iter().map(|(id, bounds)| {
+                (id.clone(), json!({
+                    "x0": bounds.left().as_f32(), "y0": bounds.top().as_f32(),
+                    "x1": bounds.right().as_f32(), "y1": bounds.bottom().as_f32(),
+                    "w": bounds.size.width.as_f32(), "h": bounds.size.height.as_f32(),
+                }))
+            }).collect();
+            json!({
+                "scroll": {
+                    "x": offset.x.as_f32(), "y": offset.y.as_f32(),
+                    "max_x": max_offset.x.as_f32(), "max_y": max_offset.y.as_f32(),
+                },
+                "control_bounds": control_bounds,
             })
         })
         .unwrap_or_else(|_| json!({"error": "window not readable"}))

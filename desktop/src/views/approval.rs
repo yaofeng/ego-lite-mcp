@@ -33,7 +33,7 @@ fn detail_item(label: &str, value: String, theme: &Theme) -> impl IntoElement {
 }
 
 pub(crate) fn render_dialog(
-    _view: &AppView,
+    view: &AppView,
     model: &AppModel,
     theme: &Theme,
     cx: &mut Context<AppView>,
@@ -117,8 +117,11 @@ pub(crate) fn render_dialog(
                     .child("拒绝恢复"),
             )
             .child(
-                approval_primary_button("approval-approve", "授权并继续", theme)
-                    .on_click(cx.listener(|view, _, _, cx| view.approval_decide(cx, true))),
+                view.record_control(
+                    "approval-approve",
+                    approval_primary_button("approval-approve", "授权并继续", theme)
+                        .on_click(cx.listener(|view, _, _, cx| view.approval_decide(cx, true))),
+                ),
             )
     };
 

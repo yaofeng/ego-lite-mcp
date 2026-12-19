@@ -12,7 +12,7 @@ use crate::model::AppModel;
 use crate::theme::Theme;
 
 pub(crate) fn render(
-    _view: &AppView,
+    view: &AppView,
     model: &AppModel,
     theme: &Theme,
     cx: &mut Context<AppView>,
@@ -168,6 +168,7 @@ pub(crate) fn render(
     }
     for sess in &sessions.sessions {
         let sid = sess.id.clone();
+        let select_control_id = format!("session-select-{}", sess.id);
         let sid_cancel = sess.id.clone();
         let sid_close = sess.id.clone();
         let sid_recover = sess.id.clone();
@@ -208,45 +209,48 @@ pub(crate) fn render(
                 .flex_col()
                 .gap(px(6.0))
                 .child(
-                    div()
-                        .id(named_id("session-select", &sess.id))
-                        .cursor_pointer()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(9.0))
-                        .on_click(cx.listener(move |view, _, _, cx| {
-                            view.open_session(cx, &sid);
-                        }))
-                        .child(avatar(theme, if key_name.is_empty() { &sess.key_id } else { key_name }))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .flex()
-                                .flex_col()
-                                .child(
-                                    div()
-                                        .text_size(px(12.5))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(theme.text))
-                                        .truncate()
-                                        .child(title),
-                                )
-                                .child(faint(subtitle, theme)),
-                        )
-                        .child(
-                            status_pill(
-                                if waiting {
-                                    "等待授权"
-                                } else {
-                                    ov::session_state_label(sess)
-                                },
-                                tone,
-                                theme,
+                    view.record_control(
+                        select_control_id,
+                        div()
+                            .id(named_id("session-select", &sess.id))
+                            .cursor_pointer()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(9.0))
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                view.open_session(cx, &sid);
+                            }))
+                            .child(avatar(theme, if key_name.is_empty() { &sess.key_id } else { key_name }))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .text_size(px(12.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(theme.text))
+                                            .truncate()
+                                            .child(title),
+                                    )
+                                    .child(faint(subtitle, theme)),
                             )
-                            .flex_none(),
-                        ),
+                            .child(
+                                status_pill(
+                                    if waiting {
+                                        "等待授权"
+                                    } else {
+                                        ov::session_state_label(sess)
+                                    },
+                                    tone,
+                                    theme,
+                                )
+                                .flex_none(),
+                            ),
+                    ),
                 )
                 .child(
                     div()
