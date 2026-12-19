@@ -27,6 +27,10 @@ scripts/verify-s1.sh  S1 可复现验证脚本
 scripts/e2e_m1.py     M1 端到端调用脚本（IPC + MCP 2026 stateless + 旧版 stateful）
 scripts/verify-real-ego.sh        Task 19 真实 ego-lite 验收入口（platform_checks.py + e2e_m1.py）
 scripts/verify-platform.sh/.ps1   Task 21 macOS / Windows 平台验收脚本
+scripts/release-version.sh        从 vX.Y.Z tag 派生版本号
+scripts/test-release-workflow.py  发布 workflow/版本注入本地校验
+.github/workflows/release.yml     版本 tag 自动构建、测试、校验和与 GitHub Release
+docs/release-automation.md        版本 tag 自动构建与 GUI 版本号说明
 scripts/lib/platform_checks.py    IPC+MCP 平台检查（doctor/核心链路/4 并发/取消超时/域名/Space）
 scripts/client-smoke/             Task 20 客户端复测脚本（Codex app-server / Claude Code HTTPS+GPUI）
 docs/acceptance/                  验收归档（intel-mac、clients、apple-silicon、windows-11、macos-min）
@@ -83,6 +87,15 @@ scripts/test-package-scripts.sh
 
 - 安装目录启动时桌面端自动定位内嵌 `egomcp`（macOS `Contents/Resources/egomcp` / Windows 同目录 `egomcp.exe`）与本机 `ego-browser`（`EGOMCP_EGO_BROWSER_PATH` → 应用目录/PATH → 常见安装位置）；可用 `EgoLiteMCP --print-resolution` 查看结果。
 - 文档：远程接入 `docs/remote-access.md`、客户端 `docs/clients.md`、权限与审计 `docs/permissions-and-audit.md`、工具矩阵 `docs/tool-matrix.md`、故障排查 `docs/troubleshooting.md`、兼容性矩阵 `docs/compatibility-matrix.md`、验收归档 `docs/acceptance/`。
+
+## 版本 tag 自动构建
+
+推送 `v<major>.<minor>.<patch>` tag（如 `v0.1.0`）会触发 `.github/workflows/release.yml`：校验 tag、从 tag 派生版本并注入 Go `buildinfo` 与 Rust 桌面构建（侧栏/`--version`/`build-info` 显示 `0.1.0`）、运行 Go/Rust 测试、构建 macOS x86_64/arm64 与 Windows x64 zip/dmg、生成合并 `SHA256SUMS.txt` 并创建 GitHub Release 附产物。tag 不匹配 `vX.Y.Z` 时不触发/不构建。详见 `docs/release-automation.md`。
+
+```bash
+python3 scripts/test-release-workflow.py   # 本地校验 workflow 结构与版本注入 hook
+scripts/package-internal.sh --version 0.1.0
+```
 
 ## 平台验收（Task 19 / 20 / 21）
 

@@ -1,0 +1,300 @@
+name: Release Build
+
+# Only tags matching v<major>.<minor>.<patch> trigger this workflow. GitHub
+# filter patterns support [0-9] and + ("one or more of the preceding
+# character"), so v0.1, v1.0.0-rc1, vfoo or 1.0.0 do not trigger a run. The
+# guard job validates the tag again with scripts/release-version.sh and every
+# build/release job is gated on its output.
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  guard:
+    name: Validate release tag
+    runs-on: ubuntu-24.04
+    outputs:
+      valid: ${{ steps.tag.outputs.valid }}
+      version: ${{ steps.tag.outputs.version }}
+      tag: ${{ steps.tag.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Derive version from vX.Y.Z tag
+        id: tag
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          if version="$(scripts/release-version.sh "$tag")"; then
+            {
+              echo "valid=true"
+              echo "version=$version"
+              echo "tag=$tag"
+            } >> "$GITHUB_OUTPUT"
+            echo "release tag $tag -> version $version"
+          else
+            {
+              echo "valid=false"
+              echo "version="
+              echo "tag=$tag"
+            } >> "$GITHUB_OUTPUT"
+            echo "::notice::Ignoring tag '$tag': expected v<major>.<minor>.<patch>"
+          fi
+
+  test:
+    name: Go and Rust tests
+    needs: guard
+    if: needs.guard.outputs.valid == 'true'
+    runs-on: ubuntu-24.04
+    env:
+      VERSION: ${{ needs.guard.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Validate release workflow structure (if PyYAML available)
+        shell: bash
+        run: |
+          if python3 -c 'import yaml' 2>/dev/null; then
+            python3 scripts/test-release-workflow.py
+          else
+            echo "PyYAML unavailable; skipping local workflow structure test"
+          fi
+      - name: Validate release helper and shell scripts
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash -n scripts/build-macos.sh scripts/package-internal.sh scripts/smoke-sidecar.sh scripts/release-version.sh scripts/test-package-scripts.sh
+          test "$(scripts/release-version.sh v0.1.0)" = "0.1.0"
+          test "$(scripts/release-version.sh v1.2.3)" = "1.2.3"
+          for bad in v0.1 1.0.0 v1.0.0-rc1 v1.2.3.4 vfoo v; do
+            if scripts/release-version.sh "$bad" >/dev/null 2>&1; then
+              echo "release-version.sh accepted invalid tag: $bad" >&2
+              exit 1
+            fi
+          done
+      - name: Go tests
+        run: CGO_ENABLED=0 go test ./...
+      - name: Build test sidecar binaries with tag version
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p bin
+          commit="${GITHUB_SHA::12}"
+          build_time="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          ldflags="-X github.com/yaofeng/ego-lite-mcp/internal/buildinfo.Version=${VERSION} -X github.com/yaofeng/ego-lite-mcp/internal/buildinfo.Commit=${commit} -X github.com/yaofeng/ego-lite-mcp/internal/buildinfo.BuildTime=${build_time}"
+          CGO_ENABLED=0 go build -trimpath -ldflags "$ldflags" -o bin/egomcp ./cmd/egomcp
+          CGO_ENABLED=0 go build -trimpath -o bin/fakeego ./testdata/fakeego
+          out="$(bin/egomcp --version)"
+          echo "$out"
+          test "${out#egomcp $VERSION }" != "$out"
+      - name: Rust tests with tag version injection
+        shell: bash
+        run: |
+          set -euo pipefail
+          export EGOMCP_VERSION="$VERSION"
+          export EGOMCP_COMMIT="${GITHUB_SHA::12}"
+          export EGOMCP_BUILD_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          export EGOMCP_EXPECT_BUILD_VERSION="$VERSION"
+          export EGOMCP_EXPECT_SIDECAR_VERSION="$VERSION"
+          cargo test --manifest-path desktop/Cargo.toml --locked
+          out="$(cargo run --quiet --locked --manifest-path desktop/Cargo.toml --bin ego-lite-mcp-desktop -- --version)"
+          echo "$out"
+          test "${out#EgoLiteMCP $VERSION }" != "$out"
+
+  build-macos:
+    name: Build macOS (${{ matrix.arch }})
+    needs: guard
+    if: needs.guard.outputs.valid == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15-intel
+            arch: x86_64
+          - runner: macos-15
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    env:
+      VERSION: ${{ needs.guard.outputs.version }}
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build and smoke macOS package
+        shell: bash
+        run: |
+          set -euo pipefail
+          scripts/package-internal.sh --arch "$ARCH" --version "$VERSION"
+      - name: Verify package version metadata and GUI/CLI version
+        shell: bash
+        run: |
+          set -euo pipefail
+          app="dist/EgoLiteMCP.app"
+          test -f "$app/Contents/Resources/build-info.txt"
+          grep -qx "version=${VERSION}" "$app/Contents/Resources/build-info.txt"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")" = "$VERSION"
+          sidecar_out="$("$app/Contents/Resources/egomcp" --version)"
+          echo "$sidecar_out"
+          test "${sidecar_out#egomcp $VERSION }" != "$sidecar_out"
+          desktop_out="$("$app/Contents/MacOS/EgoLiteMCP" --version)"
+          echo "$desktop_out"
+          test "${desktop_out#EgoLiteMCP $VERSION }" != "$desktop_out"
+          mkdir -p release-out
+          cp "dist/ego-lite-mcp-${VERSION}-macos-${ARCH}.zip" release-out/
+          cp "dist/ego-lite-mcp-${VERSION}-macos-${ARCH}.dmg" release-out/
+          cp dist/VERIFICATION.txt "release-out/VERIFICATION-macos-${ARCH}.txt"
+          cp "$app/Contents/Resources/build-info.txt" "release-out/build-info-macos-${ARCH}.txt"
+          printf '%s\n' "$desktop_out" > "release-out/desktop-version-macos-${ARCH}.txt"
+          printf '%s\n' "$sidecar_out" > "release-out/sidecar-version-macos-${ARCH}.txt"
+          ls -l release-out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-macos-${{ matrix.arch }}
+          path: release-out/*
+          if-no-files-found: error
+
+  build-windows:
+    name: Build Windows (x64)
+    needs: guard
+    if: needs.guard.outputs.valid == 'true'
+    runs-on: windows-2025
+    env:
+      VERSION: ${{ needs.guard.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build and smoke Windows package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          ./scripts/build-windows.ps1 -Version $env:VERSION
+          if ($LASTEXITCODE -ne 0) { throw "build-windows.ps1 failed ($LASTEXITCODE)" }
+      - name: Verify package version metadata and GUI/CLI version
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $v = $env:VERSION
+          $pkg = "build/windows/EgoLiteMCP"
+          $bi = Get-Content "$pkg/build-info.txt"
+          if (-not ($bi -contains "version=$v")) { throw "build-info.txt missing version=$v" }
+          $side = & "$pkg/egomcp.exe" --version
+          if ($LASTEXITCODE -ne 0) { throw "egomcp.exe --version failed ($LASTEXITCODE)" }
+          $sideText = ("$side" -join "`n").Trim()
+          Write-Host $sideText
+          if (-not $sideText.StartsWith("egomcp $v ")) { throw "sidecar version mismatch: $sideText" }
+          $desk = & "$pkg/EgoLiteMCP.exe" --version
+          if ($LASTEXITCODE -ne 0) { throw "EgoLiteMCP.exe --version failed ($LASTEXITCODE)" }
+          $deskText = ("$desk" -join "`n").Trim()
+          Write-Host $deskText
+          if (-not $deskText.StartsWith("EgoLiteMCP $v ")) { throw "desktop version mismatch: $deskText" }
+          New-Item -ItemType Directory -Path release-out -Force | Out-Null
+          Copy-Item "dist/ego-lite-mcp-$v-windows-amd64.zip" release-out/
+          if (Test-Path "dist/VERIFICATION-windows.txt") { Copy-Item "dist/VERIFICATION-windows.txt" "release-out/VERIFICATION-windows-amd64.txt" }
+          if (Test-Path "dist/SHA256SUMS-windows.txt") { Copy-Item "dist/SHA256SUMS-windows.txt" "release-out/SHA256SUMS-windows-amd64.txt" }
+          Copy-Item "$pkg/build-info.txt" "release-out/build-info-windows-amd64.txt"
+          Set-Content -Path "release-out/desktop-version-windows-amd64.txt" -Value $deskText -Encoding ASCII
+          Set-Content -Path "release-out/sidecar-version-windows-amd64.txt" -Value $sideText -Encoding ASCII
+          Get-ChildItem release-out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-windows-amd64
+          path: release-out/*
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: [guard, test, build-macos, build-windows]
+    if: needs.guard.outputs.valid == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          pattern: release-*
+      - name: Assemble assets and SHA256SUMS
+        shell: bash
+        env:
+          VERSION: ${{ needs.guard.outputs.version }}
+          TAG: ${{ needs.guard.outputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+          find artifacts -mindepth 2 -maxdepth 3 -type f -print0 | while IFS= read -r -d '' f; do
+            cp "$f" "release-assets/$(basename "$f")"
+          done
+          for f in \
+            "ego-lite-mcp-${VERSION}-macos-x86_64.zip" \
+            "ego-lite-mcp-${VERSION}-macos-x86_64.dmg" \
+            "ego-lite-mcp-${VERSION}-macos-arm64.zip" \
+            "ego-lite-mcp-${VERSION}-macos-arm64.dmg" \
+            "ego-lite-mcp-${VERSION}-windows-amd64.zip" \
+            "build-info-macos-x86_64.txt" \
+            "build-info-macos-arm64.txt" \
+            "build-info-windows-amd64.txt"; do
+            test -f "release-assets/$f" || { echo "missing release asset: $f" >&2; exit 1; }
+          done
+          (
+            cd release-assets
+            find . -maxdepth 1 -type f ! -name SHA256SUMS.txt -printf '%f\n' | sort | xargs sha256sum -- > SHA256SUMS.txt
+            sha256sum -c SHA256SUMS.txt
+          )
+          cat release-assets/SHA256SUMS.txt
+          cat > release-notes.md <<NOTES
+          ## EgoLite MCP ${VERSION}
+
+          Release tag: ${TAG}
+          Commit: ${GITHUB_SHA}
+
+          ### Artifacts
+          - macOS x86_64: zip + dmg
+          - macOS arm64: zip + dmg
+          - Windows x64: zip
+          - SHA256SUMS.txt with SHA-256 checksums for all assets
+          - build-info-*.txt, VERIFICATION-*.txt and CLI/desktop version evidence
+
+          Packages are unsigned test builds (macOS not notarized; Windows not Authenticode signed).
+          NOTES
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.guard.outputs.tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mapfile -t assets < <(find release-assets -maxdepth 1 -type f -print | sort)
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${assets[@]}" --clobber
+          else
+            gh release create "$TAG" "${assets[@]}" --title "EgoLite MCP $TAG" --notes-file release-notes.md
+          fi
+      - name: Upload combined checksum manifest
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-checksums
+          path: |
+            release-assets/SHA256SUMS.txt
+            release-assets/build-info-*.txt
+            release-assets/*version*.txt

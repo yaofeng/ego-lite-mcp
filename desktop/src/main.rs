@@ -2,6 +2,10 @@
 //! other hosts `cargo test` still exercises the IPC and sidecar modules.
 
 fn main() {
+    if std::env::args().any(|arg| arg == "--version" || arg == "-V") {
+        println!("{}", ego_lite_mcp_desktop::build_info::version_line());
+        return;
+    }
     if std::env::args().any(|arg| arg == "--print-resolution") {
         ego_lite_mcp_desktop::locate::print_resolution();
         return;

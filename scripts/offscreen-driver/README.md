@@ -46,7 +46,10 @@ cargo build --manifest-path desktop/Cargo.toml --bin acceptance --features accep
   指定 `seq`，验证点击后的模型结果（实际结果消息、列表/审计/审批状态）。静默成功
   （如 `SessionDetail`/`SessionAudit`）会清除此前失败横幅并恢复上一次显式成功反馈。
   `state.theme` 含 `appearance_observer_registered`、`appearance_notifications` 与
-  `render_count`。`simulate-appearance` 调用与 GPUI `observe_window_appearance` 订阅相同的
+  `render_count`。`state.build_info` / `state.ui_version` 暴露桌面构建期注入的版本
+  （`EGOMCP_VERSION`/`EGOMCP_COMMIT`/`EGOMCP_BUILD_TIME`，本地默认 Cargo 版本；
+  tag 构建为 `0.1.0`），`ui_version` 即侧栏显示的版本；`scripts/ui-theme-acceptance.py`
+  支持 `--expect-build-version` 校验。`simulate-appearance` 调用与 GPUI `observe_window_appearance` 订阅相同的
   观察者处理函数（`VisualTestAppContext` 不分发 AppKit 通知），随后 `notify` 重绘；
   模拟值独立于用户主题偏好。真实操作系统外观通知与原生标题栏行为仍需解锁的
   Intel Mac 单独复验。

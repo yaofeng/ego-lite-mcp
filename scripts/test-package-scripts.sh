@@ -55,11 +55,16 @@ env -u GOOS -u GOARCH CGO_ENABLED=0 "$GO" build -trimpath -o "$TMP/host-fakeego"
 GOOS=darwin GOARCH="$FOREIGN_GOARCH" CGO_ENABLED=0 "$GO" build -trimpath -o "$TMP/foreign-egomcp" ./cmd/egomcp
 GOOS=darwin GOARCH="$FOREIGN_GOARCH" CGO_ENABLED=0 "$GO" build -trimpath -o "$TMP/foreign-egosmoke" ./cmd/egosmoke
 
-# Desktop self-check binary (--print-resolution) for host-run dynamic tests.
-if [ ! -x "$ROOT/desktop/target/debug/ego-lite-mcp-desktop" ]; then
-  "$CARGO" build --manifest-path desktop/Cargo.toml >/dev/null 2>&1 || fail "cannot build desktop self-check binary with cargo"
-fi
+# Desktop self-check binary (--print-resolution / --version) for host-run
+# dynamic tests. Fixture packages use the internal default version, so make
+# sure the cached binary was built with the same embedded version.
+FIXTURE_VERSION="0.1.0-internal.2"
 DESKTOP="$ROOT/desktop/target/debug/ego-lite-mcp-desktop"
+if [ ! -x "$DESKTOP" ] || ! "$DESKTOP" --version 2>/dev/null | grep -qF "EgoLiteMCP ${FIXTURE_VERSION} "; then
+  EGOMCP_VERSION="$FIXTURE_VERSION" EGOMCP_COMMIT=script-test \
+    EGOMCP_BUILD_TIME=2026-12-19T00:00:00Z \
+    "$CARGO" build --manifest-path desktop/Cargo.toml >/dev/null 2>&1 || fail "cannot build desktop self-check binary with cargo"
+fi
 [ -x "$DESKTOP" ] || fail "desktop self-check binary missing: $DESKTOP"
 
 case "$HOST_OS" in

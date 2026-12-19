@@ -158,7 +158,7 @@ platform=${platform}
 commit=${COMMIT}
 build_time=${BUILD_TIME}
 INFO
-    cp packaging/sidecar-README.txt "$stagedir/README.txt"
+    sed "s/0\.1\.0-internal\.2/${VERSION}/g" packaging/sidecar-README.txt > "$stagedir/README.txt"
     local zipname="ego-lite-mcp-$VERSION-sidecar-$suffix.zip"
     rm -f "dist/$zipname"
     (cd "$stagedir" && zip -q -r "$ROOT/dist/$zipname" .)
@@ -195,7 +195,8 @@ INFO
   # Host-runnable install-layout smoke: .app-style layout with the Linux desktop
   # self-check binary (--print-resolution) + Linux sidecar/egosmoke + build-info.
   if command -v cargo >/dev/null 2>&1; then
-    cargo build --manifest-path desktop/Cargo.toml >/dev/null
+    EGOMCP_VERSION="$VERSION" EGOMCP_COMMIT="$COMMIT" EGOMCP_BUILD_TIME="$BUILD_TIME" \
+      cargo build --manifest-path desktop/Cargo.toml >/dev/null
   fi
   if [ -x "$ROOT/desktop/target/debug/ego-lite-mcp-desktop" ]; then
     CHK="$ROOT/build/install-check/EgoLiteMCP.app"
@@ -205,8 +206,8 @@ INFO
     cp "$ROOT/build/sidecar-linux-amd64/egomcp" "$CHK/Contents/Resources/egomcp"
     cp "$ROOT/build/sidecar-linux-amd64/egosmoke" "$CHK/Contents/Resources/egosmoke"
     cp "$ROOT/build/sidecar-linux-amd64/build-info.txt" "$CHK/Contents/Resources/build-info.txt"
-    cp packaging/macos/Info.plist "$CHK/Contents/Info.plist"
-    cp packaging/macos/README.txt "$CHK/Contents/Resources/README.txt"
+    sed "s/0\.1\.0-internal\.2/${VERSION}/g" packaging/macos/Info.plist > "$CHK/Contents/Info.plist"
+    sed "s/0\.1\.0-internal\.2/${VERSION}/g" packaging/macos/README.txt > "$CHK/Contents/Resources/README.txt"
     chmod +x "$CHK/Contents/MacOS/EgoLiteMCP" "$CHK/Contents/Resources/egomcp" "$CHK/Contents/Resources/egosmoke"
     smoke_one linux-install-layout x86_64 "$ROOT/build/fakeego-linux" --app "$CHK"
   else

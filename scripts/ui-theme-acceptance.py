@@ -495,6 +495,16 @@ class Runner:
                 self.check(f"fixture.{screen}.model", st0.get("workspace") == SCREEN_WORKSPACE[screen]
                            and st0.get("fixture_mode") is True,
                            {"workspace": st0.get("workspace")})
+                bi = st0.get("build_info") or {}
+                self.check(f"fixture.{screen}.build_info_and_ui_version",
+                           bool(bi.get("version")) and bi.get("version") != "unknown"
+                           and st0.get("ui_version") == bi.get("version"),
+                           {"build_info": bi, "ui_version": st0.get("ui_version")})
+                if getattr(self.args, "expect_build_version", ""):
+                    self.check(f"fixture.{screen}.expected_build_version",
+                               bi.get("version") == self.args.expect_build_version,
+                               {"version": bi.get("version"),
+                                "expected": self.args.expect_build_version})
                 if screen == "approval-dialog":
                     dlg = (st0.get("sessions") or {}).get("dialog") or {}
                     self.check("fixture.approval_dialog.open", dlg.get("approval_id") == "appr_q4_resume"
@@ -1536,6 +1546,16 @@ class Runner:
                         "audit_tool": s0["audit"]["filter_form"]["tool"]})
             self.check("switch.baseline_focus", (s0.get("theme") or {}).get("focused_field") == "settings-port",
                        s0.get("theme"))
+            bi = s0.get("build_info") or {}
+            self.check("switch.baseline_build_info_and_ui_version",
+                       bool(bi.get("version")) and bi.get("version") != "unknown"
+                       and s0.get("ui_version") == bi.get("version"),
+                       {"build_info": bi, "ui_version": s0.get("ui_version")})
+            if getattr(self.args, "expect_build_version", ""):
+                self.check("switch.baseline_expected_build_version",
+                           bi.get("version") == self.args.expect_build_version,
+                           {"version": bi.get("version"),
+                            "expected": self.args.expect_build_version})
             base_fp = strip_state(s0)
             seq0 = s0["model_meta"]["next_request_seq"]
             th0 = s0.get("theme") or {}
@@ -1794,6 +1814,16 @@ class Runner:
             if not ready:
                 return
             s0 = d.state()
+            bi0 = s0.get("build_info") or {}
+            self.check("runtime.build_info_and_ui_version",
+                       bool(bi0.get("version")) and bi0.get("version") != "unknown"
+                       and s0.get("ui_version") == bi0.get("version"),
+                       {"build_info": bi0, "ui_version": s0.get("ui_version")})
+            if getattr(self.args, "expect_build_version", ""):
+                self.check("runtime.expected_build_version",
+                           bi0.get("version") == self.args.expect_build_version,
+                           {"version": bi0.get("version"),
+                            "expected": self.args.expect_build_version})
             seq0 = s0["model_meta"]["next_request_seq"]
             ws0 = s0["workspace"]
             self.check("runtime.appearance_observer_registered",
@@ -1915,6 +1945,8 @@ def main():
     ap.add_argument("--skip-events", action="store_true")
     ap.add_argument("--skip-persistence", action="store_true")
     ap.add_argument("--skip-stress", action="store_true")
+    ap.add_argument("--expect-build-version", default=os.environ.get("EGOMCP_EXPECT_BUILD_VERSION", ""),
+                    help="assert desktop build_info/UI version injected from the release tag")
     ap.add_argument("--keep", action="store_true")
     args = ap.parse_args()
     driver = Path(args.driver)

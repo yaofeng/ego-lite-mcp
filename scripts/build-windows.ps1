@@ -37,18 +37,28 @@ try {
 }
 
 $target = if ($env:EGOMCP_CARGO_TARGET) { $env:EGOMCP_CARGO_TARGET } else { "" }
-if ($target) {
-    & $cargo build --release --manifest-path desktop/Cargo.toml --target $target
-    if ($LASTEXITCODE -ne 0) { throw "cargo build desktop failed" }
-    $desktopBin = Join-Path $root "desktop\target\$target\release\ego-lite-mcp-desktop.exe"
-} else {
-    & $cargo build --release --manifest-path desktop/Cargo.toml
-    if ($LASTEXITCODE -ne 0) { throw "cargo build desktop failed" }
-    $desktopBin = Join-Path $root "desktop\target\release\ego-lite-mcp-desktop.exe"
+$oldVersionEnv = $env:EGOMCP_VERSION; $oldCommitEnv = $env:EGOMCP_COMMIT; $oldBuildTimeEnv = $env:EGOMCP_BUILD_TIME
+$env:EGOMCP_VERSION = $Version; $env:EGOMCP_COMMIT = $commit; $env:EGOMCP_BUILD_TIME = $buildTime
+try {
+    if ($target) {
+        & $cargo build --release --manifest-path desktop/Cargo.toml --target $target
+        if ($LASTEXITCODE -ne 0) { throw "cargo build desktop failed" }
+        $desktopBin = Join-Path $root "desktop\target\$target\release\ego-lite-mcp-desktop.exe"
+    } else {
+        & $cargo build --release --manifest-path desktop/Cargo.toml
+        if ($LASTEXITCODE -ne 0) { throw "cargo build desktop failed" }
+        $desktopBin = Join-Path $root "desktop\target\release\ego-lite-mcp-desktop.exe"
+    }
+} finally {
+    if ($null -eq $oldVersionEnv) { Remove-Item Env:EGOMCP_VERSION -ErrorAction SilentlyContinue } else { $env:EGOMCP_VERSION = $oldVersionEnv }
+    if ($null -eq $oldCommitEnv) { Remove-Item Env:EGOMCP_COMMIT -ErrorAction SilentlyContinue } else { $env:EGOMCP_COMMIT = $oldCommitEnv }
+    if ($null -eq $oldBuildTimeEnv) { Remove-Item Env:EGOMCP_BUILD_TIME -ErrorAction SilentlyContinue } else { $env:EGOMCP_BUILD_TIME = $oldBuildTimeEnv }
 }
 if (-not (Test-Path $desktopBin)) { throw "desktop binary not found: $desktopBin" }
 Copy-Item -Path $desktopBin -Destination (Join-Path $pkg "EgoLiteMCP.exe") -Force
-Copy-Item -Path (Join-Path $root "packaging\windows\README.txt") -Destination (Join-Path $pkg "README.txt") -Force
+$readmeText = Get-Content -Path (Join-Path $root "packaging\windows\README.txt") -Raw
+$readmeText = $readmeText -replace '0\.1\.0-internal\.2', $Version
+Set-Content -Path (Join-Path $pkg "README.txt") -Value $readmeText -Encoding UTF8
 @"
 version=$Version
 arch=x86_64

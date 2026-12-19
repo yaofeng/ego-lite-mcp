@@ -507,6 +507,13 @@ pub fn run_cli() {
                 v["theme"] = theme_json;
                 v["fixture_mode"] = json!(fixture_data.is_some());
                 v["window_size"] = json!({"width": win_width, "height": win_height});
+                v["build_info"] = json!({
+                    "version": crate::build_info::VERSION,
+                    "commit": crate::build_info::COMMIT,
+                    "build_time": crate::build_info::BUILD_TIME,
+                    "version_line": crate::build_info::version_line(),
+                });
+                v["ui_version"] = json!(crate::views::shell::displayed_version());
                 v["scroll"] = layout["scroll"].clone();
                 if let Some((base, elapsed)) = fixture_clock {
                     v["fixture_clock_unix"] = json!(base + elapsed / 1000);

@@ -305,6 +305,26 @@ if [ "$SIDECAR_ONLY" -eq 0 ] && [ -n "$GUI" ] && [ -f "$GUI" ]; then
     exit 1
   fi
   echo "PASS  desktop.resolution embedded egomcp + local ego-browser"
+  if [ -n "$BUILD_VERSION" ]; then
+    if DESKTOP_VER_OUT=$(env -u EGOMCP_BIN -u EGOMCP_EGO_BROWSER_PATH PATH="$TMP/bin:/usr/bin:/bin:/usr/sbin:/sbin" \
+        "$GUI" --version 2>&1); then
+      desktop_ver_rc=0
+    else
+      desktop_ver_rc=$?
+    fi
+    echo "$DESKTOP_VER_OUT" | sed 's/^/  [version] /'
+    if [ "$desktop_ver_rc" -ne 0 ]; then
+      echo "FAIL: desktop --version exited $desktop_ver_rc"
+      echo "RESULT runtime=tested arch=$EXPECTED format=$PKG_FORMAT host=$HOST_OS/$HOST_ARCH status=fail reason=desktop_version_failed"
+      exit 1
+    fi
+    if ! printf '%s\n' "$DESKTOP_VER_OUT" | grep -qF "EgoLiteMCP ${BUILD_VERSION} "; then
+      echo "FAIL: desktop --version does not match build-info.txt version=$BUILD_VERSION (got: $DESKTOP_VER_OUT)"
+      echo "RESULT runtime=tested arch=$EXPECTED format=$PKG_FORMAT host=$HOST_OS/$HOST_ARCH status=fail reason=desktop_version_mismatch"
+      exit 1
+    fi
+    echo "PASS  desktop.version matches build-info version=$BUILD_VERSION"
+  fi
 fi
 
 # Run smoke without -egomcp so the embedded/sibling sidecar location is exercised.

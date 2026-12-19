@@ -150,15 +150,19 @@ try {
         Remove-Item Env:EGOMCP_BIN -ErrorAction SilentlyContinue
         Remove-Item Env:EGOMCP_EGO_BROWSER_PATH -ErrorAction SilentlyContinue
         $env:PATH = "$bin;$env:SystemRoot\System32;$env:SystemRoot"
+        $verOut = @()
         try {
             $res = & $gui --print-resolution
             if ($LASTEXITCODE -ne 0) { throw "EgoLiteMCP.exe --print-resolution exited $LASTEXITCODE" }
+            $verOut = & $gui --version
+            if ($LASTEXITCODE -ne 0) { throw "EgoLiteMCP.exe --version exited $LASTEXITCODE" }
         } finally {
             $env:PATH = $oldPath
             if ($null -ne $oldBin) { $env:EGOMCP_BIN = $oldBin }
             if ($null -ne $oldEgoEnv) { $env:EGOMCP_EGO_BROWSER_PATH = $oldEgoEnv }
         }
         $res | ForEach-Object { Write-Host "  [resolve] $_" }
+        $verOut | ForEach-Object { Write-Host "  [version] $_" }
         $joined = ($res -join "`n")
         $expectedSidecar = "sidecar=$sidecar"
         if (($joined -notmatch "(?m)^sidecar_found=true$") -or ($joined -notmatch [regex]::Escape($expectedSidecar)) -or ($joined -notmatch "(?m)^ego_browser_found=true$") -or ($joined -notmatch "(?m)^ego_browser_source=path$")) {
@@ -166,6 +170,14 @@ try {
             throw "desktop resolution mismatch (expected sidecar=$sidecar and PATH-resolved ego-browser)"
         }
         Write-Host "PASS  desktop.resolution embedded egomcp.exe + local ego-browser.exe"
+        if ($buildVersion) {
+            $verJoined = ($verOut -join "`n")
+            if ($verJoined -notmatch [regex]::Escape("EgoLiteMCP $buildVersion ")) {
+                Write-Host "RESULT runtime=tested arch=$expected format=pe host=$hostLabel status=fail reason=desktop_version_mismatch"
+                throw "desktop --version does not match build-info.txt version=$buildVersion (got: $verJoined)"
+            }
+            Write-Host "PASS  desktop.version matches build-info version=$buildVersion"
+        }
     }
 
     $smokeOut = & $smoke -ego-browser $EgoBrowser 2>&1

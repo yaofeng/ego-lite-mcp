@@ -48,7 +48,8 @@ build_arch() {
   mkdir -p "$work"
   GOOS=darwin GOARCH="$goarch" CGO_ENABLED=0 "$GO" build -trimpath -ldflags "$LDFLAGS" -o "$work/egomcp" ./cmd/egomcp
   GOOS=darwin GOARCH="$goarch" CGO_ENABLED=0 "$GO" build -trimpath -ldflags "$LDFLAGS" -o "$work/egosmoke" ./cmd/egosmoke
-  "$CARGO" build --release --manifest-path desktop/Cargo.toml --target "$triple"
+  EGOMCP_VERSION="$VERSION" EGOMCP_COMMIT="$COMMIT" EGOMCP_BUILD_TIME="$BUILD_TIME" \
+    "$CARGO" build --release --manifest-path desktop/Cargo.toml --target "$triple"
   cp "desktop/target/${triple}/release/ego-lite-mcp-desktop" "$work/EgoLiteMCP"
   chmod +x "$work/EgoLiteMCP" "$work/egomcp" "$work/egosmoke"
 }
@@ -73,7 +74,8 @@ cp "$WORK/EgoLiteMCP" "$APP/Contents/MacOS/EgoLiteMCP"
 cp "$WORK/egomcp" "$APP/Contents/Resources/egomcp"
 cp "$WORK/egosmoke" "$APP/Contents/Resources/egosmoke"
 cp packaging/macos/Info.plist "$APP/Contents/Info.plist"
-cp packaging/macos/README.txt "$APP/Contents/Resources/README.txt"
+# README text follows the package version (internal default or tag-derived).
+sed "s/0\.1\.0-internal\.2/${VERSION}/g" packaging/macos/README.txt > "$APP/Contents/Resources/README.txt"
 cat > "$APP/Contents/Resources/build-info.txt" <<INFO
 version=${VERSION}
 arch=${ARCH}
@@ -102,7 +104,7 @@ if [ "$NO_DMG" -eq 0 ] && command -v hdiutil >/dev/null 2>&1; then
   rm -rf "$STAGE" "$DMG"
   mkdir -p "$STAGE"
   cp -R "$APP" "$STAGE/EgoLiteMCP.app"
-  cp packaging/macos/README.txt "$STAGE/README.txt"
+  sed "s/0\.1\.0-internal\.2/${VERSION}/g" packaging/macos/README.txt > "$STAGE/README.txt"
   ln -s /Applications "$STAGE/Applications"
   hdiutil create -volname "EgoLite MCP Internal ${VERSION}" -srcfolder "$STAGE" -ov -format UDZO "$DMG" >/dev/null
 fi

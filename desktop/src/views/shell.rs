@@ -70,6 +70,11 @@ fn nav_icon(ws: Workspace) -> &'static str {
     }
 }
 
+/// Version string rendered in the sidebar footer (and checked by acceptance).
+pub(crate) fn displayed_version() -> &'static str {
+    crate::build_info::VERSION
+}
+
 pub(crate) fn sidebar(
     view: &AppView,
     model: &AppModel,
@@ -83,13 +88,10 @@ pub(crate) fn sidebar(
         .as_ref()
         .map(|s| s.network_mode.as_str())
         .unwrap_or("loopback");
-    let version = model
-        .overview
-        .status
-        .as_ref()
-        .map(|s| s.version.as_str())
-        .filter(|v| !v.is_empty())
-        .unwrap_or("0.1.0-internal.2");
+    // GUI version comes from the compile-time tag injection (falling back to
+    // the Cargo package version for internal/local builds), so tag builds show
+    // e.g. 0.1.0 even before the sidecar status arrives.
+    let version = displayed_version();
     let (dot_tone, conn_title, conn_sub) = connection_state(model);
     let (dot_fg, _) = super::tone_colors(theme, dot_tone);
 
