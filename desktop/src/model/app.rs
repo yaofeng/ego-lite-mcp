@@ -1452,8 +1452,12 @@ impl AppModel {
                 Ok(Some(format!("已加载授权请求：{pending} 个待处理")))
             }
             RequestKind::SessionDetail { .. } => {
+                // Detail load/refresh keeps its inline blue "已加载会话详情"
+                // notice inside the detail page only; it must not raise a
+                // second global green "执行结果" banner (which would duplicate
+                // the message and shrink the workspace scroll viewport).
                 self.sessions.apply_session_detail(value)?;
-                Ok(self.sessions.last_result.clone())
+                Ok(None)
             }
             RequestKind::SessionAudit { .. } => {
                 self.sessions.apply_audit_page(value)?;
@@ -1658,7 +1662,7 @@ impl AppModel {
                     .unwrap_or(0);
                 Some(format!("已加载授权请求：{pending} 个待处理"))
             }
-            RequestKind::SessionDetail { .. } => Some("已加载会话详情".into()),
+            RequestKind::SessionDetail { .. } => None,
             RequestKind::SessionAudit { .. } => Some(format!(
                 "已加载会话审计记录：{} 条",
                 value.get("items").and_then(Value::as_array).map(|a| a.len()).unwrap_or(0)
@@ -1724,7 +1728,14 @@ impl AppModel {
         match result {
             Ok(value) => {
                 if stale_state {
-                    if feedback_allowed {
+                    if matches!(
+                        kind,
+                        RequestKind::SessionDetail { .. } | RequestKind::SessionAudit { .. }
+                    ) {
+                        // A newer detail/audit response already updated the
+                        // inline session state; do not raise a global banner.
+                        self.restore_feedback(before);
+                    } else if feedback_allowed {
                         // Key create/rotate carry the one-time secret; preserve
                         // that user-visible side effect even if a background
                         // list refresh (triggered by keys.updated) already
@@ -1995,6 +2006,34 @@ mod tests {
 
     fn ok_session(id: &str, state: &str) -> Value {
         json!({"session": {"id": id, "state": state, "ownership": if state == "waiting_user" { "agentDelegatedToUser" } else { "agent" }}})
+    }
+
+    #[test]
+    fn test_session_detail_uses_inline_result_without_global_banner() {
+        let mut model = AppModel::default();
+        let detail = model.issue_request(AppModel::session_detail_request("s1"));
+        model.apply_response(&detail, Ok(ok_session("s1", "active")));
+        assert_eq!(
+            model.sessions.last_result.as_deref(),
+            Some("已加载会话详情"),
+            "detail page keeps its inline result"
+        );
+        assert_eq!(model.last_action, None, "no duplicate global banner on clean load");
+        assert_eq!(model.last_error, None);
+
+        // A previous explicit operation's global feedback must not be
+        // overwritten by a later detail load/refresh.
+        let cancel = model.issue_request(AppModel::session_cancel_request("s1"));
+        model.apply_response(&cancel, Ok(json!({"session_id": "s1", "canceled": 1})));
+        let cancel_msg = "已取消会话 s1 的在途调用（1 个）";
+        assert_eq!(model.last_action.as_deref(), Some(cancel_msg));
+        let refresh = model.issue_request(AppModel::session_detail_request("s1"));
+        model.apply_response(&refresh, Ok(ok_session("s1", "active")));
+        assert_eq!(model.last_action.as_deref(), Some(cancel_msg));
+        assert_eq!(
+            model.sessions.last_result.as_deref(),
+            Some("已加载会话详情")
+        );
     }
 
     #[test]

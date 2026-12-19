@@ -50,7 +50,10 @@ cargo build --manifest-path desktop/Cargo.toml --bin acceptance --features accep
   模拟值独立于用户主题偏好。真实操作系统外观通知与原生标题栏行为仍需解锁的
   Intel Mac 单独复验。
   会话详情进入时会将 `workspace-scroll` 重置到顶部，返回列表恢复进入前偏移
-  （普通构建同样生效）；`layout.scroll` 可验证两侧滚动偏移。
+  并按当前滚动视口（含全局提示条）校正，使原会话行完整可见且保留 6px 安全边距
+  （普通构建同样生效）；`layout.scroll` 返回偏移及视口 `left/top/bottom/width/height`，
+  可验证两侧滚动与提示条导致的视口变化。详情加载只在页内显示 `已加载会话详情`，
+  不写入全局 `last_action`。
 - 客户端 smoke / 真实 sidecar 模式（原 T25 协议）：
   `state/click/move/scroll/type/key/pump/tick/shot/a11y/layout/message/hold/apply_held/sidecar/quit`。
   `scripts/client-smoke/claude_https_gpui.py` 继续用该模式驱动真实 sidebar/session/approval UI。

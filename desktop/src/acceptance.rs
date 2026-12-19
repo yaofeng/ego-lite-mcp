@@ -882,6 +882,7 @@ fn window_layout_json(window: &WindowHandle<AppView>, cx: &mut VisualTestAppCont
         .read_with(cx, |view, _cx| {
             let offset = view.workspace_scroll.offset();
             let max_offset = view.workspace_scroll.max_offset();
+            let viewport = view.workspace_scroll.bounds();
             let controls = view.control_bounds.borrow();
             let control_bounds: serde_json::Map<String, Value> = controls.iter().map(|(id, bounds)| {
                 (id.clone(), json!({
@@ -894,6 +895,10 @@ fn window_layout_json(window: &WindowHandle<AppView>, cx: &mut VisualTestAppCont
                 "scroll": {
                     "x": offset.x.as_f32(), "y": offset.y.as_f32(),
                     "max_x": max_offset.x.as_f32(), "max_y": max_offset.y.as_f32(),
+                    "left": viewport.origin.x.as_f32(), "top": viewport.origin.y.as_f32(),
+                    "bottom": viewport.bottom().as_f32(),
+                    "width": viewport.size.width.as_f32(),
+                    "height": viewport.size.height.as_f32(),
                 },
                 "control_bounds": control_bounds,
             })

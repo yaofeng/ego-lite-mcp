@@ -678,6 +678,8 @@ class Runner:
                 continue
             for mode in ("light", "dark"):
                 self.run_history_navigation(fixture_path, W, H, mode)
+                if W == 1280:
+                    self.run_clean_detail_return(fixture_path, W, H, mode)
 
     def run_stress_clicks(self, d, st0, screen, mode, W, H, sc, fixture, operation=None):
         tok = THEME[mode]
@@ -863,6 +865,14 @@ class Runner:
                             "audit_total": applied["sessions"].get("audit_total"),
                             "last_result": applied["sessions"].get("last_result"),
                             "sessions_error": applied["sessions"].get("error")})
+                self.check(prefix + ".refresh_has_no_global_banner",
+                           applied.get("last_action") is None
+                           and applied.get("last_error") is None
+                           and applied.get("clipboard_notice") is None,
+                           {"last_action": applied.get("last_action"),
+                            "last_error": applied.get("last_error"),
+                            "clipboard_notice": applied.get("clipboard_notice"),
+                            "sessions_last_result": applied["sessions"].get("last_result")})
         elif screen == "approval-dialog":
             prefix = "stress.%dx%d.approval-dialog.%s" % (W, H, mode)
             approve = [c for c in logical_components(sc, tok["approval_primary"], tol=18)
@@ -933,6 +943,13 @@ class Runner:
                        initial.get("workspace") == "History"
                        and initial["sessions"].get("detail_open") is False,
                        {"workspace": initial.get("workspace"), "sessions": initial["sessions"]})
+            self.check(prefix + ".no_global_banner_before_open",
+                       initial.get("last_action") is None
+                       and initial.get("last_error") is None
+                       and initial.get("clipboard_notice") is None,
+                       {"last_action": initial.get("last_action"),
+                        "last_error": initial.get("last_error"),
+                        "clipboard_notice": initial.get("clipboard_notice")})
             seq0 = initial["model_meta"]["next_request_seq"]
             layout0 = d.layout()
             self.check(prefix + ".list_starts_at_top_and_scrollable",
@@ -961,11 +978,13 @@ class Runner:
                        bool(movements) and movements[-1]["after"]["y"] < 0
                        and all(m["after"]["y"] <= m["before"]["y"] for m in movements),
                        {"movements": movements[-4:]})
-            list_scroll = d.layout()["scroll"]
+            pre_open_layout = d.layout()
+            pre_open_scroll = pre_open_layout["scroll"]
+            pre_open_bounds = (pre_open_layout.get("control_bounds") or {}).get(control)
             list_shot = shots_dir / ("%dx%d-%s-list-scrolled.png" % (W, H, mode))
             d.shot(str(list_shot))
             self.artifacts.setdefault("history_navigation_screenshots", []).append(list_shot.name)
-            saved_y = list_scroll["y"]
+            saved_y = pre_open_scroll["y"]
             result, _ = self.click_control(d, control, W, H, prefix + ".open_detail")
             opened = d.state()
             open_requests = self.requests_after(opened, seq0)
@@ -995,6 +1014,14 @@ class Runner:
                         "audit_total": opened_state["sessions"].get("audit_total"),
                         "last_result": opened_state["sessions"].get("last_result"),
                         "sessions_error": opened_state["sessions"].get("error")})
+            self.check(prefix + ".detail_load_has_no_global_banner",
+                       opened_state.get("last_action") is None
+                       and opened_state.get("last_error") is None
+                       and opened_state.get("clipboard_notice") is None,
+                       {"last_action": opened_state.get("last_action"),
+                        "last_error": opened_state.get("last_error"),
+                        "clipboard_notice": opened_state.get("clipboard_notice"),
+                        "sessions_last_result": opened_state["sessions"].get("last_result")})
             # Entering detail must reset the shared workspace scroll to top so
             # title bar, back and refresh are visible below the fixed header.
             layout_top = d.layout()
@@ -1081,6 +1108,7 @@ class Runner:
                 d.respond(refresh_requests[1]["seq"], {"items": audit_items,
                                                         "total": audit_total})
             applied = d.state()
+            cancel_msg = "已取消会话 %s 的在途调用（2 个）" % sid
             self.check(prefix + ".refresh_keeps_detail_and_loads_audit",
                        applied["sessions"].get("detail_open") is True
                        and applied["sessions"].get("selected_session_id") == sid
@@ -1093,6 +1121,13 @@ class Runner:
                         "audit_total": applied["sessions"].get("audit_total"),
                         "last_result": applied["sessions"].get("last_result"),
                         "sessions_error": applied["sessions"].get("error")})
+            self.check(prefix + ".refresh_does_not_overwrite_global_feedback",
+                       applied.get("last_action") == cancel_msg
+                       and applied.get("last_error") is None
+                       and applied["sessions"].get("last_result") == "已加载会话详情",
+                       {"last_action": applied.get("last_action"),
+                        "last_error": applied.get("last_error"),
+                        "sessions_last_result": applied["sessions"].get("last_result")})
             path = shots_dir / ("%dx%d-%s-detail-refreshed.png" % (W, H, mode))
             shot = d.shot(str(path))
             self.check(prefix + ".screenshot_dims", shot.get("dims") == [W * 2, H * 2], shot)
@@ -1112,14 +1147,39 @@ class Runner:
                         "workspace": returned["workspace"],
                         "seq_before": seq_before_back,
                         "seq_after": returned["model_meta"]["next_request_seq"]})
+            ret_scroll = returned_layout["scroll"]
+            # Expected restore: start from saved_y, then shift minimally so the
+            # clicked row stays inside the current viewport with a 6px safety
+            # margin on both vertical edges (the cancel banner shrank it).
+            content_y0 = pre_open_bounds["y0"] - pre_open_scroll["top"] - saved_y
+            content_y1 = pre_open_bounds["y1"] - pre_open_scroll["top"] - saved_y
+            expected_y = saved_y
+            bottom = content_y1 + ret_scroll["top"] + expected_y
+            if bottom > ret_scroll["bottom"] - 6.0:
+                expected_y -= bottom - (ret_scroll["bottom"] - 6.0)
+            top = content_y0 + ret_scroll["top"] + expected_y
+            if top < ret_scroll["top"] + 6.0:
+                expected_y += (ret_scroll["top"] + 6.0) - top
+            bottom = content_y1 + ret_scroll["top"] + expected_y
+            if bottom > ret_scroll["bottom"] - 6.0:
+                expected_y -= bottom - (ret_scroll["bottom"] - 6.0)
+            expected_y = max(-ret_scroll["max_y"], min(0.0, expected_y))
             self.check(prefix + ".return_restores_list_position",
-                       abs(returned_layout["scroll"]["y"] - saved_y) <= 1.0
-                       and returned_layout["scroll"]["max_y"] > 0,
-                       {"saved_y": saved_y, "returned_scroll": returned_layout["scroll"]})
+                       abs(ret_scroll["y"] - expected_y) <= 0.75
+                       and ret_scroll["max_y"] > 0,
+                       {"saved_y": saved_y, "expected_y": expected_y,
+                        "returned_scroll": ret_scroll})
             row_bounds, row_visible = self.control_bounds_in_layout(returned_layout, control, W, H)
             self.check(prefix + ".returned_row_visible",
                        row_visible and bool(row_bounds),
                        {"control": control, "bounds": row_bounds})
+            self.check(prefix + ".returned_row_safe_margin",
+                       bool(row_bounds)
+                       and row_bounds["x0"] >= 214.0
+                       and row_bounds["x1"] <= W - 12.0
+                       and row_bounds["y0"] >= ret_scroll["top"] + 6.0 - 0.5
+                       and row_bounds["y1"] <= ret_scroll["bottom"] - 6.0 + 0.5,
+                       {"control": control, "bounds": row_bounds, "scroll": ret_scroll})
             returned_shot = shots_dir / ("%dx%d-%s-list-returned.png" % (W, H, mode))
             d.shot(str(returned_shot))
             self.artifacts.setdefault("history_navigation_screenshots", []).append(returned_shot.name)
@@ -1132,6 +1192,132 @@ class Runner:
                             else after_return["y"] < y_returned),
                        {"before": y_returned, "after": after_return["y"],
                         "max_y": after_return["max_y"]})
+        finally:
+            d.quit()
+
+    def run_clean_detail_return(self, fixture_path, W, H, mode):
+        """Regression for the 1280x800 failure: enter detail with no global
+        banner present, verify detail load does not add a duplicate green
+        banner, then return to the exact same list offset and keep the clicked
+        row fully visible with the 6px safety margin (light and dark)."""
+        fixture = json.loads(Path(fixture_path).read_text(encoding="utf-8"))
+        session = fixture["sessions"]["sessions"][-1]
+        sid = session["id"]
+        control = "session-select-" + sid
+        audit_items = fixture["audit_page"]["items"]
+        audit_total = fixture["audit_page"]["total"]
+        prefix = "history_clean.%dx%d.%s" % (W, H, mode)
+        shots_dir = self.out / "screenshots" / "history"
+        shots_dir.mkdir(parents=True, exist_ok=True)
+        d, _ = self.start_fixture(fixture_path, "history",
+                                  "history-clean-%dx%d-%s" % (W, H, mode),
+                                  width=W, height=H)
+        try:
+            d.theme(mode)
+            initial = d.state()
+            self.check(prefix + ".starts_without_global_banner",
+                       initial.get("workspace") == "History"
+                       and initial["sessions"].get("detail_open") is False
+                       and initial.get("last_action") is None
+                       and initial.get("last_error") is None
+                       and initial.get("clipboard_notice") is None,
+                       {"workspace": initial.get("workspace"),
+                        "last_action": initial.get("last_action"),
+                        "last_error": initial.get("last_error"),
+                        "clipboard_notice": initial.get("clipboard_notice")})
+            layout0 = d.layout()
+            self.check(prefix + ".list_scrollable_at_top",
+                       abs(layout0["scroll"]["y"]) < 0.01
+                       and layout0["scroll"]["max_y"] > 0,
+                       {"scroll": layout0["scroll"]})
+            for _ in range(16):
+                layout = d.layout()
+                bounds, visible = self.control_bounds_in_layout(layout, control, W, H)
+                if visible:
+                    break
+                before = layout["scroll"]
+                if before["y"] <= -before["max_y"] + 0.5:
+                    break
+                d.scroll(W - 80, H - 80, -min(320, before["max_y"] + before["y"]))
+            pre_layout = d.layout()
+            pre_scroll = pre_layout["scroll"]
+            pre_bounds, visible = self.control_bounds_in_layout(pre_layout, control, W, H)
+            self.check(prefix + ".row_visible_before_open",
+                       visible and bool(pre_bounds), {"bounds": pre_bounds, "scroll": pre_scroll})
+            saved_y = pre_scroll["y"]
+            seq0 = initial["model_meta"]["next_request_seq"]
+            result, _ = self.click_control(d, control, W, H, prefix + ".open_detail")
+            opened = d.state()
+            open_requests = self.requests_after(opened, seq0)
+            self.check(prefix + ".detail_opened",
+                       result is not None and opened["sessions"].get("detail_open") is True
+                       and opened["sessions"].get("selected_session_id") == sid
+                       and len(open_requests) == 2,
+                       {"selected": opened["sessions"].get("selected_session_id"),
+                        "requests": open_requests})
+            if len(open_requests) == 2:
+                self.assert_request(prefix + ".open_detail_request", open_requests[0],
+                                    "sessions.get", "SessionDetail", {"id": sid})
+                self.assert_request(prefix + ".open_audit_request", open_requests[1],
+                                    "audit.session", "SessionAudit",
+                                    {"session_id": sid, "limit": 50}, origin="Background")
+                d.respond(open_requests[0]["seq"], {"session": session})
+                d.respond(open_requests[1]["seq"], {"items": audit_items, "total": audit_total})
+            opened_state = d.state()
+            layout_top = d.layout()
+            self.check(prefix + ".detail_load_keeps_inline_result_only",
+                       opened_state["sessions"].get("detail_open") is True
+                       and opened_state["sessions"].get("last_result") == "已加载会话详情"
+                       and opened_state.get("last_action") is None
+                       and opened_state.get("last_error") is None
+                       and opened_state.get("clipboard_notice") is None,
+                       {"last_result": opened_state["sessions"].get("last_result"),
+                        "last_action": opened_state.get("last_action"),
+                        "last_error": opened_state.get("last_error"),
+                        "clipboard_notice": opened_state.get("clipboard_notice")})
+            self.check(prefix + ".detail_load_adds_no_global_banner",
+                       abs(layout_top["scroll"]["y"]) < 0.01
+                       and abs(layout_top["scroll"]["top"] - pre_scroll["top"]) <= 0.5
+                       and abs(layout_top["scroll"]["height"] - pre_scroll["height"]) <= 0.5,
+                       {"pre_scroll": pre_scroll, "detail_scroll": layout_top["scroll"]})
+            top_shot = shots_dir / ("%dx%d-%s-clean-detail-top.png" % (W, H, mode))
+            d.shot(str(top_shot))
+            self.artifacts.setdefault("history_navigation_screenshots", []).append(top_shot.name)
+            seq_before_back = opened_state["model_meta"]["next_request_seq"]
+            result, _ = self.click_control(d, "session-back", W, H, prefix + ".back_to_list")
+            returned = d.state()
+            returned_layout = d.layout()
+            ret_scroll = returned_layout["scroll"]
+            self.check(prefix + ".back_returns_without_ipc_or_banner",
+                       result is not None and returned["sessions"].get("detail_open") is False
+                       and returned["workspace"] == "History"
+                       and returned["model_meta"]["next_request_seq"] == seq_before_back
+                       and returned.get("last_action") is None
+                       and returned.get("last_error") is None
+                       and returned.get("clipboard_notice") is None,
+                       {"detail_open": returned["sessions"].get("detail_open"),
+                        "workspace": returned["workspace"],
+                        "seq_before": seq_before_back,
+                        "seq_after": returned["model_meta"]["next_request_seq"],
+                        "last_action": returned.get("last_action"),
+                        "last_error": returned.get("last_error")})
+            self.check(prefix + ".return_restores_exact_offset",
+                       abs(ret_scroll["y"] - saved_y) <= 0.75
+                       and abs(ret_scroll["top"] - pre_scroll["top"]) <= 0.5
+                       and ret_scroll["max_y"] > 0,
+                       {"saved_y": saved_y, "returned_scroll": ret_scroll,
+                        "pre_scroll": pre_scroll})
+            row_bounds, row_visible = self.control_bounds_in_layout(returned_layout, control, W, H)
+            self.check(prefix + ".returned_row_visible_safe_margin",
+                       row_visible and bool(row_bounds)
+                       and row_bounds["x0"] >= 214.0
+                       and row_bounds["x1"] <= W - 12.0
+                       and row_bounds["y0"] >= ret_scroll["top"] + 6.0 - 0.5
+                       and row_bounds["y1"] <= ret_scroll["bottom"] - 6.0 + 0.5,
+                       {"bounds": row_bounds, "scroll": ret_scroll})
+            returned_shot = shots_dir / ("%dx%d-%s-clean-list-returned.png" % (W, H, mode))
+            d.shot(str(returned_shot))
+            self.artifacts.setdefault("history_navigation_screenshots", []).append(returned_shot.name)
         finally:
             d.quit()
 

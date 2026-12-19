@@ -498,8 +498,19 @@ fn four_workspaces_drive_real_go_sidecar() {
     assert!(model.sessions.sessions.iter().any(|s| s.id == sid2 && s.state == "active"));
     // User selects the second session (explicit detail load).
     run_spec(&sidecar, &mut model, AppModel::session_detail_request(&sid2)).expect("select second session");
-    let select_feedback = model.last_action.clone().expect("select feedback");
-    assert_eq!(select_feedback, "已加载会话详情");
+    // Detail load updates the inline blue result inside the detail page but
+    // must not raise a duplicate global green banner or overwrite prior
+    // global feedback.
+    assert_eq!(
+        model.sessions.last_result.as_deref(),
+        Some("已加载会话详情"),
+        "detail response keeps the inline session result"
+    );
+    let select_feedback = model.last_action.clone().expect("prior feedback preserved");
+    assert_eq!(
+        select_feedback, close_feedback,
+        "detail load must not raise a global last_action banner"
+    );
     assert_eq!(model.sessions.selected_session_id.as_deref(), Some(sid2.as_str()));
     // Remote handoff -> selected session detail auto-syncs to waiting_user.
     let h2 = mcp_tool(port, &token, "handoff", json!({"browser_session_id": sid2, "reason": "remote close test"}))

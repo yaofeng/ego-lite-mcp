@@ -211,8 +211,10 @@ pub(crate) fn render(
                 .child(
                     view.record_control(
                         select_control_id,
-                        div()
-                            .id(named_id("session-select", &sess.id))
+                        view.track_row_bounds(
+                            &sess.id,
+                            div()
+                                .id(named_id("session-select", &sess.id))
                             .cursor_pointer()
                             .flex()
                             .flex_row()
@@ -250,6 +252,7 @@ pub(crate) fn render(
                                 )
                                 .flex_none(),
                             ),
+                        ),
                     ),
                 )
                 .child(

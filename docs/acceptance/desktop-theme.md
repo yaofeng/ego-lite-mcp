@@ -72,3 +72,10 @@ python3 scripts/client-smoke/claude_https_gpui.py \
 - Apple Silicon：同 Task 21 缺口，需 arm64 真机运行上述验收。
 - GPUI 0.3.0 外部集成测试无法取得 `TestWindow` 触发 `simulate_appearance_change`（`test_window()` 为 `pub(crate)`）；`VisualTestAppContext` 下 `set_window_appearance(Some(...))` 也不会分发 `observe_window_appearance` 回调。离屏驱动 `simulate-appearance` 因此调用与观察者回调相同的处理函数 `on_window_appearance_observed`，并触发 `notify` → 重绘；验收断言观察者已注册、`appearance_notifications` 每次 `+1`、`render_count` 递增、强制主题不随系统、切回 `system` 立即跟随模拟深/浅色且截图像素/字节变化。**真实 macOS 系统外观通知投递、原生标题栏和托盘生命周期仍列为未覆盖项，需解锁桌面真机复验。**
 - 会话详情滚动（T28）：进入详情重置 `workspace-scroll` 到顶部，返回列表恢复进入前偏移；验收覆盖 1280×800/1100×720 × 亮/暗的“活动历史滚动 → 会话行 → 详情顶部 → 页签/正文滚动与操作 → 返回顶部刷新 → 返回列表位置恢复与再次滚动”，并逐项断言实际请求（方法/类型/来源/参数）与应用后的模型结果。
+
+
+## 7. 详情返回防裁切与提示去重回归（T29 之后）
+
+- 进入详情前无全局提示条的场景（1280×800 亮/暗）：打开详情只显示页内蓝色 `已加载会话详情`，不产生全局绿色“执行结果”提示条，`layout.scroll.top/height` 与进入前一致；返回列表无额外 IPC、偏移精确恢复、原会话行完整可见且保留 6px 安全边距。
+- 存在全局提示条（正文取消操作产生）的场景：返回时按当前视口（含提示条压缩）计算最小位移并复核绘制边界，1280×800 偏移由 `-1280` 微调至约 `-1289`，行底边不超过 `H-6`；1100×720 及原有脚本全部断言保留，期望偏移按行内容坐标与当前视口精确断言。
+- 真实 macOS 系统外观通知、原生标题栏、硬件滚轮仍为待测项。

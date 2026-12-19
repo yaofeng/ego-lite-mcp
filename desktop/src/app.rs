@@ -103,6 +103,20 @@ struct QuitState {
 }
 impl Global for QuitState {}
 
+/// Saved list position for returning from session detail. The target row's
+/// bounds are re-checked against the current layout (including any global
+/// banners that shrink the scroll viewport) before the reveal is applied.
+#[derive(Clone)]
+struct PendingRowReveal {
+    row_id: String,
+    saved_y: f32,
+    old_scroll_top: f32,
+    old_scroll_height: f32,
+    saved_max_y: f32,
+    applied: bool,
+    attempts: u8,
+}
+
 pub(crate) struct AppView {
     pub(crate) model: SharedAppModel,
     pub(crate) slot: Arc<SidecarSlot>,
@@ -113,9 +127,10 @@ pub(crate) struct AppView {
     appearance_window: Option<WindowId>,
     prefs_path: PathBuf,
     pub(crate) workspace_scroll: ScrollHandle,
-    /// History list scroll offset saved when entering session detail; restored
-    /// when returning from detail so the list position is preserved.
-    saved_list_scroll_y: f32,
+    /// Painted bounds of History session rows (keyed by session id), tracked
+    /// in all builds so returning from detail can keep the target row visible.
+    session_row_bounds: Rc<RefCell<HashMap<String, Bounds<gpui::Pixels>>>>,
+    pending_row_reveal: Option<PendingRowReveal>,
     #[cfg(feature = "acceptance")]
     pub(crate) control_bounds: Rc<RefCell<HashMap<String, Bounds<gpui::Pixels>>>>,
     #[cfg(feature = "acceptance")]
@@ -160,7 +175,8 @@ impl AppView {
             appearance_window: None,
             prefs_path,
             workspace_scroll: ScrollHandle::new(),
-            saved_list_scroll_y: 0.0,
+            session_row_bounds: Rc::new(RefCell::new(HashMap::new())),
+            pending_row_reveal: None,
             #[cfg(feature = "acceptance")]
             control_bounds: Rc::new(RefCell::new(HashMap::new())),
             #[cfg(feature = "acceptance")]
@@ -240,6 +256,23 @@ impl AppView {
         {
             element
         }
+    }
+
+    /// Record the painted bounds of a History session row in all builds.
+    pub(crate) fn track_row_bounds(
+        &self,
+        session_id: &str,
+        element: impl IntoElement,
+    ) -> impl IntoElement {
+        let key = session_id.to_string();
+        let rows = self.session_row_bounds.clone();
+        div()
+            .on_children_prepainted(move |children, _window, _cx| {
+                if let Some(bounds) = children.first() {
+                    rows.borrow_mut().insert(key.clone(), *bounds);
+                }
+            })
+            .child(element)
     }
 
     fn observed_system_appearance(&self, appearance: SystemAppearance) -> SystemAppearance {
@@ -395,7 +428,96 @@ impl AppView {
 
     fn reset_workspace_scroll(&mut self) {
         self.workspace_scroll.set_offset(point(px(0.0), px(0.0)));
-        self.saved_list_scroll_y = 0.0;
+        self.pending_row_reveal = None;
+    }
+
+    /// Apply the pending return-from-detail scroll restore. Uses the target
+    /// row's pre-detail content position plus the current scroll viewport
+    /// bounds (which include any active global banners) so the row stays fully
+    /// visible with a 6px safety margin on both edges. A follow-up render
+    /// verifies the painted row bounds against the settled viewport and adjusts
+    /// again if the banner appeared only in the return frame.
+    fn apply_pending_row_reveal(&mut self) -> bool {
+        let Some(mut p) = self.pending_row_reveal.clone() else {
+            return false;
+        };
+        {
+            let m = self.model.borrow();
+            if m.workspace != Workspace::History || m.sessions.detail_open {
+                return false;
+            }
+        }
+        let viewport = self.workspace_scroll.bounds();
+        let viewport_top = viewport.origin.y.as_f32();
+        let viewport_height = viewport.size.height.as_f32();
+        if viewport_height <= 0.0 || p.old_scroll_height <= 0.0 {
+            self.pending_row_reveal = None;
+            return false;
+        }
+        let safe_top = viewport_top + 6.0;
+        let safe_bottom = viewport.bottom().as_f32() - 6.0;
+        if !p.applied {
+            let Some(old_bounds) = self.session_row_bounds.borrow().get(&p.row_id).copied() else {
+                self.pending_row_reveal = None;
+                return false;
+            };
+            // Content coordinates inside workspace-scroll: window y minus the
+            // scroll viewport top and the scroll offset at capture time.
+            let content_top = old_bounds.top().as_f32() - p.old_scroll_top - p.saved_y;
+            let content_bottom = old_bounds.bottom().as_f32() - p.old_scroll_top - p.saved_y;
+            let new_max = (p.saved_max_y + (p.old_scroll_height - viewport_height)).max(0.0);
+            let mut offset = p.saved_y;
+            let bottom = content_bottom + viewport_top + offset;
+            if bottom > safe_bottom {
+                offset -= bottom - safe_bottom;
+            }
+            let top = content_top + viewport_top + offset;
+            if top < safe_top {
+                offset += safe_top - top;
+            }
+            let bottom = content_bottom + viewport_top + offset;
+            if bottom > safe_bottom {
+                offset -= bottom - safe_bottom;
+            }
+            offset = offset.clamp(-new_max, 0.0);
+            self.workspace_scroll.set_offset(point(px(0.0), px(offset)));
+            p.applied = true;
+            p.attempts = 1;
+            self.pending_row_reveal = Some(p);
+            // Verify against the row bounds painted by this frame.
+            return true;
+        }
+        if p.attempts >= 4 {
+            self.pending_row_reveal = None;
+            return false;
+        }
+        let Some(cur_bounds) = self.session_row_bounds.borrow().get(&p.row_id).copied() else {
+            self.pending_row_reveal = None;
+            return false;
+        };
+        let prev_offset = self.workspace_scroll.offset().y.as_f32();
+        let mut offset = prev_offset;
+        let row_top = cur_bounds.top().as_f32();
+        let row_bottom = cur_bounds.bottom().as_f32();
+        if row_bottom + (offset - prev_offset) > safe_bottom {
+            offset -= row_bottom + (offset - prev_offset) - safe_bottom;
+        }
+        if row_top + (offset - prev_offset) < safe_top {
+            offset += safe_top - (row_top + (offset - prev_offset));
+        }
+        if row_bottom + (offset - prev_offset) > safe_bottom {
+            offset -= row_bottom + (offset - prev_offset) - safe_bottom;
+        }
+        let max_y = self.workspace_scroll.max_offset().y.as_f32();
+        offset = offset.clamp(-max_y, 0.0);
+        if (offset - prev_offset).abs() > 0.01 {
+            self.workspace_scroll.set_offset(point(px(0.0), px(offset)));
+            p.attempts += 1;
+            self.pending_row_reveal = Some(p);
+            return true;
+        }
+        self.pending_row_reveal = None;
+        false
     }
 
     pub(crate) fn select_workspace(&mut self, cx: &mut Context<Self>, workspace: Workspace) {
@@ -704,9 +826,18 @@ impl AppView {
             m.workspace == Workspace::History && !m.sessions.detail_open
         };
         if save_list_offset {
-            self.saved_list_scroll_y = self.workspace_scroll.offset().y.as_f32();
+            let viewport = self.workspace_scroll.bounds();
+            self.pending_row_reveal = Some(PendingRowReveal {
+                row_id: id.to_string(),
+                saved_y: self.workspace_scroll.offset().y.as_f32(),
+                old_scroll_top: viewport.origin.y.as_f32(),
+                old_scroll_height: viewport.size.height.as_f32(),
+                saved_max_y: self.workspace_scroll.max_offset().y.as_f32(),
+                applied: false,
+                attempts: 0,
+            });
         } else {
-            self.saved_list_scroll_y = 0.0;
+            self.pending_row_reveal = None;
         }
         let specs = {
             let mut m = self.model.borrow_mut();
@@ -724,11 +855,14 @@ impl AppView {
         let was_open = self.model.borrow().sessions.detail_open;
         self.model.borrow_mut().close_session_detail();
         if was_open {
-            let restore_y = self.saved_list_scroll_y;
-            self.workspace_scroll.set_offset(point(px(0.0), px(restore_y)));
-            self.saved_list_scroll_y = 0.0;
+            if let Some(pending) = self.pending_row_reveal.clone() {
+                self.workspace_scroll.set_offset(point(px(0.0), px(pending.saved_y)));
+            } else {
+                self.workspace_scroll.set_offset(point(px(0.0), px(0.0)));
+            }
         } else {
             self.workspace_scroll.set_offset(point(px(0.0), px(0.0)));
+            self.pending_row_reveal = None;
         }
         cx.notify();
     }
@@ -864,6 +998,10 @@ impl Render for AppView {
             self.render_count += 1;
         }
         self.ensure_appearance_observer(window, cx);
+        let reveal_more = self.apply_pending_row_reveal();
+        if reveal_more {
+            cx.notify();
+        }
         let model = self.snapshot();
         let theme = self.theme_state.theme.clone();
         let stopped = !model.sidecar_running && model.sidecar_line.contains("已停止");
