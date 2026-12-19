@@ -2,7 +2,7 @@
 
 将本机 ego-lite 浏览器通过 Streamable HTTP MCP 提供给远程 Agent，并提供 macOS / Windows 的 GPUI 桌面管理端。
 
-当前进度：**M0 + S1 通过 G0；M1 Go 控制面通过 G1 验收（Task 2–15）；M2 GPUI 桌面管理端（Task 16–17）通过 G2 离屏复测**。M3 内部打包（Task 18）已实现：跨平台打包/冒烟脚本、无外部依赖 `egosmoke`、安装目录内嵌 sidecar 与本机 ego-browser 自动定位、安装包 README 与运维文档。`0.1.0-internal.1` 因导航后域名校验缺陷暂停分发，当前修复版为 **`0.1.0-internal.2`**（越域 302/新标签/批量/延迟跳转读取前复核、`domain_blocked` 阻断与无内容泄露、审计/安全关闭回归；客户端实测见 `docs/clients.md`）。桌面端构建与界面验收清单见 `docs/desktop-management.md`。
+当前进度：**M0 + S1 通过 G0；M1 Go 控制面通过 G1 验收（Task 2–15）；M2 GPUI 桌面管理端（Task 16–17）通过 G2 离屏复测**。M3 内部打包（Task 18）已实现：跨平台打包/冒烟脚本、无外部依赖 `egosmoke`、安装目录内嵌 sidecar 与本机 ego-browser 自动定位、安装包 README 与运维文档。`0.1.0-internal.1` 因导航后域名校验缺陷暂停分发，当前修复版为 **`0.1.0-internal.2`**（`75b0a04`；越域 302/新标签/批量/延迟跳转读取前复核、`domain_blocked` 阻断与无内容泄露、审计/安全关闭回归）。**Task 19 Intel Mac 真机验收通过（98/98，见 `docs/acceptance/intel-mac.md`）；Task 20 客户端互通通过（Codex app-server 直连 33/33、Claude Code HTTPS+GPUI 32/32，见 `docs/acceptance/clients.md` 与 `docs/clients.md`）；Windows x64 桌面交叉检查用真实 `llvm-rc` 通过**；Task 21（Apple Silicon / Windows 11 原生+真机 / 最低 macOS）脚本与缺口见 `docs/acceptance/`。桌面端构建与界面验收清单见 `docs/desktop-management.md`。
 
 M1 已包含：配置/网络校验、SQLite 存储、API Key 鉴权、22 工具权限策略、域名/CDP 白名单/文件规则、脱敏审计与保留期、ego 适配器与 doctor、双协议 Streamable HTTP `/mcp`（2026-07-28 stateless + 2025 旧版 stateful）、会话状态机与显式用户授权恢复、高级能力（page_evaluate / 9 项 CDP 白名单 / 文件上传下载）、本地 NDJSON IPC 与 sidecar 生命周期。详见 `docs/m1-implementation.md`。
 
@@ -25,6 +25,11 @@ scripts/package-internal.sh   内部包编排（macOS 全量构建+冒烟；Linu
 scripts/smoke-sidecar.sh/.ps1 安装目录复制定位校验（--print-resolution）+ egosmoke 冒烟
 scripts/verify-s1.sh  S1 可复现验证脚本
 scripts/e2e_m1.py     M1 端到端调用脚本（IPC + MCP 2026 stateless + 旧版 stateful）
+scripts/verify-real-ego.sh        Task 19 真实 ego-lite 验收入口（platform_checks.py + e2e_m1.py）
+scripts/verify-platform.sh/.ps1   Task 21 macOS / Windows 平台验收脚本
+scripts/lib/platform_checks.py    IPC+MCP 平台检查（doctor/核心链路/4 并发/取消超时/域名/Space）
+scripts/client-smoke/             Task 20 客户端复测脚本（Codex app-server / Claude Code HTTPS+GPUI）
+docs/acceptance/                  验收归档（intel-mac、clients、apple-silicon、windows-11、macos-min）
 ```
 
 ## 快速验证
@@ -77,7 +82,27 @@ scripts/test-package-scripts.sh
 打包脚本按宿主与二进制架构决定运行/静态校验：异架构产物做静态校验并明确标记 `PENDING real run`；本机可运行包运行失败会非零退出；`package-internal.sh` 无论单个架构成败都会生成完整 `SHA256SUMS.txt` 与 `VERIFICATION.txt`（Windows 为 `SHA256SUMS-windows.txt` / `VERIFICATION-windows.txt`）。
 
 - 安装目录启动时桌面端自动定位内嵌 `egomcp`（macOS `Contents/Resources/egomcp` / Windows 同目录 `egomcp.exe`）与本机 `ego-browser`（`EGOMCP_EGO_BROWSER_PATH` → 应用目录/PATH → 常见安装位置）；可用 `EgoLiteMCP --print-resolution` 查看结果。
-- 文档：远程接入 `docs/remote-access.md`、客户端 `docs/clients.md`、权限与审计 `docs/permissions-and-audit.md`、工具矩阵 `docs/tool-matrix.md`、故障排查 `docs/troubleshooting.md`、兼容性矩阵 `docs/compatibility-matrix.md`。
+- 文档：远程接入 `docs/remote-access.md`、客户端 `docs/clients.md`、权限与审计 `docs/permissions-and-audit.md`、工具矩阵 `docs/tool-matrix.md`、故障排查 `docs/troubleshooting.md`、兼容性矩阵 `docs/compatibility-matrix.md`、验收归档 `docs/acceptance/`。
+
+## 平台验收（Task 19 / 20 / 21）
+
+```bash
+# Task 19 真实 ego-lite 验收（macOS 真机；Linux 可用 --allow-fake-ego 自检脚本）
+scripts/verify-real-ego.sh --ego-browser "$(command -v ego-browser)"
+
+# Task 21 macOS 平台验收（Apple Silicon / 最低 macOS；Linux 可 --static-only 静态校验）
+scripts/verify-platform.sh --zip dist/ego-lite-mcp-0.1.0-internal.2-macos-arm64.zip \
+  --arch arm64 --ego-browser "$(command -v ego-browser)" --require-run
+
+# Task 21 Windows 11 平台验收（PowerShell，Windows 真机）
+powershell -ExecutionPolicy Bypass -File scripts\verify-platform.ps1 \
+  -Package dist\ego-lite-mcp-0.1.0-internal.2-windows-amd64.zip -EgoBrowser "C:\path\to\ego-browser.exe"
+
+# Task 20 客户端复测（详见 scripts/client-smoke/README.md）
+python3 scripts/client-smoke/codex_appserver.py --app /path/to/EgoLiteMCP.app
+python3 scripts/client-smoke/claude_https_gpui.py --app /path/to/EgoLiteMCP.app \
+  --harness-bin /path/to/gpui-acceptance --gui-tools /path/to/gpui-tools
+```
 - 未签名内部包仅限内部测试：macOS `xattr -dr com.apple.quarantine ...` / 右键打开；Windows SmartScreen“仍要运行”/`Unblock-File`。正式签名与公证为 Task 22。
 
 S1 真机托盘/窗口复测步骤与已知风险见 `docs/spikes/s1-gpui-ipc.md`；已确认的决策见 `docs/decisions.md`。

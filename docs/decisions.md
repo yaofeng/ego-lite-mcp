@@ -78,7 +78,7 @@ Athena 要求在当前 M0 测试夹具中加入两类场景，并据此约束 Ta
 - **平台无关模型 + GPUI 视图**：所有工作区状态/请求构造/结果解析/错误展示/审批倒计时放在 `desktop/src/model`（Linux 可单测，并驱动真实 Go sidecar 集成测试）；GPUI 视图仅依赖模型与 `Entity<AppView>` 派发动作；事件流按 seq 严格递增且幂等，重启时重置。
 - **审计筛选参数**：Go `store.AuditFilter` 增加 JSON tags（`key_id`/`tool`/`status`/`decision`/`session_id`/`from_ms`/`to_ms`/`limit`/`cursor`），桌面端筛选/分页使用 sidecar 返回的游标栈。
 - **审批显式确认**：任何 sidecar 事件都不会自动创建/提交审批决定；必须打开确认框并显式点击授权/拒绝，过期不可提交。
-- **验证边界**：Linux 上以 `cargo test`（39 单测 + 真实 sidecar 四工作区集成测试）、`verify-s1.sh`、`cargo check --target x86_64-apple-darwin` 验证；Windows 交叉检查受本机缺 `llvm-rc` 限制，留给 Task 21 原生构建/实机验证。
+- **验证边界**：Linux 上以 `cargo test`（含真实 sidecar 四工作区集成测试）、`verify-s1.sh`、`cargo check --target x86_64-apple-darwin` 验证；Windows 交叉检查已用真实 LLVM 18.1.3 `llvm-rc` 在干净目录通过 `cargo check --target x86_64-pc-windows-msvc`（见 `docs/acceptance/windows-11.md`），Windows 原生链接构建/实机运行留给 Task 21。
 
 
 ## G2 复测整改决策（2026-12-19）
@@ -98,7 +98,7 @@ Athena 要求在当前 M0 测试夹具中加入两类场景，并据此约束 Ta
 - **安装目录定位**：桌面端新增 `locate` 模块（`EgoLiteMCP --print-resolution` 可自检）：sidecar 查找顺序 `EGOMCP_BIN` → 可执行同目录 → macOS `Contents/Resources`（`.app` 布局）→ PATH；ego-browser 查找顺序 `EGOMCP_EGO_BROWSER_PATH` → 应用目录 → PATH → 平台常见位置（/Applications 常见 ego-lite app、Homebrew/local/nvm/volta、Windows Programs/npm 等）。桌面启动时把解析到的 ego-browser 通过 `EGOMCP_EGO_BROWSER_PATH` 传给 sidecar。
 - **冒烟无外部依赖**：新增 `cmd/egosmoke`（仅 Go 标准库）：启动 sidecar、等待 `service.started`、IPC `system.status`/`profiles.list`/`keys.create`/`keys.revoke`/`system.shutdown`、HTTP `/mcp` 2026-07-28 `tools/list`（18 核心工具、无高级）与 `tools/call session_list`、错误 token 401、撤销后 403，自动清理临时数据目录；`scripts/smoke-sidecar.sh/.ps1` 先复制安装包到独立临时目录再运行桌面 `--print-resolution` 与 egosmoke（不传 `-egomcp`，验证内嵌 sidecar 自定位）。
 - **打包脚本**：`scripts/build-macos.sh` 原生构建 `.app`（Contents/MacOS/EgoLiteMCP + Contents/Resources/{egomcp,egosmoke,README.txt} + Info.plist）及 zip/dmg；`scripts/build-windows.ps1` 生成 EgoLiteMCP.exe/egomcp.exe/egosmoke.exe zip；`scripts/package-internal.sh` 在 macOS 全量编排+冒烟+SHA256SUMS，在 Linux/CI 生成明确标注的 Go sidecar staging zip 并用安装布局冒烟。未签名内部包均附信任绕过说明（macOS quarantine 移除/右键打开；Windows Unblock-File/仍要运行）；正式签名归档留待 Task 22。
-- **文档**：新增 remote-access / clients / permissions-and-audit / tool-matrix / troubleshooting / compatibility-matrix，客户端实测配置片段待 Task 20 回填，最低 macOS 版本策略 13.0 待 Task 21 实测更新。
+- **文档**：新增 remote-access / clients / permissions-and-audit / tool-matrix / troubleshooting / compatibility-matrix；Task 20 客户端实测已回填（`docs/clients.md`、`docs/acceptance/clients.md`），最低 macOS 版本策略 13.0 待 Task 21 实测更新（`docs/acceptance/macos-min.md`）。
 
 
 ## 域名越权修复与 0.1.0-internal.2（2026-12-19）

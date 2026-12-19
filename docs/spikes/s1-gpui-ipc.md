@@ -91,7 +91,7 @@ cargo test --manifest-path desktop/Cargo.toml
 | `go vet ./...` | PASS | — |
 | Go 交叉编译（`CGO_ENABLED=0`） | **PASS** | `darwin/amd64`、`darwin/arm64`、`windows/amd64` 的 `cmd/...` 全部编译通过（含 Windows Job Object 代码） |
 | macOS 目标 Rust 类型检查 | **PASS** | `MACOSX_DEPLOYMENT_TARGET=13.0 cargo check --target x86_64-apple-darwin` 与 `--target aarch64-apple-darwin` 均 0 错误 0 警告（见下方限制） |
-| Windows 目标 Rust 检查 | 未完成 | `gpui` 的 Windows 清单 build.rs 需要 `llvm-rc`，本机无该工具；Windows GUI 留待 Task 21 真机 |
+| Windows 目标 Rust 检查 | **PASS（2026-12-19 更新）** | 用真实 LLVM 18.1.3 `llvm-rc` 在干净 target 目录执行 `cargo check --target x86_64-pc-windows-msvc` 通过；Windows GUI 链接构建与真机运行留待 Task 21（见 `docs/acceptance/windows-11.md`） |
 
 **macOS 目标类型检查的限制（非真机构建）**：本机不是 macOS，无法链接/运行 AppKit、Metal 二进制。为完成 Rust 类型检查，使用了两个仅本地有效的桩：
 
@@ -148,7 +148,7 @@ otool -l desktop/target/release/ego-lite-mcp-desktop | grep -A3 LC_BUILD_VERSION
 - **托盘集成**：`tray-icon` 在 `applicationDidFinishLaunching` 回调（GPUI `run` 回调时机）中创建。若菜单栏不出现图标或菜单点击无效：窗口会显示 `托盘创建失败：...`（构建失败时）；菜单点击无效时检查 stderr。按计划此时应停止并上报 Athena 选择回退：① 用 `objc2` 直接创建 `NSStatusItem`；② 回退到 `gpui 0.2.2 + gpui-tray 0.3.0`（需完整 Xcode/SDK 并接受更大依赖树）；③ 将托盘延后到 M2。
 - **`runtime_shaders`**：为避免构建机缺少 `xcrun metal` 而启用。若真机启动时窗口空白或 Metal 着色器报错：移除 `gpui_platform` 的 `runtime_shaders` 特性（需要完整 Xcode 的 metal 工具链）重试并记录。
 - **关窗语义**：当前是“关闭窗口 = 销毁窗口并驻留托盘，Show 重建窗口”，不是 AppKit 级隐藏；若验收要求严格隐藏而非重建，请上报后调整。
-- **Windows**：GUI 与 Job Object 未在真机验证；Go 侧 Windows 代码仅通过交叉编译。留待 Task 21。
+- **Windows**：GUI 与 Job Object 未在真机验证；Go 侧 Windows 代码通过交叉编译，Rust 桌面端通过 `cargo check --target x86_64-pc-windows-msvc`（真实 `llvm-rc`）交叉检查；原生构建与实机验证留待 Task 21（`docs/acceptance/windows-11.md`）。
 
 ## 5. 复测回报材料建议
 

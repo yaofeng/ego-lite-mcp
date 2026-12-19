@@ -6,9 +6,9 @@
 
 | 平台 / 架构 | 构建目标 | 本轮（Linux CI 宿主）结果 | 原生验证状态 |
 | --- | --- | --- | --- |
-| macOS Intel（x86_64） | `darwin/amd64` Go sidecar + `x86_64-apple-darwin` GPUI | Go 二进制交叉编译通过；sidecar 暂存包生成；Rust 目标 `cargo check --target x86_64-apple-darwin` 通过 | 完整 `.app`/`.zip`/`.dmg` 需在 Intel Mac 原生运行 `scripts/package-internal.sh`（已排期打包复验）；此前 G2 已在 Intel Mac macOS 26.3.1 离屏/原生进程验证管理端 |
-| macOS Apple Silicon（arm64） | `darwin/arm64` Go sidecar + `aarch64-apple-darwin` GPUI | Go 交叉编译通过；sidecar 暂存包生成；`cargo check`（arm64 目标随 SDK 由 macOS 构建验证） | **未在 Apple Silicon 实机运行**（Task 21） |
-| Windows 11 x64 | `windows/amd64` Go sidecar + `x86_64-pc-windows-msvc` GPUI | Go 交叉编译通过；sidecar 暂存包生成；Rust 交叉 `cargo check` 在本机因缺少 `llvm-rc` 在 `gpui` 构建脚本阶段失败（工具链环境限制，非代码错误） | 需在 Windows 11 原生运行 `scripts/build-windows.ps1` 并实机验证（Task 21） |
+| macOS Intel（x86_64） | `darwin/amd64` Go sidecar + `x86_64-apple-darwin` GPUI | 原生构建 `0.1.0-internal.2`（`75b0a04`）x86_64 zip/dmg；`package-internal.sh --all-arches` PKG_RC=0、x86_64 `runtime=tested status=pass` | **已实机验证**：macOS 26.3.1 Intel，Task 19 回归 98/98 通过（核心 56 + 域名 28 + 加测 14），G2 离屏验收通过；见 `docs/acceptance/intel-mac.md` |
+| macOS Apple Silicon（arm64） | `darwin/arm64` Go sidecar + `aarch64-apple-darwin` GPUI | 原生构建 arm64 zip/dmg；静态校验 PASS（Mach-O arm64、Info.plist、build-info），`runtime=pending` | **未在 Apple Silicon 实机运行**（Task 21）；复测脚本 `scripts/verify-platform.sh`，见 `docs/acceptance/apple-silicon.md` |
+| Windows 11 x64 | `windows/amd64` Go sidecar + `x86_64-pc-windows-msvc` GPUI | Go `windows/amd64` 交叉编译通过（egomcp/egosmoke/fakeego PE32+ x86-64）；Rust 交叉 `cargo check --target x86_64-pc-windows-msvc`（含 `--tests`）在**干净构建目录**用**真实 LLVM 18.1.3 `llvm-rc`**通过（`gpui.lib` 为 1460B `MSVC .res` 含 manifest）；`scripts/verify-platform.ps1` 语法与 `-StaticOnly` 本地自检通过 | **未在 Windows 11 原生构建/实机运行**：`EgoLiteMCP.exe` 需 Windows MSVC 链接与 Windows SDK（`scripts/build-windows.ps1`），随后运行 `scripts/verify-platform.ps1`；见 `docs/acceptance/windows-11.md` |
 | Linux x86_64（开发/CI） | `linux/amd64` Go sidecar + 自检二进制 | Go 全量测试通过；`egosmoke` 对真实 `egomcp`+`fakeego` 通过；安装目录 `.app` 布局解析 + 迁移后冒烟通过；GPUI 窗口不构建（仅用于 IPC/模型/脚本验证） | 非目标发布平台；GPUI 窗口不可用 |
 
 - 当前 Go 构建：`go1.26.x`，`CGO_ENABLED=0 -trimpath`，sqlite 使用纯 Go `modernc.org/sqlite`。
@@ -32,15 +32,15 @@
 | --- | --- |
 | MCP Streamable HTTP 2026-07-28（无状态） | 已实现并通过 fakeego e2e 与真机 MCP 12 步验收；需要 `Mcp-Method`/`Mcp-Name`/`_meta` |
 | MCP 2025-11-25 / 2025-06-18 / 2025-03-26（有状态 `Mcp-Session-Id`） | 已实现；2025-06-18 状态流在 e2e 中验证 |
-| Claude Code | **2.1.347 已实测全链路通过**（隔离 `CLAUDE_CONFIG_DIR`；`claude mcp add --scope user --transport http ... --header "Authorization: Bearer ..."`；HTTP 直连 18 核心工具 + handoff/显式批准/snapshot/close；审计 2026-07-28/stateless）；详见 `docs/clients.md` §3 |
-| Codex | **0.148.0-alpha.9 配置/健康检查通过**：`codex mcp add egolite --url <url> --bearer-token-env-var EGOLITE_TOKEN`，`config.toml` 使用 `bearer_token_env_var`（非旧模板 `http_headers`），`mcp list --json` 识别 streamable_http/bearer_token；**模型未登录导致 MCP 工具全链路未执行**（OpenAI 401 wss://api.openai.com/v1/responses），需登录环境补测；详见 `docs/clients.md` §4 |
-| 本机 HTTPS 反向代理 | **回环自签 CA 代理已实测**：`reverse_proxy` + `allowed_hosts/allowed_origins` + curl/Python MCP 会话链 + 坏 Host/Origin 403 + 审计 stateless 2026-07-28 成功；**真实跨主机/VPN 未覆盖**（双主机复测步骤见 `docs/clients.md` §5） |
+| Claude Code | **2.1.347 已实测全链路通过（`75b0a04` 32/32）**：HTTP 直连与回环 HTTPS 反向代理均通过；隔离 `CLAUDE_CONFIG_DIR`；HTTPS 自定义 CA 经 **`NODE_EXTRA_CA_CERTS`** 注入（未注入报 `UNABLE_TO_VERIFY_LEAF_SIGNATURE`，注入后 Connected）；GPUI History 页**显式审批点击**恢复（非 IPC 自动批准，审计 `session.resumed` `actor=local_user`）；审计 2026-07-28/stateless；详见 `docs/clients.md` §3、`docs/acceptance/clients.md` |
+| Codex | **0.148.0-alpha.9 自带 app-server 客户端直连通过（33/33）**：`codex mcp add --url ... --bearer-token-env-var EGOLITE_TOKEN`（`config.toml` 用 `bearer_token_env_var`），`mcpServerStatus/list` 列出 18 核心工具、`mcpServer/tool/call` 完成 17 步全链路（审计 2025-06-18/stateful，管理 IPC 批准）；**模型驱动在隔离无登录环境为 `blocked_missing_openai_login`（401）**，需已登录 OpenAI 环境补测；详见 `docs/clients.md` §4、`docs/acceptance/clients.md` |
+| 本机 HTTPS 反向代理 | **回环自签 CA 代理已实测**：`reverse_proxy` + `allowed_hosts/allowed_origins`；curl/Python MCP、Claude Code（`NODE_EXTRA_CA_CERTS`）+ GPUI 审批、坏 Host/Origin 403、暂停 403/恢复 200、停止后直连拒绝/代理 502；审计 stateless 2026-07-28 成功；**真实跨主机/VPN 未覆盖**（双主机复测步骤见 `docs/clients.md` §3.4） |
 
 ## 4. 已知缺口与后续任务
 
-- Task 19：Intel Mac 真机完整集成（真实 ego-lite 全链路、4 Space 并发、取消/超时/进程树、崩溃恢复、截图模式、域名阻断等）。
-- Task 20：Codex/Claude Code 真实客户端接入、HTTPS 反向代理、跨主机/VPN（无第二主机时标为未覆盖缺口）。
-- Task 21：Apple Silicon、Windows 11、最低 macOS 版本实测。
+- Task 19：**Intel Mac 真机验收已通过**（`75b0a04` 98/98 + 恢复 17/17 + GUI 20/20，归档 `docs/acceptance/intel-mac.md`）；剩余缺口为真窗口/托盘人工交互、多 Profile 隔离、arm64。
+- Task 20：**Intel Mac 客户端互通已通过**（Codex app-server 客户端直连 33/33、Claude Code HTTPS+GPUI 32/32，归档 `docs/acceptance/clients.md`，复测脚本 `scripts/client-smoke/`）；待测：Codex 模型驱动（需 OpenAI 登录）、真实跨主机/VPN、arm64 真机。
+- Task 21：**待真机**——Apple Silicon（`docs/acceptance/apple-silicon.md`）、Windows 11 原生构建+运行（`docs/acceptance/windows-11.md`，交叉检查已完成）、最低 macOS 13/14/15（`docs/acceptance/macos-min.md`）；验收脚本 `scripts/verify-platform.sh` / `scripts/verify-platform.ps1` 已就绪。
 - Task 22：正式签名/公证流水线（当前仅未签名内部测试包；不得对外宣称正式发布）。
 
 
@@ -90,3 +90,14 @@
 - **初始占位页**：真实新建 Space 初始标签 URL 为 `chrome://newtab/`（不是 `about:blank`）。现有标签检查（`VerifyDomainsAfterAction`）仅精确跳过空 URL、`about:blank` 与 `chrome://newtab/` 这一初始占位页，且不因一个占位页跳过其余标签的校验；`chrome://settings/`、`chrome://newtab`（无斜杠）、`chrome://newtab/?x=1` 及其它内部地址仍被拒绝。显式 `navigate` 目标仍走 `ValidateURL`（仅 http/https），`chrome://newtab/` 等内部地址显式导航继续返回 `domain_not_allowed` 且不触达运行时。
 - **`wait_for` 超时/错误路径**：`wait_for` 无论成功、超时还是上游错误，在请求上下文未取消时都执行动作后域名复核。若等待期间页面延迟跳转到非允许域：当次调用返回 `domain_not_allowed`（`decision=deny`）、会话置 `domain_blocked`，原始上游错误文案（可能含页面文本）不返回给客户端、不写入审计；审计 `wait_for` 行为 `deny/denied/domain_not_allowed`，`result_summary` 仅错误码，无页面内容/越域 URL/标题。若为同域超时：保留原始错误（`upstream_error` 及原始 message），会话保持 `active`，审计为 `allow/error/upstream_error`。
 - **回归测试**：`TestDomainInitialChromeNewTabAndFirstNavigation`（预设白名单新会话：初始 `chrome://newtab/` 下首次允许 `navigate` 成功且 `active`，随后 302 当次 `domain_not_allowed` + `domain_blocked`；显式内部地址全部拒绝且不触达运行时；占位页不掩盖其它越域标签）；`TestDomainWaitForTimeoutPaths`（同域超时保留 `upstream_error`；越域延迟跳转+超时当次阻断且覆盖含哨兵的上游错误）；`TestDomainWaitForTimeoutAudit`（真实 MCP：同域超时 `allow/error/upstream_error`，越域超时 `deny/denied/domain_not_allowed`，响应与审计无哨兵、`result_summary` 仅错误码，安全关闭成功）。
+
+
+## 8. 2026-12-19 验收归档与交叉检查（0.1.0-internal.2 / 75b0a04）
+
+- **Task 19 Intel Mac 归档**：`docs/acceptance/intel-mac.md`（最终 `75b0a04`：核心 56/56、域名 28/28、加测 14/14 共 98/98；恢复 17/17 与 GUI 20/20 于 `5a0fc56` 批次；缺陷链路 `5a0fc56 → 238c066 → 75b0a04`）。可复现脚本 `scripts/verify-real-ego.sh`（Linux 用 `--allow-fake-ego` 自检 35/35 + e2e 12 步通过；真实 ego 断言在 macOS 执行）。
+- **Task 20 归档**：`docs/acceptance/clients.md`、`docs/clients.md`。Codex 自带 app-server 客户端直连 33/33（协议 2025-06-18/stateful；`mcpServerStatus/list` + `mcpServer/tool/call`）；模型驱动分离记录为 `blocked_missing_openai_login`（401）。Claude Code 经回环 HTTPS 代理 32/32（2026-07-28/stateless；`NODE_EXTRA_CA_CERTS` 信任自定义 CA；GPUI 显式审批点击恢复并审计 `session.resumed`）。复测脚本在 `scripts/client-smoke/`（已去硬编码路径、统一脱敏、参数化；GPUI harness 由 `--harness-bin`/`--gui-tools` 指定）。
+- **Task 21 平台验收脚本**：
+  - `scripts/verify-platform.sh`：macOS（arm64/Intel）静态 + `smoke-sidecar.sh` + `scripts/lib/platform_checks.py` + 单实例/生命周期 + MANUAL 窗口托盘清单；异架构/非 Darwin 仅静态并标 PENDING（`--require-run` 拒绝）。已用真实 `75b0a04` Intel ZIP 在 Linux 完成 `--static-only` 自检（18/18 PASS）及 pending/require-run 分支验证。
+  - `scripts/verify-platform.ps1`：Windows 11 x64 静态 + `smoke-sidecar.ps1` + IPC/MCP 核心链路（doctor/18 工具/审批/路径规则/超时取消进程树/loopback 与防火墙提示/单实例）+ MANUAL 清单。已用 PowerShell 7.7.1 解析器语法检查与 `-StaticOnly` 夹具自检（13/13），并在 Linux 上验证 C# LoopbackServer/HTTP MCP 客户端（tools/list 18、tools/call、异步调用）。
+- **Windows x64 桌面交叉检查（真实 `llvm-rc`）**：在 Linux 干净 `CARGO_TARGET_DIR` 中用 Ubuntu noble `llvm-18`（LLVM 18.1.3 `llvm-rc`，非空桩）执行 `cargo check --offline --target x86_64-pc-windows-msvc` 通过（1m03s，`--tests` 2.19s）；资源产物 `gpui.lib` 1460 bytes `MSVC .res` 含完整 manifest；Go `windows/amd64` 交叉编译产出三个 PE32+ x86-64。详见 `docs/acceptance/windows-11.md`。
+- **仍待真机/原生**：Windows 11 原生构建（MSVC 链接 + Windows SDK）与 `verify-platform.ps1` 实跑；Apple Silicon arm64 实跑；最低 macOS 13/14/15 实跑；真实跨主机/VPN；Codex 模型驱动（登录环境）；macOS 真实窗口/托盘人工交互。

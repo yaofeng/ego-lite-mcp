@@ -106,7 +106,7 @@ EGOMCP_EGO_BROWSER_PATH="$PWD/bin/fakeego" \
 - Rust 单元测试 39 项（含 `test_event_seq_idempotent_and_ordered`、`test_secret_visible_once_then_cleared`、`test_audit_filter_pagination_matches_sidecar`、`test_stats_aggregation`、`test_network_mode_risk_warnings`、`test_approval_requires_explicit_decide`、`test_advanced_switches_default_off_and_ack_required`、`test_connection_url_copy`，以及 `instance`/`sidecar_slot` 单实例锁与重启测试）。
 - 真实 Go sidecar 集成测试：`four_workspaces_drive_real_go_sidecar` 启动 `bin/egomcp` + `bin/fakeego`，通过界面同一套模型请求执行器验证概览/Key/监听与数据/活动历史与会话（含 MCP 会话、handoff/resume 显式审批、截图预览、审计游标分页与统计）。
 - `./scripts/verify-s1.sh`（Linux）通过；`cargo check --target x86_64-apple-darwin` 通过（GPUI 管理端视图/壳）。
-- 环境限制：本机 Linux 无 `llvm-rc`，`cargo check --target x86_64-pc-windows-msvc` 在 `gpui` 构建脚本阶段失败（`NotAttempted("llvm-rc")`），属于交叉工具链缺失，非代码错误；Windows 原生构建与实机运行由 Task 21 覆盖。
+- Windows 交叉检查（2026-12-19 更新）：使用 Ubuntu 24.04 `llvm-18` 提供的真实 LLVM 18.1.3 `llvm-rc` 在干净 `CARGO_TARGET_DIR` 下执行 `cargo check --target x86_64-pc-windows-msvc`（含 `--tests`）已通过，`gpui.lib` 为真实 1460B `MSVC .res`（含 manifest）；此前“缺 `llvm-rc` 失败”的限制已解除。Windows 原生链接构建与实机运行仍由 Task 21 在 Windows 11 完成（见 `docs/acceptance/windows-11.md`）。
 - `scripts/e2e_m1.py` 步骤计数覆盖问题已修复（CDP 分支变量改名，fakeego 输出 `ALL PASS (12 steps)`）。
 
 ## 5. 提交记录
