@@ -31,7 +31,7 @@
 | macOS | 内容视图 `viewDidChangeEffectiveAppearance` 监听 `NSWindow.effectiveAppearance`（Aqua/DarkAqua/Vibrant），系统外观或 `NSApplication.appearance` 变化都会触发；`set_window_appearance(Some)` 设置 `NSApplication.appearance` 并停止跟随系统，`None` 恢复跟随 | `gpui_platform_macos-0.3.0/src/window.rs`、`platform.rs` |
 | Windows | 窗口过程处理 `WM_SETTINGCHANGE`（`lParam=="ImmersiveColorSet"`），按 `UISettings::GetColorValue(Foreground)` 重算亮暗并同步原生标题栏 `DWMWA_USE_IMMERSIVE_DARK_MODE`；`set_window_appearance` 为空操作 | `gpui_platform_windows-0.3.0/src/events.rs`、`util.rs`、`window.rs` |
 | 平台限制 | Windows 强制非 System 偏好时原生标题栏仍随系统（GPUI 空操作）；无高对比度处理；`Vibrant*` 需归一 | 同上及 `gpui-0.3.0/src/platform.rs` |
-| 自动化验证 | `TestWindow::simulate_appearance_change` 方法本身为 `pub`，但 `TestAppContext::test_window()` 在 0.3.0 为 `pub(crate)`（外部集成测试无法取得 `TestWindow`）；`open_window_sync` 还会延迟派发一次初始 `appearance_changed`，因此 `desktop/tests/appearance_observer.rs` 断言初始观察记录 = 首帧直接读取 + 1 次延迟初始通知（共 2 条且值一致，之后不重复），并验证主题映射；`ThemeState::apply_system_appearance` 单测覆盖所有外观变体。离屏驱动通过 macOS `set_window_appearance` 触发窗口观察者，覆盖模拟外观 → `ThemeState` → `notify` → 截图重绘；真实 OS 通知仍需真机复验 | `gpui-0.3.0/src/platform/test/window.rs`、`src/app/test_context.rs`、`src/app.rs`、`desktop/tests/appearance_observer.rs` |
+| 自动化验证 | `TestWindow::simulate_appearance_change` 方法本身为 `pub`，但 `TestAppContext::test_window()` 在 0.3.0 为 `pub(crate)`（外部集成测试无法取得 `TestWindow`）；`open_window_sync` 还会延迟派发一次初始 `appearance_changed`，因此 `desktop/tests/appearance_observer.rs` 断言初始观察记录 = 首帧直接读取 + 1 次延迟初始通知（共 2 条且值一致，之后不重复），并验证主题映射；`ThemeState::apply_system_appearance` 单测覆盖所有外观变体。离屏驱动 `simulate-appearance` 调用与 GPUI `observe_window_appearance` 订阅相同的观察者处理函数 `on_window_appearance_observed`（`VisualTestAppContext` 不分发 AppKit 通知，且 `window.appearance_changed` 为 `pub(crate)`），并断言 `appearance_notifications` 递增、`render_count` 递增与截图像素/字节变化，覆盖模拟外观 → `ThemeState` → `notify` → 重绘完整路径；强制浅色/深色不随系统、切回跟随系统立即生效再随系统变化；真实 macOS 系统通知投递仍需真机复验 | `gpui-0.3.0/src/platform/test/window.rs`、`src/app/test_context.rs`、`src/app.rs`、`desktop/tests/appearance_observer.rs` |
 
 ## 3. 审批框事件处理（Athena 修正）
 
@@ -64,3 +64,10 @@
 - **概览 Hero**：中间地址区 `flex_1 + min_w(0)`，MCP URL 与网络模式说明按可用宽度省略，复制按钮 `flex_none` 且始终复制完整地址；左侧状态区固定宽、右侧操作按钮 `flex_none`，1100×720 与长 URL 压力下 `刷新`/`Doctor`/`暂停服务` 全部可见可点。
 - **会话详情标题**：标题栏左侧 `flex_1 + min_w(0)`、标题省略、状态徽标与刷新按钮 `flex_none`；摘要条标题与右栏信息值同样省略；长中文标题下状态徽标与刷新按钮不被挤出。
 - **验收驱动与脚本**：`acceptance --width N --height N`（或 `--size WxH`）可直接指定窗口尺寸；`scripts/ui-theme-acceptance.py` 增加 1280×800 与 1100×720 的亮暗主题压力矩阵（`desktop/testdata/ui_fixture_stress.json`：长中文标题/长 URL/长 Key 名/长理由），并做按钮可见性与点击回归（概览暂停、Keys 撤销/保存、Settings 复制完整 URL、会话详情刷新与状态徽标、审批“授权并继续”）；修正真实 sidecar 阶段强制浅色断言；`gui_vision.py` 按钮色条合并阈值 4→8；`verify-real-ego.sh` 构建 Go 二进制注入 version/commit/build_time ldflags，`--expect-commit` 可直接复跑。
+
+
+## 7. 会话详情滚动与验收脚本精确断言（157ce43 之后）
+
+- **历史滚动 → 会话详情**：`workspace-scroll` 改为由 `ScrollHandle` 显式跟踪（普通构建同样启用）。进入会话详情时记录列表滚动偏移并将详情滚动重置到顶部，保证 84px 标题栏（返回/标题/刷新）位于固定 66px 页头下方可见；返回列表时恢复进入前的列表偏移并保持原行可见。详情正文可独立滚动到页签与操作行（取消在途调用/关闭会话/恢复会话）。1280×800、1100×720 × 亮/暗四组合均有滚轮进入详情、页签切换、正文滚动与操作、返回顶部刷新、返回列表位置恢复与列表再次滚动的回归。
+- **外观模拟**：`simulate-appearance` 走窗口观察者处理函数并触发 `notify` 重绘；验收断言观察者已注册、初始通知计数、每次模拟通知 `+1`、`render_count` 递增、强制主题像素不变、切回 `system` 立即变暗/变亮且截图像素与字节变化。真实 macOS 系统通知投递、原生标题栏、真实滚轮硬件仍列为待测项。
+- **请求与结果精确断言**：驱动 `state.model_meta.requests` 输出稳定变体名 `kind`（如 `KeyRevoke`、`SessionDetail`、`ApprovalDecide`，另附 `kind_debug` 诊断），验收逐项断言 `method`、`kind`、`origin`、完整 `params` 与 `respond` 后的实际模型结果（如 `last_result=已加载会话详情`/`已撤销 Key：…`/`已更新 Key：…`/`已取消会话 … 的在途调用（2 个）`/`已授权恢复（approval …）…`、`audit_rows`/`audit_total`、审批关闭与会话状态）。Keys 撤销与保存使用独立新驱动，互不影响布局与状态。

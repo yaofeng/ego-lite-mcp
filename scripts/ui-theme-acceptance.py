@@ -417,20 +417,37 @@ class Runner:
         return Driver(self.args.driver, fixture=str(fixture), screen=screen, env_extra=env,
                       log_path=str(log), width=width, height=height), env
 
-    def click_control(self, d, control, width, height, check_name):
-        """Click the center of GPUI's reported painted control bounds."""
-        layout = d.layout()
+    @staticmethod
+    def control_bounds_in_layout(layout, control, width, height):
         bounds = (layout.get("control_bounds") or {}).get(control)
         visible = bool(bounds and bounds["x0"] >= 208 and bounds["x1"] <= width - 6
                        and bounds["y0"] >= 66 and bounds["y1"] <= height - 6
                        and bounds["w"] > 0 and bounds["h"] > 0)
+        return bounds, visible
+
+    def visible_control(self, d, control, width, height, check_name):
+        """Assert a recorded control is fully inside the visible content area."""
+        layout = d.layout()
+        bounds, visible = self.control_bounds_in_layout(layout, control, width, height)
         self.check(check_name + ".actual_bounds_visible", visible,
-                   {"control": control, "bounds": bounds})
-        if not visible:
-            return None, bounds
+                   {"control": control, "bounds": bounds, "scroll": layout.get("scroll")})
+        return (bounds if visible else None), layout
+
+    def click_control(self, d, control, width, height, check_name):
+        """Click the center of GPUI's reported painted control bounds."""
+        bounds, layout = self.visible_control(d, control, width, height, check_name)
+        if bounds is None:
+            return None, None
         result = d.click((bounds["x0"] + bounds["x1"]) / 2.0,
                          (bounds["y0"] + bounds["y1"]) / 2.0)
         return result, bounds
+
+    def assert_request(self, name, request, method, kind, params, origin="User"):
+        expected = {"method": method, "kind": kind, "origin": origin, "params": params}
+        actual = {k: (request or {}).get(k) for k in expected}
+        self.check(name, bool(request) and actual == expected,
+                   {"actual": request, "expected": expected})
+        return bool(request) and actual == expected
 
     @staticmethod
     def requests_after(state, seq):
@@ -654,6 +671,7 @@ class Runner:
                         finally:
                             dm.quit()
 
+            self.run_appearance_redraw(fixture_path, W, H)
             if not shutil.which("sips"):
                 self.skip("history_navigation.%dx%d.requires_macos_driver" % (W, H),
                           "macOS offscreen driver and sips are required")
@@ -665,163 +683,247 @@ class Runner:
         tok = THEME[mode]
         seq = st0["model_meta"]["next_request_seq"]
         if screen == "overview":
-            result, _ = self.click_control(d, "ov-pause", W, H,
-                                          "stress.%dx%d.overview.%s.pause" % (W, H, mode))
+            prefix = "stress.%dx%d.overview.%s" % (W, H, mode)
+            result, _ = self.click_control(d, "ov-pause", W, H, prefix + ".pause")
             st = d.state()
             requests = self.requests_after(st, seq)
             request = requests[0] if len(requests) == 1 else {}
-            self.check("stress.%dx%d.overview.%s.pause_button_visible_and_clickable" % (W, H, mode),
-                       result is not None and request.get("kind") == "Pause"
-                       and request.get("params", {}).get("paused") is True,
-                       {"requests": requests})
+            self.assert_request(prefix + ".pause_button_visible_and_clickable", request,
+                                "system.pause", "Pause", {"paused": True})
+            self.check(prefix + ".pause_request_matches_control", result is not None and bool(request),
+                       {"click_result": result, "request": request})
             if request:
-                status = dict(fixture["status"])
+                status = json.loads(json.dumps(fixture["status"]))
                 status["paused"] = True
                 d.respond(request["seq"], status)
                 applied = d.state()
-                self.check("stress.%dx%d.overview.%s.pause_result_applied" % (W, H, mode),
-                           ((applied.get("overview") or {}).get("status") or {}).get("paused") is True,
-                           {"status": (applied.get("overview") or {}).get("status")})
+                expected_msg = "服务已全局暂停：新调用将被拒绝，在途调用已取消"
+                self.check(prefix + ".pause_result_applied",
+                           ((applied.get("overview") or {}).get("status") or {}).get("paused") is True
+                           and (applied.get("overview") or {}).get("last_result") == expected_msg
+                           and applied.get("last_action") == expected_msg
+                           and applied.get("last_error") is None,
+                           {"status": (applied.get("overview") or {}).get("status"),
+                            "last_result": (applied.get("overview") or {}).get("last_result"),
+                            "last_action": applied.get("last_action"),
+                            "last_error": applied.get("last_error")})
+                seq1 = applied["model_meta"]["next_request_seq"]
+                result2, _ = self.click_control(d, "ov-pause", W, H, prefix + ".resume")
+                st2 = d.state()
+                requests2 = self.requests_after(st2, seq1)
+                request2 = requests2[0] if len(requests2) == 1 else {}
+                self.assert_request(prefix + ".resume_button_clickable", request2,
+                                    "system.pause", "Pause", {"paused": False})
+                if request2:
+                    status2 = json.loads(json.dumps(fixture["status"]))
+                    status2["paused"] = False
+                    d.respond(request2["seq"], status2)
+                    applied2 = d.state()
+                    self.check(prefix + ".resume_result_applied",
+                               ((applied2.get("overview") or {}).get("status") or {}).get("paused") is False
+                               and (applied2.get("overview") or {}).get("last_result") == "服务已恢复运行"
+                               and applied2.get("last_action") == "服务已恢复运行"
+                               and applied2.get("last_error") is None,
+                               {"status": (applied2.get("overview") or {}).get("status"),
+                                "last_result": (applied2.get("overview") or {}).get("last_result"),
+                                "last_action": applied2.get("last_action"),
+                                "last_error": applied2.get("last_error")})
         elif screen == "keys" and operation == "revoke":
+            prefix = "stress.%dx%d.keys.%s" % (W, H, mode)
             danger = [c for c in logical_components(sc, tok["danger"], tol=18)
                       if c["w"] >= 40 and c["h"] >= 14 and c["x0"] >= 208
                       and c["x1"] <= W - 6 and c["y0"] >= 70 and c["y1"] <= H - 6]
-            self.check("stress.%dx%d.keys.%s.revoke_button_visible" % (W, H, mode), bool(danger),
+            self.check(prefix + ".revoke_button_visible", bool(danger),
                        {"components": danger[:3]})
             selected_id = st0["keys"]["selected_id"]
-            result, _ = self.click_control(d, "key-revoke", W, H,
-                                          "stress.%dx%d.keys.%s.revoke" % (W, H, mode))
+            selected = next(k for k in st0["keys"]["keys"] if k["id"] == selected_id)
+            result, _ = self.click_control(d, "key-revoke", W, H, prefix + ".revoke")
             st = d.state()
             requests = self.requests_after(st, seq)
             request = requests[0] if len(requests) == 1 else {}
-            self.check("stress.%dx%d.keys.%s.revoke_button_clickable" % (W, H, mode),
-                       result is not None and request.get("kind") == "KeyRevoke"
-                       and request.get("params", {}).get("id") == selected_id,
-                       {"selected_id": selected_id, "requests": requests})
+            self.assert_request(prefix + ".revoke_button_clickable", request,
+                                "keys.revoke", "KeyRevoke", {"id": selected_id})
             if request:
-                key = json.loads(json.dumps(next(k for k in st0["keys"]["keys"]
-                                                if k["id"] == selected_id)))
+                key = json.loads(json.dumps(selected))
                 key["revoked"] = True
+                key["updated_at"] = "2026-12-19T12:00:00Z"
                 d.respond(request["seq"], {"key": key})
                 applied = d.state()
                 actual = next((k for k in applied["keys"]["keys"] if k["id"] == selected_id), {})
-                self.check("stress.%dx%d.keys.%s.revoke_result_applied" % (W, H, mode),
+                self.check(prefix + ".revoke_result_applied",
                            actual.get("revoked") is True
-                           and (applied["keys"].get("last_result") or "").startswith("已撤销 Key"),
-                           {"key": actual, "last_result": applied["keys"].get("last_result")})
+                           and actual.get("status_label") == "已撤销"
+                           and applied["keys"].get("error") is None
+                           and applied["keys"].get("last_result")
+                           == "已撤销 Key：%s（%s）" % (selected["name"], selected_id),
+                           {"key": actual, "last_result": applied["keys"].get("last_result"),
+                            "keys_error": applied["keys"].get("error")})
         elif screen == "keys" and operation == "save":
-            self.check("stress.%dx%d.keys.%s.save_case_is_isolated" % (W, H, mode),
-                       st0["keys"].get("error") is None and st0.get("last_action") is None,
-                       {"keys_error": st0["keys"].get("error"), "last_action": st0.get("last_action")})
+            prefix = "stress.%dx%d.keys.%s" % (W, H, mode)
+            self.check(prefix + ".save_case_is_isolated",
+                       st0["keys"].get("error") is None
+                       and st0["keys"].get("last_result") is None
+                       and st0.get("last_action") is None
+                       and st0.get("last_error") is None
+                       and st0["model_meta"]["next_request_seq"] == 0
+                       and not st0["model_meta"].get("requests"),
+                       {"keys_error": st0["keys"].get("error"),
+                        "keys_last_result": st0["keys"].get("last_result"),
+                        "last_action": st0.get("last_action"),
+                        "requests": st0["model_meta"].get("requests")})
             prim = [c for c in logical_components(sc, tok["primary"], tol=18)
                     if c["w"] >= 40 and c["h"] >= 14 and c["x0"] >= 208
                     and c["x1"] <= W - 6 and c["y0"] >= 80 and c["y1"] <= H - 6]
-            self.check("stress.%dx%d.keys.%s.save_button_visible" % (W, H, mode), bool(prim),
+            self.check(prefix + ".save_button_visible", bool(prim),
                        {"components": prim[:4]})
             selected_id = st0["keys"]["selected_id"]
-            result, _ = self.click_control(d, "key-save-edit", W, H,
-                                          "stress.%dx%d.keys.%s.save" % (W, H, mode))
+            selected = next(k for k in st0["keys"]["keys"] if k["id"] == selected_id)
+            expected_profile = fixture["drafts"]["key_edit_profile"].strip()
+            expected_domains = [part.strip() for part in
+                                fixture["drafts"]["key_edit_domains"].split(",") if part.strip()]
+            expected_ack = bool(fixture["drafts"].get("key_edit_advanced_ack"))
+            expected_params = {
+                "id": selected_id, "profile": expected_profile,
+                "advanced": selected["advanced"], "allowed_domains": expected_domains,
+                "advanced_ack": expected_ack,
+            }
+            result, _ = self.click_control(d, "key-save-edit", W, H, prefix + ".save")
             st = d.state()
             requests = self.requests_after(st, seq)
             request = requests[0] if len(requests) == 1 else {}
-            self.check("stress.%dx%d.keys.%s.save_button_clickable" % (W, H, mode),
-                       result is not None and request.get("kind") == "KeyUpdate"
-                       and request.get("params", {}).get("id") == selected_id,
-                       {"selected_id": selected_id, "requests": requests})
+            self.assert_request(prefix + ".save_button_clickable", request,
+                                "keys.update", "KeyUpdate", expected_params)
             if request:
-                key = json.loads(json.dumps(next(k for k in st0["keys"]["keys"]
-                                                if k["id"] == selected_id)))
-                key["allowed_domains"] = list(request["params"]["allowed_domains"]) + [
-                    "acceptance-saved.example.test"]
+                key = json.loads(json.dumps(selected))
+                key["profile"] = expected_profile
+                key["allowed_domains"] = list(expected_domains)
+                key["advanced"] = selected["advanced"]
+                key["updated_at"] = "2026-12-19T12:00:01Z"
                 d.respond(request["seq"], {"key": key})
                 applied = d.state()
                 actual = next((k for k in applied["keys"]["keys"] if k["id"] == selected_id), {})
-                self.check("stress.%dx%d.keys.%s.save_result_applied" % (W, H, mode),
-                           "acceptance-saved.example.test" in actual.get("allowed_domains", [])
-                           and (applied["keys"].get("last_result") or "").startswith("已更新 Key"),
+                self.check(prefix + ".save_result_applied",
+                           actual.get("allowed_domains") == expected_domains
+                           and actual.get("profile") == expected_profile
+                           and applied["keys"].get("error") is None
+                           and applied["keys"].get("last_result")
+                           == "已更新 Key：%s（%s）" % (selected["name"], selected_id)
+                           and (applied["keys"].get("edit") or {}).get("key_id") == selected_id,
                            {"allowed_domains": actual.get("allowed_domains"),
-                            "last_result": applied["keys"].get("last_result")})
+                            "profile": actual.get("profile"),
+                            "last_result": applied["keys"].get("last_result"),
+                            "keys_error": applied["keys"].get("error")})
         elif screen == "settings":
-            result, _ = self.click_control(d, "settings-copy-url", W, H,
-                                          "stress.%dx%d.settings.%s.copy" % (W, H, mode))
+            prefix = "stress.%dx%d.settings.%s" % (W, H, mode)
+            url = fixture["settings"]["url"]
+            result, _ = self.click_control(d, "settings-copy-url", W, H, prefix + ".copy")
             st = d.state()
-            note = st.get("clipboard_notice") or ""
-            self.check("stress.%dx%d.settings.%s.copy_button_copies_full_url" % (W, H, mode),
-                       result is not None and fixture["settings"]["url"] in note
+            expected_notice = "已复制接入 URL：" + url
+            self.check(prefix + ".copy_button_copies_full_url",
+                       result is not None and st.get("clipboard_notice") == expected_notice
                        and st["model_meta"]["next_request_seq"] == seq,
-                       {"clipboard_notice": note, "seq_before": seq,
-                        "seq_after": st["model_meta"]["next_request_seq"]})
+                       {"clipboard_notice": st.get("clipboard_notice"),
+                        "expected_notice": expected_notice,
+                        "seq_before": seq, "seq_after": st["model_meta"]["next_request_seq"]})
         elif screen == "session-detail":
-            # The whole long title must truncate without pushing the status
-            # pill or the refresh button out of the window.
+            prefix = "stress.%dx%d.session-detail.%s" % (W, H, mode)
             pill_px = sc["bmp"].count_in_region(
                 tok["warning_soft"],
                 int(208 / sc["scale_x"]), int(76 / sc["scale_y"]),
                 int((W - 22) / sc["scale_x"]), int(176 / sc["scale_y"]), tol=8)
-            self.check("stress.%dx%d.session-detail.%s.status_pill_visible" % (W, H, mode),
+            self.check(prefix + ".status_pill_visible",
                        pill_px >= 20, {"warning_soft_pixels": pill_px})
-            result, _ = self.click_control(d, "session-refresh", W, H,
-                                          "stress.%dx%d.session-detail.%s.refresh" % (W, H, mode))
+            result, _ = self.click_control(d, "session-refresh", W, H, prefix + ".refresh")
             st = d.state()
             requests = self.requests_after(st, seq)
-            kinds = [request.get("kind") for request in requests]
-            # Refresh sends sessions.get + audit.session (two sequenced specs).
-            self.check("stress.%dx%d.session-detail.%s.refresh_button_visible_and_clickable" % (W, H, mode),
-                       result is not None and len(requests) == 2
-                       and kinds == ["SessionDetail", "SessionAudit"],
+            selected_id = st0["sessions"]["selected_session_id"]
+            self.check(prefix + ".refresh_button_visible_and_clickable",
+                       result is not None and len(requests) == 2,
                        {"requests": requests})
             if len(requests) == 2:
-                selected_id = st0["sessions"]["selected_session_id"]
+                self.assert_request(prefix + ".refresh_detail_request", requests[0],
+                                    "sessions.get", "SessionDetail", {"id": selected_id})
+                self.assert_request(prefix + ".refresh_audit_request", requests[1],
+                                    "audit.session", "SessionAudit",
+                                    {"session_id": selected_id, "limit": 50}, origin="Background")
                 session = next(s for s in fixture["sessions"]["sessions"] if s["id"] == selected_id)
                 d.respond(requests[0]["seq"], {"session": session})
                 d.respond(requests[1]["seq"], {"items": fixture["audit_page"]["items"],
                                                 "total": fixture["audit_page"]["total"]})
                 applied = d.state()
-                self.check("stress.%dx%d.session-detail.%s.refresh_results_applied" % (W, H, mode),
+                self.check(prefix + ".refresh_results_applied",
                            applied["sessions"].get("detail_open") is True
                            and applied["sessions"].get("selected_session_id") == selected_id
-                           and bool(applied["sessions"].get("audit_rows")),
+                           and len(applied["sessions"].get("audit_rows") or []) == len(fixture["audit_page"]["items"])
+                           and applied["sessions"].get("audit_total") == fixture["audit_page"]["total"]
+                           and applied["sessions"].get("last_result") == "已加载会话详情"
+                           and applied["sessions"].get("error") is None,
                            {"detail_open": applied["sessions"].get("detail_open"),
-                            "audit_rows": len(applied["sessions"].get("audit_rows") or [])})
+                            "audit_rows": len(applied["sessions"].get("audit_rows") or []),
+                            "audit_total": applied["sessions"].get("audit_total"),
+                            "last_result": applied["sessions"].get("last_result"),
+                            "sessions_error": applied["sessions"].get("error")})
         elif screen == "approval-dialog":
+            prefix = "stress.%dx%d.approval-dialog.%s" % (W, H, mode)
             approve = [c for c in logical_components(sc, tok["approval_primary"], tol=18)
                        if c["w"] >= 50 and c["h"] >= 16 and c["x0"] >= 208
                        and c["x1"] <= W - 6 and c["y0"] >= H / 3.0 and c["y1"] <= H - 6]
-            self.check("stress.%dx%d.approval-dialog.%s.approve_button_visible" % (W, H, mode),
+            self.check(prefix + ".approve_button_visible",
                        bool(approve), {"components": approve[:3]})
-            result, _ = self.click_control(d, "approval-approve", W, H,
-                                          "stress.%dx%d.approval-dialog.%s.approve" % (W, H, mode))
+            result, _ = self.click_control(d, "approval-approve", W, H, prefix + ".approve")
             st = d.state()
             requests = self.requests_after(st, seq)
             request = requests[0] if len(requests) == 1 else {}
-            self.check("stress.%dx%d.approval-dialog.%s.approve_button_clickable" % (W, H, mode),
-                       result is not None and request.get("kind") == "ApprovalDecide"
-                       and request.get("params", {}).get("decision") == "approve",
-                       {"requests": requests})
+            target_id = (st0["sessions"].get("dialog") or {}).get("approval_id")
+            self.assert_request(prefix + ".approve_button_clickable", request,
+                                "approvals.decide", "ApprovalDecide",
+                                {"id": target_id, "decision": "approve"})
             if request:
                 approval_id = request["params"]["id"]
                 approval = json.loads(json.dumps(next(a for a in st0["sessions"]["approvals"]
                                                     if a["id"] == approval_id)))
                 approval["status"] = "approved"
+                approval["decided_at"] = "2026-12-19T12:00:02Z"
                 session = next(s for s in fixture["sessions"]["sessions"]
                                if s["id"] == approval["session_id"])
                 session = json.loads(json.dumps(session))
                 session["state"] = "active"
+                session["ownership"] = "agent"
                 session["fresh_read_required"] = True
                 d.respond(request["seq"], {"approval": approval, "session": session})
                 applied = d.state()
-                self.check("stress.%dx%d.approval-dialog.%s.approve_result_applied" % (W, H, mode),
+                applied_approval = next((a for a in applied["sessions"]["approvals"]
+                                         if a["id"] == approval_id), {})
+                applied_session = next((s for s in applied["sessions"]["sessions"]
+                                        if s["id"] == session["id"]), {})
+                self.check(prefix + ".approve_result_applied",
                            applied["sessions"].get("dialog") is None
-                           and "已授权恢复" in (applied["sessions"].get("last_result") or ""),
+                           and applied["sessions"].get("error") is None
+                           and applied_approval.get("status") == "approved"
+                           and applied_session.get("state") == "active"
+                           and applied_session.get("fresh_read_required") is True
+                           and applied["sessions"].get("last_result")
+                           == "已授权恢复（approval %s），Agent 需重新 snapshot 后继续" % approval_id,
                            {"dialog": applied["sessions"].get("dialog"),
-                            "last_result": applied["sessions"].get("last_result")})
+                            "approval": applied_approval,
+                            "session_state": applied_session.get("state"),
+                            "fresh_read_required": applied_session.get("fresh_read_required"),
+                            "last_result": applied["sessions"].get("last_result"),
+                            "sessions_error": applied["sessions"].get("error")})
 
     def run_history_navigation(self, fixture_path, W, H, mode):
-        """Scroll the real History workspace, open a session and refresh it."""
+        """Wheel-scroll History to the session list, open detail at the top,
+        verify back/refresh/body actions and detail scrolling, then return to
+        the restored list position and confirm the list still scrolls."""
         fixture = json.loads(Path(fixture_path).read_text(encoding="utf-8"))
         session = fixture["sessions"]["sessions"][-1]
-        control = "session-select-" + session["id"]
+        sid = session["id"]
+        control = "session-select-" + sid
+        audit_items = fixture["audit_page"]["items"]
+        audit_total = fixture["audit_page"]["total"]
         prefix = "history_navigation.%dx%d.%s" % (W, H, mode)
+        shots_dir = self.out / "screenshots" / "history"
+        shots_dir.mkdir(parents=True, exist_ok=True)
         d, _ = self.start_fixture(fixture_path, "history", "history-nav-%dx%d-%s" % (W, H, mode),
                                   width=W, height=H)
         try:
@@ -832,19 +934,23 @@ class Runner:
                        and initial["sessions"].get("detail_open") is False,
                        {"workspace": initial.get("workspace"), "sessions": initial["sessions"]})
             seq0 = initial["model_meta"]["next_request_seq"]
+            layout0 = d.layout()
+            self.check(prefix + ".list_starts_at_top_and_scrollable",
+                       abs(layout0["scroll"]["y"]) < 0.01 and layout0["scroll"]["max_y"] > 0,
+                       {"scroll": layout0["scroll"]})
             movements = []
             bounds = None
-            before = d.layout()["scroll"]
+            before = layout0["scroll"]
             d.scroll(W - 80, H - 80, -min(320, before["max_y"]))
             after = d.layout()["scroll"]
             movements.append({"before": before, "after": after})
             for _ in range(16):
                 layout = d.layout()
-                bounds = (layout.get("control_bounds") or {}).get(control)
-                if bounds and bounds["y0"] >= 66 and bounds["y1"] <= H - 6:
+                bounds, visible = self.control_bounds_in_layout(layout, control, W, H)
+                if visible:
                     break
                 before = layout["scroll"]
-                if before["y"] <= -before["max_y"]:
+                if before["y"] <= -before["max_y"] + 0.5:
                     break
                 d.scroll(W - 80, H - 80, -320)
                 after = d.layout()["scroll"]
@@ -855,46 +961,320 @@ class Runner:
                        bool(movements) and movements[-1]["after"]["y"] < 0
                        and all(m["after"]["y"] <= m["before"]["y"] for m in movements),
                        {"movements": movements[-4:]})
+            list_scroll = d.layout()["scroll"]
+            list_shot = shots_dir / ("%dx%d-%s-list-scrolled.png" % (W, H, mode))
+            d.shot(str(list_shot))
+            self.artifacts.setdefault("history_navigation_screenshots", []).append(list_shot.name)
+            saved_y = list_scroll["y"]
             result, _ = self.click_control(d, control, W, H, prefix + ".open_detail")
             opened = d.state()
             open_requests = self.requests_after(opened, seq0)
             self.check(prefix + ".session_detail_opened",
                        result is not None and opened["sessions"].get("detail_open") is True
-                       and opened["sessions"].get("selected_session_id") == session["id"]
-                       and [r.get("kind") for r in open_requests] == ["SessionDetail", "SessionAudit"],
+                       and opened["sessions"].get("selected_session_id") == sid
+                       and len(open_requests) == 2,
                        {"selected": opened["sessions"].get("selected_session_id"),
                         "requests": open_requests})
             if len(open_requests) == 2:
+                self.assert_request(prefix + ".open_detail_request", open_requests[0],
+                                    "sessions.get", "SessionDetail", {"id": sid})
+                self.assert_request(prefix + ".open_audit_request", open_requests[1],
+                                    "audit.session", "SessionAudit",
+                                    {"session_id": sid, "limit": 50}, origin="Background")
                 d.respond(open_requests[0]["seq"], {"session": session})
-                d.respond(open_requests[1]["seq"], {"items": fixture["audit_page"]["items"],
-                                                "total": fixture["audit_page"]["total"]})
+                d.respond(open_requests[1]["seq"], {"items": audit_items, "total": audit_total})
+            opened_state = d.state()
+            self.check(prefix + ".open_results_applied",
+                       opened_state["sessions"].get("detail_open") is True
+                       and opened_state["sessions"].get("selected_session_id") == sid
+                       and len(opened_state["sessions"].get("audit_rows") or []) == len(audit_items)
+                       and opened_state["sessions"].get("audit_total") == audit_total
+                       and opened_state["sessions"].get("last_result") == "已加载会话详情"
+                       and opened_state["sessions"].get("error") is None,
+                       {"audit_rows": len(opened_state["sessions"].get("audit_rows") or []),
+                        "audit_total": opened_state["sessions"].get("audit_total"),
+                        "last_result": opened_state["sessions"].get("last_result"),
+                        "sessions_error": opened_state["sessions"].get("error")})
+            # Entering detail must reset the shared workspace scroll to top so
+            # title bar, back and refresh are visible below the fixed header.
+            layout_top = d.layout()
+            self.check(prefix + ".detail_scroll_reset_to_top",
+                       abs(layout_top["scroll"]["y"]) < 0.01
+                       and layout_top["scroll"]["max_y"] > 0,
+                       {"saved_list_y": saved_y, "detail_scroll": layout_top["scroll"]})
+            top_shot = shots_dir / ("%dx%d-%s-detail-top.png" % (W, H, mode))
+            d.shot(str(top_shot))
+            self.artifacts.setdefault("history_navigation_screenshots", []).append(top_shot.name)
+            self.visible_control(d, "session-back", W, H, prefix + ".back_visible_at_top")
+            self.visible_control(d, "session-refresh", W, H, prefix + ".refresh_visible_at_top")
+            # Body tab operation.
+            seq_tab = opened_state["model_meta"]["next_request_seq"]
+            result, _ = self.click_control(d, "session-tab-audit", W, H, prefix + ".tab_audit")
+            tab_state = d.state()
+            self.check(prefix + ".body_tab_switch_usable",
+                       result is not None and tab_state["sessions"].get("detail_tab") == "audit"
+                       and tab_state["model_meta"]["next_request_seq"] == seq_tab,
+                       {"detail_tab": tab_state["sessions"].get("detail_tab"),
+                        "seq_before": seq_tab,
+                        "seq_after": tab_state["model_meta"]["next_request_seq"]})
+            # Body action at the top of the detail page: cancel in-flight call.
+            seq_body = d.state()["model_meta"]["next_request_seq"]
+            result, _ = self.click_control(d, "session-cancel", W, H, prefix + ".body_action")
+            body_state = d.state()
+            body_requests = self.requests_after(body_state, seq_body)
+            body_request = body_requests[0] if len(body_requests) == 1 else {}
+            self.assert_request(prefix + ".body_cancel_request", body_request,
+                                "sessions.cancel", "SessionCancel", {"id": sid})
+            self.check(prefix + ".body_action_clicked", result is not None and bool(body_request),
+                       {"click_result": result, "request": body_request})
+            if body_request:
+                d.respond(body_request["seq"], {"session_id": sid, "canceled": 2})
+                applied_body = d.state()
+                self.check(prefix + ".body_action_result_applied",
+                           applied_body["sessions"].get("error") is None
+                           and applied_body["sessions"].get("last_result")
+                           == "已取消会话 %s 的在途调用（2 个）" % sid,
+                           {"last_result": applied_body["sessions"].get("last_result"),
+                            "sessions_error": applied_body["sessions"].get("error")})
+            # Deliberate detail body scroll down (below-fold rows/info) and back.
+            detail_moves = []
+            for _ in range(4):
+                before = d.layout()["scroll"]
+                if before["y"] <= -before["max_y"] + 0.5:
+                    break
+                d.scroll(W - 80, H - 80, -min(240, before["max_y"] + before["y"]))
+                after = d.layout()["scroll"]
+                detail_moves.append({"before": before, "after": after})
+                if after["y"] >= before["y"]:
+                    break
+            self.check(prefix + ".detail_wheel_scrolls_body",
+                       bool(detail_moves) and detail_moves[-1]["after"]["y"] < 0
+                       and all(m["after"]["y"] <= m["before"]["y"] for m in detail_moves),
+                       {"movements": detail_moves})
+            body_shot = shots_dir / ("%dx%d-%s-detail-body.png" % (W, H, mode))
+            d.shot(str(body_shot))
+            self.artifacts.setdefault("history_navigation_screenshots", []).append(body_shot.name)
+            # Scroll detail back to the top and refresh via actual bounds.
+            for _ in range(16):
+                layout = d.layout()
+                if layout["scroll"]["y"] >= -0.01:
+                    break
+                d.scroll(W - 80, H - 80, 340)
+            layout_back_top = d.layout()
+            self.check(prefix + ".detail_scroll_back_to_top",
+                       abs(layout_back_top["scroll"]["y"]) < 0.01,
+                       {"scroll": layout_back_top["scroll"]})
             seq1 = d.state()["model_meta"]["next_request_seq"]
             result, _ = self.click_control(d, "session-refresh", W, H, prefix + ".refresh_detail")
             refreshed = d.state()
             refresh_requests = self.requests_after(refreshed, seq1)
             self.check(prefix + ".refresh_sent_two_requests",
-                       result is not None
-                       and [r.get("kind") for r in refresh_requests] == ["SessionDetail", "SessionAudit"],
+                       result is not None and len(refresh_requests) == 2,
                        {"requests": refresh_requests})
             if len(refresh_requests) == 2:
+                self.assert_request(prefix + ".refresh_detail_request", refresh_requests[0],
+                                    "sessions.get", "SessionDetail", {"id": sid})
+                self.assert_request(prefix + ".refresh_audit_request", refresh_requests[1],
+                                    "audit.session", "SessionAudit",
+                                    {"session_id": sid, "limit": 50}, origin="Background")
                 d.respond(refresh_requests[0]["seq"], {"session": session})
-                d.respond(refresh_requests[1]["seq"], {"items": fixture["audit_page"]["items"],
-                                                "total": fixture["audit_page"]["total"]})
+                d.respond(refresh_requests[1]["seq"], {"items": audit_items,
+                                                        "total": audit_total})
             applied = d.state()
             self.check(prefix + ".refresh_keeps_detail_and_loads_audit",
                        applied["sessions"].get("detail_open") is True
-                       and applied["sessions"].get("selected_session_id") == session["id"]
-                       and bool(applied["sessions"].get("audit_rows"))
-                       and "审计记录" in (applied["sessions"].get("last_result") or ""),
+                       and applied["sessions"].get("selected_session_id") == sid
+                       and len(applied["sessions"].get("audit_rows") or []) == len(audit_items)
+                       and applied["sessions"].get("audit_total") == audit_total
+                       and applied["sessions"].get("last_result") == "已加载会话详情"
+                       and applied["sessions"].get("error") is None,
                        {"detail_open": applied["sessions"].get("detail_open"),
                         "audit_rows": len(applied["sessions"].get("audit_rows") or []),
-                        "last_result": applied["sessions"].get("last_result")})
-            path = self.out / "screenshots" / "history" / ("%dx%d-%s-detail-refreshed.png" % (W, H, mode))
-            path.parent.mkdir(parents=True, exist_ok=True)
+                        "audit_total": applied["sessions"].get("audit_total"),
+                        "last_result": applied["sessions"].get("last_result"),
+                        "sessions_error": applied["sessions"].get("error")})
+            path = shots_dir / ("%dx%d-%s-detail-refreshed.png" % (W, H, mode))
             shot = d.shot(str(path))
             self.check(prefix + ".screenshot_dims", shot.get("dims") == [W * 2, H * 2], shot)
             self.check_theme_pixels(prefix + ".theme_redrawn", path, mode, W)
             self.artifacts.setdefault("history_navigation_screenshots", []).append(path.name)
+            # Back to the list: prior scroll position is restored and both
+            # scroll areas (list and detail) remain usable.
+            seq_before_back = applied["model_meta"]["next_request_seq"]
+            result, _ = self.click_control(d, "session-back", W, H, prefix + ".back_to_list")
+            returned = d.state()
+            returned_layout = d.layout()
+            self.check(prefix + ".back_returns_to_list_without_ipc",
+                       result is not None and returned["sessions"].get("detail_open") is False
+                       and returned["workspace"] == "History"
+                       and returned["model_meta"]["next_request_seq"] == seq_before_back,
+                       {"detail_open": returned["sessions"].get("detail_open"),
+                        "workspace": returned["workspace"],
+                        "seq_before": seq_before_back,
+                        "seq_after": returned["model_meta"]["next_request_seq"]})
+            self.check(prefix + ".return_restores_list_position",
+                       abs(returned_layout["scroll"]["y"] - saved_y) <= 1.0
+                       and returned_layout["scroll"]["max_y"] > 0,
+                       {"saved_y": saved_y, "returned_scroll": returned_layout["scroll"]})
+            row_bounds, row_visible = self.control_bounds_in_layout(returned_layout, control, W, H)
+            self.check(prefix + ".returned_row_visible",
+                       row_visible and bool(row_bounds),
+                       {"control": control, "bounds": row_bounds})
+            returned_shot = shots_dir / ("%dx%d-%s-list-returned.png" % (W, H, mode))
+            d.shot(str(returned_shot))
+            self.artifacts.setdefault("history_navigation_screenshots", []).append(returned_shot.name)
+            y_returned = returned_layout["scroll"]["y"]
+            d.scroll(W - 80, H - 80, 180 if y_returned < -10 else -180)
+            after_return = d.layout()["scroll"]
+            self.check(prefix + ".list_scrolls_again_after_return",
+                       after_return["y"] != y_returned
+                       and (after_return["y"] > y_returned if y_returned < -10
+                            else after_return["y"] < y_returned),
+                       {"before": y_returned, "after": after_return["y"],
+                        "max_y": after_return["max_y"]})
+        finally:
+            d.quit()
+
+    def run_appearance_redraw(self, fixture, W, H):
+        """Fixture-level appearance simulation regression at 1280x800 and
+        1100x720: simulate-appearance must run the window appearance observer
+        callback (count), notify and repaint; forced themes ignore system
+        appearance; switching back to System applies the simulated value
+        immediately; subsequent changes follow it."""
+        prefix = "appearance.%dx%d" % (W, H)
+        shots_dir = self.out / "screenshots" / "appearance"
+        shots_dir.mkdir(parents=True, exist_ok=True)
+        has_decoder = bool(shutil.which("sips"))
+        d, _ = self.start_fixture(fixture, "overview", "appearance-%dx%d" % (W, H),
+                                  width=W, height=H)
+        shots = {}
+        try:
+            s0 = d.state()
+            th0 = s0.get("theme") or {}
+            self.check(prefix + ".observer_registered",
+                       th0.get("appearance_observer_registered") is True
+                       and th0.get("appearance_notifications", 0) >= 1
+                       and th0.get("render_count", 0) >= 1,
+                       th0)
+            self.check(prefix + ".starts_system_light",
+                       th0.get("preference") == "system" and th0.get("mode") == "light"
+                       and th0.get("system_mode") == "light",
+                       th0)
+            d.theme("light")
+            s1 = d.state()
+            th1 = s1.get("theme") or {}
+            self.check(prefix + ".forced_light_mode",
+                       th1.get("preference") == "light" and th1.get("mode") == "light"
+                       and th1.get("system_mode") == "light",
+                       th1)
+            p_forced_light = shots_dir / ("%dx%d-forced-light.png" % (W, H))
+            d.shot(str(p_forced_light))
+            shots["forced_light"] = p_forced_light
+            if has_decoder:
+                self.check_theme_pixels(prefix + ".forced_light_pixels", p_forced_light, "light", W)
+            else:
+                self.skip(prefix + ".forced_light_pixels", "sips/PIL image decoder unavailable")
+            n1 = th1.get("appearance_notifications", 0)
+            r1 = th1.get("render_count", 0)
+            d.simulate("dark")
+            s2 = d.state()
+            th2 = s2.get("theme") or {}
+            self.check(prefix + ".forced_light_ignores_simulated_dark",
+                       th2.get("preference") == "light" and th2.get("mode") == "light"
+                       and th2.get("system_mode") == "dark",
+                       th2)
+            self.check(prefix + ".simulated_dark_runs_observer_and_redraw",
+                       th2.get("appearance_notifications") == n1 + 1
+                       and th2.get("appearance_observer_registered") is True
+                       and th2.get("render_count", 0) > r1,
+                       {"before": th1, "after": th2})
+            p_after_dark = shots_dir / ("%dx%d-forced-light-after-sim-dark.png" % (W, H))
+            d.shot(str(p_after_dark))
+            shots["forced_light_after_dark"] = p_after_dark
+            if has_decoder:
+                self.check_theme_pixels(prefix + ".forced_light_stays_light", p_after_dark, "light", W)
+            else:
+                self.skip(prefix + ".forced_light_stays_light", "sips/PIL image decoder unavailable")
+            n2 = th2.get("appearance_notifications", 0)
+            r2 = th2.get("render_count", 0)
+            d.theme("system")
+            s3 = d.state()
+            th3 = s3.get("theme") or {}
+            self.check(prefix + ".system_switch_follows_simulated_dark_immediately",
+                       th3.get("preference") == "system" and th3.get("mode") == "dark"
+                       and th3.get("system_mode") == "dark"
+                       and th3.get("appearance_notifications") == n2,
+                       th3)
+            self.check(prefix + ".system_dark_redraws",
+                       th3.get("render_count", 0) > r2,
+                       {"before": r2, "after": th3.get("render_count")})
+            p_system_dark = shots_dir / ("%dx%d-system-dark.png" % (W, H))
+            d.shot(str(p_system_dark))
+            shots["system_dark"] = p_system_dark
+            if has_decoder:
+                self.check_theme_pixels(prefix + ".system_dark_pixels", p_system_dark, "dark", W)
+                self.check(prefix + ".system_dark_differs_from_forced_light",
+                           p_system_dark.read_bytes() != p_forced_light.read_bytes(), {})
+            else:
+                self.skip(prefix + ".system_dark_pixels", "sips/PIL image decoder unavailable")
+            r3 = th3.get("render_count", 0)
+            d.simulate("light")
+            s4 = d.state()
+            th4 = s4.get("theme") or {}
+            self.check(prefix + ".system_follows_simulated_light",
+                       th4.get("preference") == "system" and th4.get("mode") == "light"
+                       and th4.get("system_mode") == "light",
+                       th4)
+            self.check(prefix + ".simulated_light_runs_observer_and_redraw",
+                       th4.get("appearance_notifications") == n2 + 1
+                       and th4.get("render_count", 0) > r3,
+                       {"before": th3, "after": th4})
+            p_system_light = shots_dir / ("%dx%d-system-light.png" % (W, H))
+            d.shot(str(p_system_light))
+            shots["system_light"] = p_system_light
+            if has_decoder:
+                self.check_theme_pixels(prefix + ".system_light_pixels", p_system_light, "light", W)
+                self.check(prefix + ".system_light_differs_from_system_dark",
+                           p_system_light.read_bytes() != p_system_dark.read_bytes(), {})
+            else:
+                self.skip(prefix + ".system_light_pixels", "sips/PIL image decoder unavailable")
+            # Symmetric forced-dark path: system light must not override it.
+            d.theme("dark")
+            s5 = d.state()
+            th5 = s5.get("theme") or {}
+            self.check(prefix + ".forced_dark_mode",
+                       th5.get("preference") == "dark" and th5.get("mode") == "dark",
+                       th5)
+            n5 = th5.get("appearance_notifications", 0)
+            r5 = th5.get("render_count", 0)
+            d.simulate("light")
+            s6 = d.state()
+            th6 = s6.get("theme") or {}
+            self.check(prefix + ".forced_dark_ignores_simulated_light",
+                       th6.get("preference") == "dark" and th6.get("mode") == "dark"
+                       and th6.get("system_mode") == "light",
+                       th6)
+            self.check(prefix + ".forced_dark_simulated_light_runs_observer_and_redraw",
+                       th6.get("appearance_notifications") == n5 + 1
+                       and th6.get("render_count", 0) > r5,
+                       {"before": th5, "after": th6})
+            p_forced_dark_after_light = shots_dir / ("%dx%d-forced-dark-after-sim-light.png" % (W, H))
+            d.shot(str(p_forced_dark_after_light))
+            shots["forced_dark_after_light"] = p_forced_dark_after_light
+            if has_decoder:
+                self.check_theme_pixels(prefix + ".forced_dark_stays_dark",
+                                        p_forced_dark_after_light, "dark", W)
+            else:
+                self.skip(prefix + ".forced_dark_stays_dark", "sips/PIL image decoder unavailable")
+            d.theme("system")
+            s7 = d.state()
+            th7 = s7.get("theme") or {}
+            self.check(prefix + ".system_switch_follows_simulated_light_immediately",
+                       th7.get("preference") == "system" and th7.get("mode") == "light"
+                       and th7.get("system_mode") == "light",
+                       th7)
+            self.artifacts.setdefault("appearance_screenshots", []).extend(
+                p.name for p in shots.values())
         finally:
             d.quit()
 
@@ -922,6 +1302,13 @@ class Runner:
                        s0.get("theme"))
             base_fp = strip_state(s0)
             seq0 = s0["model_meta"]["next_request_seq"]
+            th0 = s0.get("theme") or {}
+            self.check("switch.baseline_appearance_observer_registered",
+                       th0.get("appearance_observer_registered") is True
+                       and th0.get("appearance_notifications", 0) >= 1
+                       and th0.get("render_count", 0) >= 1,
+                       th0)
+            prev = s0
             for cmd_name, fn, expect_mode in [
                 ("theme_light", lambda: d.theme("light"), "light"),
                 ("theme_dark", lambda: d.theme("dark"), "dark"),
@@ -929,25 +1316,52 @@ class Runner:
                 ("simulate_dark", lambda: d.simulate("dark"), "dark"),
                 ("simulate_light", lambda: d.simulate("light"), "light"),
             ]:
+                prev_th = prev.get("theme") or {}
                 fn()
                 st = d.state()
-                self.check(f"switch.{cmd_name}.mode", (st.get("theme") or {}).get("mode") == expect_mode,
-                           st.get("theme"))
+                th = st.get("theme") or {}
+                self.check(f"switch.{cmd_name}.mode", th.get("mode") == expect_mode, th)
+                if cmd_name.startswith("simulate_"):
+                    self.check(f"switch.{cmd_name}.runs_observer_callback",
+                               th.get("appearance_notifications") == prev_th.get("appearance_notifications", 0) + 1
+                               and th.get("appearance_observer_registered") is True,
+                               {"before": prev_th, "after": th})
+                    self.check(f"switch.{cmd_name}.triggers_redraw",
+                               th.get("render_count", 0) > prev_th.get("render_count", 0),
+                               {"before": prev_th.get("render_count"), "after": th.get("render_count")})
                 diff = json_diff(base_fp, strip_state(st))
                 self.check(f"switch.{cmd_name}.preserves_model_drafts_focus_dialog", not diff,
                            {"diff": diff[:8]})
                 self.check(f"switch.{cmd_name}.no_extra_ipc", st["model_meta"]["next_request_seq"] == seq0,
                            {"seq_before": seq0, "seq_after": st["model_meta"]["next_request_seq"]})
+                prev = st
             # Forced preference ignores system appearance; back to system follows it.
             d.theme("dark")
+            prior = d.state()
             d.simulate("light")
             st = d.state()
-            self.check("switch.forced_dark_ignores_system_light", (st.get("theme") or {}).get("mode") == "dark",
-                       st.get("theme"))
+            th = st.get("theme") or {}
+            self.check("switch.forced_dark_ignores_system_light",
+                       th.get("preference") == "dark" and th.get("mode") == "dark"
+                       and th.get("system_mode") == "light",
+                       th)
+            self.check("switch.forced_dark_observer_and_redraw",
+                       th.get("appearance_notifications")
+                       == (prior.get("theme") or {}).get("appearance_notifications", 0) + 1
+                       and th.get("render_count", 0) > (prior.get("theme") or {}).get("render_count", 0),
+                       {"before": prior.get("theme"), "after": th})
+            before_system = d.state()
             d.theme("system")
             st = d.state()
-            self.check("switch.system_follows_current_appearance", (st.get("theme") or {}).get("mode") == "light",
-                       st.get("theme"))
+            th = st.get("theme") or {}
+            self.check("switch.system_follows_current_appearance",
+                       th.get("preference") == "system" and th.get("mode") == "light"
+                       and th.get("system_mode") == "light",
+                       th)
+            self.check("switch.system_switch_redraws",
+                       th.get("render_count", 0)
+                       > (before_system.get("theme") or {}).get("render_count", 0),
+                       {"before": before_system.get("theme"), "after": th})
             # Countdown: T+10s tick then theme switch keeps remaining (no reset).
             d.theme("dark")
             d.tick(10000)
@@ -1146,6 +1560,10 @@ class Runner:
             s0 = d.state()
             seq0 = s0["model_meta"]["next_request_seq"]
             ws0 = s0["workspace"]
+            self.check("runtime.appearance_observer_registered",
+                       (s0.get("theme") or {}).get("appearance_observer_registered") is True
+                       and (s0.get("theme") or {}).get("appearance_notifications", 0) >= 1,
+                       s0.get("theme"))
             d.theme("dark")
             s1 = d.state()
             d.theme("light")
@@ -1165,33 +1583,63 @@ class Runner:
                        {"seq_before": seq0, "seq_after": s2["model_meta"]["next_request_seq"]})
             # Forced light must ignore simulated system appearance; switching
             # back to System follows the simulated value and subsequent changes.
-            notifications_before = (s2.get("theme") or {}).get("appearance_notifications", 0)
+            theme_before = s2.get("theme") or {}
+            notifications_before = theme_before.get("appearance_notifications", 0)
+            render_before = theme_before.get("render_count", 0)
             d.simulate("dark")
             s3 = d.state()
+            th3 = s3.get("theme") or {}
             self.check("runtime.forced_light_ignores_simulated_dark",
-                       (s3.get("theme") or {}).get("mode") == "light"
-                       and (s3.get("theme") or {}).get("system_mode") == "dark",
-                       s3.get("theme"))
+                       th3.get("preference") == "light" and th3.get("mode") == "light"
+                       and th3.get("system_mode") == "dark",
+                       th3)
             self.check("runtime.simulated_dark_runs_platform_observer",
-                       (s3.get("theme") or {}).get("appearance_notifications", 0) > notifications_before,
-                       {"before": notifications_before, "after": s3.get("theme")})
+                       th3.get("appearance_notifications") == notifications_before + 1
+                       and th3.get("appearance_observer_registered") is True,
+                       {"before": theme_before, "after": th3})
+            self.check("runtime.simulated_dark_triggers_redraw",
+                       th3.get("render_count", 0) > render_before,
+                       {"before": render_before, "after": th3.get("render_count")})
             forced_light_path = runtime_shots / "forced-light-after-dark.png"
             d.shot(str(forced_light_path))
             self.check_theme_pixels("runtime.forced_light_redrawn_after_dark", forced_light_path, "light")
+            self.check("runtime.forced_light_after_dark_pixels_unchanged",
+                       forced_light_path.read_bytes() == light_path.read_bytes(), {})
+            n3 = th3.get("appearance_notifications", 0)
+            r3 = th3.get("render_count", 0)
             d.theme("system")
             s4 = d.state()
+            th4 = s4.get("theme") or {}
             self.check("runtime.system_preference_follows_simulated_dark",
-                       (s4.get("theme") or {}).get("mode") == "dark", s4.get("theme"))
+                       th4.get("preference") == "system" and th4.get("mode") == "dark"
+                       and th4.get("system_mode") == "dark"
+                       and th4.get("appearance_notifications") == n3,
+                       th4)
+            self.check("runtime.system_switch_to_dark_redraws",
+                       th4.get("render_count", 0) > r3,
+                       {"before": r3, "after": th4.get("render_count")})
             dark_path = runtime_shots / "system-dark.png"
             d.shot(str(dark_path))
             self.check_theme_pixels("runtime.system_dark_redrawn", dark_path, "dark")
+            self.check("runtime.system_dark_differs_from_forced_light",
+                       dark_path.read_bytes() != forced_light_path.read_bytes(), {})
+            r4 = th4.get("render_count", 0)
             d.simulate("light")
             s5 = d.state()
+            th5 = s5.get("theme") or {}
             self.check("runtime.system_preference_follows_simulated_light",
-                       (s5.get("theme") or {}).get("mode") == "light", s5.get("theme"))
+                       th5.get("preference") == "system" and th5.get("mode") == "light"
+                       and th5.get("system_mode") == "light",
+                       th5)
+            self.check("runtime.simulated_light_runs_platform_observer_and_redraw",
+                       th5.get("appearance_notifications") == n3 + 1
+                       and th5.get("render_count", 0) > r4,
+                       {"before": th4, "after": th5})
             system_light_path = runtime_shots / "system-light.png"
             d.shot(str(system_light_path))
             self.check_theme_pixels("runtime.system_light_redrawn", system_light_path, "light")
+            self.check("runtime.system_light_differs_from_system_dark",
+                       system_light_path.read_bytes() != dark_path.read_bytes(), {})
             self.artifacts["runtime_screenshots"] = [
                 light_path.name, forced_light_path.name, dark_path.name, system_light_path.name]
         finally:

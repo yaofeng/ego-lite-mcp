@@ -41,11 +41,16 @@ cargo build --manifest-path desktop/Cargo.toml --bin acceptance --features accep
 
   `layout` 返回 `workspace-scroll` 的当前/最大偏移和控件绘制边界
   （`control_bounds`，逻辑像素）。验收脚本按边界的中心点击，不再估算坐标。
-  `state.model_meta.requests` 保留最近请求；`respond` 仅在夹具模式可用，
-  用于把确定性响应应用到指定 `seq`，验证点击后的模型结果。
-  `simulate-appearance` 通过 macOS `set_window_appearance` 触发真实窗口观察者，
-  再沿 `ThemeState → notify → 重绘` 更新内容；模拟值独立于用户主题偏好。
-  真实操作系统外观通知与原生标题栏行为仍需解锁的 Intel Mac 单独复验。
+  `state.model_meta.requests` 保留最近请求（`kind` 为稳定变体名，另附 `kind_debug`、
+  `method`、`origin`、`params`）；`respond` 仅在夹具模式可用，用于把确定性响应应用到
+  指定 `seq`，验证点击后的模型结果（实际结果消息、列表/审计/审批状态）。
+  `state.theme` 含 `appearance_observer_registered`、`appearance_notifications` 与
+  `render_count`。`simulate-appearance` 调用与 GPUI `observe_window_appearance` 订阅相同的
+  观察者处理函数（`VisualTestAppContext` 不分发 AppKit 通知），随后 `notify` 重绘；
+  模拟值独立于用户主题偏好。真实操作系统外观通知与原生标题栏行为仍需解锁的
+  Intel Mac 单独复验。
+  会话详情进入时会将 `workspace-scroll` 重置到顶部，返回列表恢复进入前偏移
+  （普通构建同样生效）；`layout.scroll` 可验证两侧滚动偏移。
 - 客户端 smoke / 真实 sidecar 模式（原 T25 协议）：
   `state/click/move/scroll/type/key/pump/tick/shot/a11y/layout/message/hold/apply_held/sidecar/quit`。
   `scripts/client-smoke/claude_https_gpui.py` 继续用该模式驱动真实 sidebar/session/approval UI。
@@ -63,5 +68,6 @@ python3 scripts/ui-theme-acceptance.py \
 生成 6 屏 × 亮/暗 12 张 1280×800@2x（2560×1600）PNG、成对 `state` 对比、运行中切换/焦点/草稿/
 倒计时回归、远程关闭会话与撤销 Key 的审批自动关框回归（两套配色）、偏好持久化与非法文件回退；
 可选 `--egomcp`/`--ego-browser` 追加真实 sidecar 主题切换无额外 IPC 检查。
-压力矩阵还覆盖两种尺寸 × 亮/暗主题下的活动历史滚轮滚动、会话详情进入与刷新，
-以及外观变化后的截图像素重绘断言。
+压力矩阵还覆盖两种尺寸 × 亮/暗主题下的活动历史滚轮滚动、会话详情进入（重置顶部）、
+页签/正文滚动与操作、返回列表位置恢复与刷新，以及两种尺寸下的外观模拟观察者计数、
+`render_count` 与截图像素重绘断言；所有点击按 `layout.control_bounds` 实际边界执行。

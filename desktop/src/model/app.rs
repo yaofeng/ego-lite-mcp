@@ -163,6 +163,42 @@ pub enum RequestKind {
     SessionRecover { id: String },
 }
 
+impl RequestKind {
+    /// Stable variant name used by acceptance logs/assertions.
+    pub fn name(&self) -> &'static str {
+        match self {
+            RequestKind::Status => "Status",
+            RequestKind::Doctor => "Doctor",
+            RequestKind::Pause => "Pause",
+            RequestKind::OverviewTodayStats => "OverviewTodayStats",
+            RequestKind::OverviewYesterdayStats => "OverviewYesterdayStats",
+            RequestKind::OverviewRecent => "OverviewRecent",
+            RequestKind::KeysList => "KeysList",
+            RequestKind::ProfilesList => "ProfilesList",
+            RequestKind::KeyCreate => "KeyCreate",
+            RequestKind::KeyRotate { .. } => "KeyRotate",
+            RequestKind::KeySetDisabled { .. } => "KeySetDisabled",
+            RequestKind::KeyUpdate => "KeyUpdate",
+            RequestKind::KeyRevoke { .. } => "KeyRevoke",
+            RequestKind::SettingsGet => "SettingsGet",
+            RequestKind::SettingsUpdate => "SettingsUpdate",
+            RequestKind::AuditQuery => "AuditQuery",
+            RequestKind::AuditNextPage => "AuditNextPage",
+            RequestKind::AuditPrevPage => "AuditPrevPage",
+            RequestKind::AuditStats => "AuditStats",
+            RequestKind::Screenshot { .. } => "Screenshot",
+            RequestKind::SessionsList => "SessionsList",
+            RequestKind::ApprovalsList => "ApprovalsList",
+            RequestKind::SessionDetail { .. } => "SessionDetail",
+            RequestKind::SessionAudit { .. } => "SessionAudit",
+            RequestKind::ApprovalDecide { .. } => "ApprovalDecide",
+            RequestKind::SessionCancel { .. } => "SessionCancel",
+            RequestKind::SessionClose { .. } => "SessionClose",
+            RequestKind::SessionRecover { .. } => "SessionRecover",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RequestOrigin {
     /// Explicit user action: its latest success/error feedback must remain

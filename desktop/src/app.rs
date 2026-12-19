@@ -23,8 +23,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use gpui::{
     App, Bounds, ClipboardItem, Context, Entity, FocusHandle, Global, KeyDownEvent, QuitMode,
-    Render, Subscription, TitlebarOptions, Window, WindowAppearance, WindowBounds,
-    WindowHandle, WindowId, WindowOptions, div, prelude::*, px, rgb, size,
+    Render, ScrollHandle, Subscription, TitlebarOptions, Window, WindowAppearance, WindowBounds,
+    WindowHandle, WindowId, WindowOptions, div, point, prelude::*, px, rgb, size,
 };
 use gpui_platform::application;
 use serde_json::json;
@@ -112,14 +112,18 @@ pub(crate) struct AppView {
     appearance_sub: Option<Subscription>,
     appearance_window: Option<WindowId>,
     prefs_path: PathBuf,
-    #[cfg(feature = "acceptance")]
-    pub(crate) workspace_scroll: gpui::ScrollHandle,
+    pub(crate) workspace_scroll: ScrollHandle,
+    /// History list scroll offset saved when entering session detail; restored
+    /// when returning from detail so the list position is preserved.
+    saved_list_scroll_y: f32,
     #[cfg(feature = "acceptance")]
     pub(crate) control_bounds: Rc<RefCell<HashMap<String, Bounds<gpui::Pixels>>>>,
     #[cfg(feature = "acceptance")]
     simulated_system_appearance: Option<SystemAppearance>,
     #[cfg(feature = "acceptance")]
     pub(crate) appearance_notifications: u64,
+    #[cfg(feature = "acceptance")]
+    pub(crate) render_count: u64,
 }
 
 fn map_gpui_appearance(appearance: WindowAppearance) -> SystemAppearance {
@@ -155,14 +159,16 @@ impl AppView {
             appearance_sub: None,
             appearance_window: None,
             prefs_path,
-            #[cfg(feature = "acceptance")]
-            workspace_scroll: gpui::ScrollHandle::new(),
+            workspace_scroll: ScrollHandle::new(),
+            saved_list_scroll_y: 0.0,
             #[cfg(feature = "acceptance")]
             control_bounds: Rc::new(RefCell::new(HashMap::new())),
             #[cfg(feature = "acceptance")]
             simulated_system_appearance: None,
             #[cfg(feature = "acceptance")]
             appearance_notifications: 0,
+            #[cfg(feature = "acceptance")]
+            render_count: 0,
         }
     }
 
@@ -173,6 +179,11 @@ impl AppView {
 
     pub(crate) fn theme_preference(&self) -> ThemePreference {
         self.theme_state.preference
+    }
+
+    #[cfg(feature = "acceptance")]
+    pub(crate) fn appearance_observer_registered(&self) -> bool {
+        self.appearance_sub.is_some()
     }
 
     #[allow(dead_code)]
@@ -255,10 +266,22 @@ impl AppView {
         }
     }
 
-    /// Test/acceptance hook for a platform appearance override. Acceptance
-    /// builds only record the simulated value here; the driver changes the
-    /// platform appearance separately so the normal observer and redraw path
-    /// must run before the new theme becomes visible.
+    /// Shared window-appearance observer body. GPUI's `observe_window_appearance`
+    /// subscription below calls this; the offscreen acceptance driver invokes
+    /// the same handler because `VisualTestAppContext` does not deliver AppKit
+    /// `viewDidChangeEffectiveAppearance` callbacks. Delivery of the real OS
+    /// notification remains a separate manual/real-system item.
+    fn on_window_appearance_observed(
+        &mut self,
+        appearance: SystemAppearance,
+        cx: &mut Context<Self>,
+    ) {
+        self.apply_system_appearance(appearance, cx);
+    }
+
+    /// Test/acceptance hook: simulate a window appearance change through the
+    /// observer callback path (state update, notification count and repaint),
+    /// so the full appearance -> ThemeState -> render flow is exercised.
     #[allow(dead_code)]
     pub(crate) fn simulate_system_appearance(
         &mut self,
@@ -268,10 +291,11 @@ impl AppView {
         #[cfg(feature = "acceptance")]
         {
             self.simulated_system_appearance = Some(appearance);
-            let _ = cx;
+            self.on_window_appearance_observed(appearance, cx);
+            cx.notify();
         }
         #[cfg(not(feature = "acceptance"))]
-        self.apply_system_appearance(appearance, cx);
+        self.on_window_appearance_observed(appearance, cx);
     }
 
     /// Change the persisted preference (跟随系统 / 浅色 / 深色). Forced themes
@@ -322,7 +346,7 @@ impl AppView {
         self.appearance_sub = Some(cx.observe_window_appearance(window, |view, window, cx| {
             let appearance = view
                 .observed_system_appearance(map_gpui_appearance(window.appearance()));
-            view.apply_system_appearance(appearance, cx);
+            view.on_window_appearance_observed(appearance, cx);
         }));
         #[cfg(target_os = "macos")]
         {
@@ -369,8 +393,17 @@ impl AppView {
         }
     }
 
+    fn reset_workspace_scroll(&mut self) {
+        self.workspace_scroll.set_offset(point(px(0.0), px(0.0)));
+        self.saved_list_scroll_y = 0.0;
+    }
+
     pub(crate) fn select_workspace(&mut self, cx: &mut Context<Self>, workspace: Workspace) {
+        let changed = self.model.borrow().workspace != workspace;
         self.model.borrow_mut().select_workspace(workspace);
+        if changed {
+            self.reset_workspace_scroll();
+        }
         cx.notify();
     }
 
@@ -666,17 +699,37 @@ impl AppView {
     /// Open the session detail sub-page (from overview, history or approval
     /// list): switches to the History workspace and loads detail + audit rows.
     pub(crate) fn open_session(&mut self, cx: &mut Context<Self>, id: &str) {
+        let save_list_offset = {
+            let m = self.model.borrow();
+            m.workspace == Workspace::History && !m.sessions.detail_open
+        };
+        if save_list_offset {
+            self.saved_list_scroll_y = self.workspace_scroll.offset().y.as_f32();
+        } else {
+            self.saved_list_scroll_y = 0.0;
+        }
         let specs = {
             let mut m = self.model.borrow_mut();
             m.select_workspace(Workspace::History);
             m.session_open_requests(id)
         };
+        // Always enter the detail page at the top so the title bar, back and
+        // refresh controls stay visible below the fixed page header.
+        self.workspace_scroll.set_offset(point(px(0.0), px(0.0)));
         self.send_specs(cx, specs);
         cx.notify();
     }
 
     pub(crate) fn close_session_detail(&mut self, cx: &mut Context<Self>) {
+        let was_open = self.model.borrow().sessions.detail_open;
         self.model.borrow_mut().close_session_detail();
+        if was_open {
+            let restore_y = self.saved_list_scroll_y;
+            self.workspace_scroll.set_offset(point(px(0.0), px(restore_y)));
+            self.saved_list_scroll_y = 0.0;
+        } else {
+            self.workspace_scroll.set_offset(point(px(0.0), px(0.0)));
+        }
         cx.notify();
     }
 
@@ -706,6 +759,7 @@ impl AppView {
             m.sessions.close_detail();
             m.audit.select(id);
         }
+        self.reset_workspace_scroll();
         cx.notify();
     }
 
@@ -805,6 +859,10 @@ impl AppView {
 
 impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(feature = "acceptance")]
+        {
+            self.render_count += 1;
+        }
         self.ensure_appearance_observer(window, cx);
         let model = self.snapshot();
         let theme = self.theme_state.theme.clone();
@@ -832,7 +890,6 @@ impl Render for AppView {
             .px(px(22.0))
             .py(px(18.0))
             .child(views::render_workspace(self, &model, &theme, cx));
-        #[cfg(feature = "acceptance")]
         let workspace_scroll = workspace_scroll.track_scroll(&self.workspace_scroll);
 
         let content_area = div()

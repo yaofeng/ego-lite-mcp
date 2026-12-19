@@ -94,7 +94,8 @@ pub(crate) fn render(
                 .flex_row()
                 .items_center()
                 .gap(px(12.0))
-                .child(
+                .child(view.record_control_flex_none(
+                    "session-back",
                     div()
                         .id("session-back")
                         .flex_none()
@@ -109,7 +110,7 @@ pub(crate) fn render(
                         .cursor_pointer()
                         .on_click(cx.listener(|view, _, _, cx| view.close_session_detail(cx)))
                         .child("← 返回"),
-                )
+                ))
                 .child(
                     div()
                         .flex_1()
@@ -335,7 +336,8 @@ pub(crate) fn render(
         } else {
             (theme.text_muted, theme.surface, theme.border)
         };
-        tabs = tabs.child(
+        tabs = tabs.child(view.record_control(
+            format!("session-tab-{}", tab.id()),
             div()
                 .id(format!("session-tab-{}", tab.id()))
                 .px(px(12.0))
@@ -358,7 +360,7 @@ pub(crate) fn render(
                     tab.label(),
                     sessions.audit_rows.iter().filter(|r| tab.matches(r)).count()
                 )),
-        );
+        ));
     }
 
     let filtered: Vec<_> = sessions
@@ -567,24 +569,27 @@ pub(crate) fn render(
         .flex_row()
         .items_center()
         .gap(px(8.0))
-        .child(
+        .child(view.record_control_flex_none(
+            "session-cancel",
             secondary_button("session-cancel", "取消在途调用", theme)
                 .on_click(cx.listener(move |view, _, _, cx| {
                     view.session_cancel(cx, &sid_cancel)
                 })),
-        )
-        .child(
+        ))
+        .child(view.record_control_flex_none(
+            "session-close",
             danger_button("session-close", "关闭会话", theme)
                 .on_click(cx.listener(move |view, _, _, cx| {
                     view.session_close(cx, &sid_close)
                 })),
-        )
-        .child(
+        ))
+        .child(view.record_control_flex_none(
+            "session-recover",
             secondary_button("session-recover", "恢复会话", theme)
                 .on_click(cx.listener(move |view, _, _, cx| {
                     view.session_recover(cx, &sid_recover)
                 })),
-        );
+        ));
     content = content.child(actions_row);
     let right = div().w(px(280.0)).flex_none().flex().flex_col().gap(px(12.0)).child(info_card).child(preview);
     content = content.child(

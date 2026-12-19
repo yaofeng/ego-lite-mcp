@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     AppContext, Modifiers, Point, ScrollDelta, ScrollEvent, TouchPhase, VisualTestAppContext,
-    WindowAppearance, WindowHandle, point, px, size,
+    WindowHandle, point, px, size,
 };
 use gpui_platform::current_platform;
 use serde_json::{Value, json};
@@ -39,7 +39,8 @@ use crate::tray_protocol::TrayCommand;
 fn model_json(m: &AppModel) -> Value {
     let requests: Vec<Value> = m.request_log.iter().map(|spec| {
         json!({
-            "seq": spec.seq, "method": spec.method, "kind": format!("{:?}", spec.kind),
+            "seq": spec.seq, "method": spec.method, "kind": spec.kind.name(),
+            "kind_debug": format!("{:?}", spec.kind),
             "origin": format!("{:?}", spec.origin), "params": spec.params,
         })
     }).collect();
@@ -305,15 +306,6 @@ fn parse_appearance(s: &str) -> Option<SystemAppearance> {
         "vibrant-light" | "vibrant_light" => Some(SystemAppearance::VibrantLight),
         "vibrant-dark" | "vibrant_dark" => Some(SystemAppearance::VibrantDark),
         _ => None,
-    }
-}
-
-fn gpui_appearance(appearance: SystemAppearance) -> WindowAppearance {
-    match appearance {
-        SystemAppearance::Light => WindowAppearance::Light,
-        SystemAppearance::VibrantLight => WindowAppearance::VibrantLight,
-        SystemAppearance::Dark => WindowAppearance::Dark,
-        SystemAppearance::VibrantDark => WindowAppearance::VibrantDark,
     }
 }
 
@@ -702,7 +694,6 @@ pub fn run_cli() {
                 Some(appearance) => {
                     let _ = window.update(&mut cx, |view, _window, cx| {
                         view.simulate_system_appearance(appearance, cx);
-                        cx.set_window_appearance(Some(gpui_appearance(appearance)));
                     });
                     cx.run_until_parked();
                     let theme_json = window_theme_json(&window, &mut cx);
@@ -879,6 +870,8 @@ fn window_theme_json(window: &WindowHandle<AppView>, cx: &mut VisualTestAppConte
                 "system_mode": view.system_mode().as_str(),
                 "focused_field": view.focused_field.map(|f| f.key()),
                 "appearance_notifications": view.appearance_notifications,
+                "appearance_observer_registered": view.appearance_observer_registered(),
+                "render_count": view.render_count,
             })
         })
         .unwrap_or_else(|_| json!({"error": "window not readable"}))

@@ -70,4 +70,5 @@ python3 scripts/client-smoke/claude_https_gpui.py \
 - 不显示运行时长（以版本/pid/活跃子进程代替）、概览不显示每会话调用数、无“打开浏览器 Space/帮助与诊断/设置”入口、无“暂不处理”文案（改为“查看会话”）。
 - Windows 11：`set_window_appearance` 为空操作，强制非 System 偏好时原生标题栏仍随系统（默认 System 跟随系统不受影响）；`WM_SETTINGCHANGE` 系统切换、Microsoft YaHei UI 字体换行与托盘需 Windows 11 真机验证。
 - Apple Silicon：同 Task 21 缺口，需 arm64 真机运行上述验收。
-- GPUI 0.3.0 外部集成测试无法取得 `TestWindow` 触发 `simulate_appearance_change`（`test_window()` 为 `pub(crate)`）。离屏驱动改用 macOS `set_window_appearance` 触发真实窗口观察者，验证模拟外观 → `ThemeState` → `notify` → 截图重绘；用户偏好与模拟系统值分别断言。真实操作系统外观通知、原生标题栏和托盘生命周期仍由真机系统切换覆盖。
+- GPUI 0.3.0 外部集成测试无法取得 `TestWindow` 触发 `simulate_appearance_change`（`test_window()` 为 `pub(crate)`）；`VisualTestAppContext` 下 `set_window_appearance(Some(...))` 也不会分发 `observe_window_appearance` 回调。离屏驱动 `simulate-appearance` 因此调用与观察者回调相同的处理函数 `on_window_appearance_observed`，并触发 `notify` → 重绘；验收断言观察者已注册、`appearance_notifications` 每次 `+1`、`render_count` 递增、强制主题不随系统、切回 `system` 立即跟随模拟深/浅色且截图像素/字节变化。**真实 macOS 系统外观通知投递、原生标题栏和托盘生命周期仍列为未覆盖项，需解锁桌面真机复验。**
+- 会话详情滚动（T28）：进入详情重置 `workspace-scroll` 到顶部，返回列表恢复进入前偏移；验收覆盖 1280×800/1100×720 × 亮/暗的“活动历史滚动 → 会话行 → 详情顶部 → 页签/正文滚动与操作 → 返回顶部刷新 → 返回列表位置恢复与再次滚动”，并逐项断言实际请求（方法/类型/来源/参数）与应用后的模型结果。
