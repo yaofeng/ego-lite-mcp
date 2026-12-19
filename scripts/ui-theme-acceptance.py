@@ -425,6 +425,25 @@ class Runner:
                        and bounds["w"] > 0 and bounds["h"] > 0)
         return bounds, visible
 
+    @staticmethod
+    def card_bounds_state(layout, control, width, height, margin=6.0):
+        """Return (bounds, fully_visible, safe_margin_ok) for a full card."""
+        bounds = (layout.get("control_bounds") or {}).get(control)
+        if not bounds or bounds.get("w", 0) <= 0 or bounds.get("h", 0) <= 0:
+            return bounds, False, False
+        sc = layout.get("scroll") or {}
+        left = sc.get("left", 208.0)
+        right = left + sc.get("width", width - left)
+        top = sc.get("top", 66.0)
+        bottom = sc.get("bottom", float(height))
+        fully_visible = (bounds["x0"] >= left - 0.5 and bounds["x1"] <= right + 0.5
+                         and bounds["y0"] >= top - 0.5 and bounds["y1"] <= bottom + 0.5)
+        safe = (bounds["x0"] >= left + margin - 0.5
+                and bounds["x1"] <= right - margin + 0.5
+                and bounds["y0"] >= top + margin - 0.5
+                and bounds["y1"] <= bottom - margin + 0.5)
+        return bounds, fully_visible, safe
+
     def visible_control(self, d, control, width, height, check_name):
         """Assert a recorded control is fully inside the visible content area."""
         layout = d.layout()
@@ -678,8 +697,7 @@ class Runner:
                 continue
             for mode in ("light", "dark"):
                 self.run_history_navigation(fixture_path, W, H, mode)
-                if W == 1280:
-                    self.run_clean_detail_return(fixture_path, W, H, mode)
+                self.run_clean_detail_return(fixture_path, W, H, mode)
 
     def run_stress_clicks(self, d, st0, screen, mode, W, H, sc, fixture, operation=None):
         tok = THEME[mode]
@@ -929,6 +947,7 @@ class Runner:
         session = fixture["sessions"]["sessions"][-1]
         sid = session["id"]
         control = "session-select-" + sid
+        card_control = "session-row-" + sid
         audit_items = fixture["audit_page"]["items"]
         audit_total = fixture["audit_page"]["total"]
         prefix = "history_navigation.%dx%d.%s" % (W, H, mode)
@@ -963,8 +982,9 @@ class Runner:
             movements.append({"before": before, "after": after})
             for _ in range(16):
                 layout = d.layout()
-                bounds, visible = self.control_bounds_in_layout(layout, control, W, H)
-                if visible:
+                card, _card_visible, card_safe = self.card_bounds_state(layout, card_control, W, H)
+                header_bounds, header_visible = self.control_bounds_in_layout(layout, control, W, H)
+                if card_safe and header_visible:
                     break
                 before = layout["scroll"]
                 if before["y"] <= -before["max_y"] + 0.5:
@@ -980,7 +1000,16 @@ class Runner:
                        {"movements": movements[-4:]})
             pre_open_layout = d.layout()
             pre_open_scroll = pre_open_layout["scroll"]
-            pre_open_bounds = (pre_open_layout.get("control_bounds") or {}).get(control)
+            pre_open_bounds, pre_card_visible, pre_card_safe = self.card_bounds_state(
+                pre_open_layout, card_control, W, H)
+            pre_header_bounds, pre_header_visible = self.control_bounds_in_layout(
+                pre_open_layout, control, W, H)
+            self.check(prefix + ".card_visible_before_open",
+                       pre_card_visible and pre_card_safe and pre_header_visible
+                       and bool(pre_open_bounds) and bool(pre_header_bounds)
+                       and pre_open_bounds["h"] >= pre_header_bounds["h"] + 20.0,
+                       {"card_bounds": pre_open_bounds, "header_bounds": pre_header_bounds,
+                        "scroll": pre_open_scroll})
             list_shot = shots_dir / ("%dx%d-%s-list-scrolled.png" % (W, H, mode))
             d.shot(str(list_shot))
             self.artifacts.setdefault("history_navigation_screenshots", []).append(list_shot.name)
@@ -1149,8 +1178,9 @@ class Runner:
                         "seq_after": returned["model_meta"]["next_request_seq"]})
             ret_scroll = returned_layout["scroll"]
             # Expected restore: start from saved_y, then shift minimally so the
-            # clicked row stays inside the current viewport with a 6px safety
-            # margin on both vertical edges (the cancel banner shrank it).
+            # clicked full session card stays inside the current viewport with a
+            # 6px safety margin on both vertical edges (the cancel banner
+            # shrank it).
             content_y0 = pre_open_bounds["y0"] - pre_open_scroll["top"] - saved_y
             content_y1 = pre_open_bounds["y1"] - pre_open_scroll["top"] - saved_y
             expected_y = saved_y
@@ -1180,6 +1210,13 @@ class Runner:
                        and row_bounds["y0"] >= ret_scroll["top"] + 6.0 - 0.5
                        and row_bounds["y1"] <= ret_scroll["bottom"] - 6.0 + 0.5,
                        {"control": control, "bounds": row_bounds, "scroll": ret_scroll})
+            card_bounds, card_visible, card_safe = self.card_bounds_state(
+                returned_layout, card_control, W, H)
+            self.check(prefix + ".returned_card_visible",
+                       card_visible and card_safe and bool(card_bounds)
+                       and bool(row_bounds) and card_bounds["h"] >= row_bounds["h"] + 20.0,
+                       {"card_control": card_control, "card_bounds": card_bounds,
+                        "header_bounds": row_bounds, "scroll": ret_scroll})
             returned_shot = shots_dir / ("%dx%d-%s-list-returned.png" % (W, H, mode))
             d.shot(str(returned_shot))
             self.artifacts.setdefault("history_navigation_screenshots", []).append(returned_shot.name)
@@ -1204,6 +1241,7 @@ class Runner:
         session = fixture["sessions"]["sessions"][-1]
         sid = session["id"]
         control = "session-select-" + sid
+        card_control = "session-row-" + sid
         audit_items = fixture["audit_page"]["items"]
         audit_total = fixture["audit_page"]["total"]
         prefix = "history_clean.%dx%d.%s" % (W, H, mode)
@@ -1232,8 +1270,9 @@ class Runner:
                        {"scroll": layout0["scroll"]})
             for _ in range(16):
                 layout = d.layout()
-                bounds, visible = self.control_bounds_in_layout(layout, control, W, H)
-                if visible:
+                card, _card_visible, card_safe = self.card_bounds_state(layout, card_control, W, H)
+                header_bounds, header_visible = self.control_bounds_in_layout(layout, control, W, H)
+                if card_safe and header_visible:
                     break
                 before = layout["scroll"]
                 if before["y"] <= -before["max_y"] + 0.5:
@@ -1241,9 +1280,13 @@ class Runner:
                 d.scroll(W - 80, H - 80, -min(320, before["max_y"] + before["y"]))
             pre_layout = d.layout()
             pre_scroll = pre_layout["scroll"]
-            pre_bounds, visible = self.control_bounds_in_layout(pre_layout, control, W, H)
+            pre_bounds, pre_visible, pre_safe = self.card_bounds_state(pre_layout, card_control, W, H)
+            pre_header, pre_header_visible = self.control_bounds_in_layout(pre_layout, control, W, H)
             self.check(prefix + ".row_visible_before_open",
-                       visible and bool(pre_bounds), {"bounds": pre_bounds, "scroll": pre_scroll})
+                       pre_visible and pre_safe and pre_header_visible and bool(pre_bounds)
+                       and bool(pre_header) and pre_bounds["h"] >= pre_header["h"] + 20.0,
+                       {"card_bounds": pre_bounds, "header_bounds": pre_header,
+                        "scroll": pre_scroll})
             saved_y = pre_scroll["y"]
             seq0 = initial["model_meta"]["next_request_seq"]
             result, _ = self.click_control(d, control, W, H, prefix + ".open_detail")
@@ -1315,6 +1358,13 @@ class Runner:
                        and row_bounds["y0"] >= ret_scroll["top"] + 6.0 - 0.5
                        and row_bounds["y1"] <= ret_scroll["bottom"] - 6.0 + 0.5,
                        {"bounds": row_bounds, "scroll": ret_scroll})
+            card_bounds, card_visible, card_safe = self.card_bounds_state(
+                returned_layout, card_control, W, H)
+            self.check(prefix + ".returned_card_visible_safe_margin",
+                       card_visible and card_safe and bool(card_bounds)
+                       and bool(row_bounds) and card_bounds["h"] >= row_bounds["h"] + 20.0,
+                       {"card_control": card_control, "card_bounds": card_bounds,
+                        "header_bounds": row_bounds, "scroll": ret_scroll})
             returned_shot = shots_dir / ("%dx%d-%s-clean-list-returned.png" % (W, H, mode))
             d.shot(str(returned_shot))
             self.artifacts.setdefault("history_navigation_screenshots", []).append(returned_shot.name)

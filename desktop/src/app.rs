@@ -258,7 +258,9 @@ impl AppView {
         }
     }
 
-    /// Record the painted bounds of a History session row in all builds.
+    /// Record the painted bounds of a full History session card in all
+    /// builds; acceptance builds also expose `session-row-<id>` via
+    /// `control_bounds` for layout assertions.
     pub(crate) fn track_row_bounds(
         &self,
         session_id: &str,
@@ -266,10 +268,17 @@ impl AppView {
     ) -> impl IntoElement {
         let key = session_id.to_string();
         let rows = self.session_row_bounds.clone();
+        #[cfg(feature = "acceptance")]
+        let controls = self.control_bounds.clone();
+        #[cfg(feature = "acceptance")]
+        let control_key = format!("session-row-{session_id}");
         div()
+            .w_full()
             .on_children_prepainted(move |children, _window, _cx| {
                 if let Some(bounds) = children.first() {
                     rows.borrow_mut().insert(key.clone(), *bounds);
+                    #[cfg(feature = "acceptance")]
+                    controls.borrow_mut().insert(control_key.clone(), *bounds);
                 }
             })
             .child(element)

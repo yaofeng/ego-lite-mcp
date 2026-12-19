@@ -14,8 +14,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use ego_lite_mcp_desktop::model::{
     ActionId, AdvancedCap, AppModel, RequestKind, RequestSpec, Settings, Workspace,
 };
-use ego_lite_mcp_desktop::ipc::Event;
-use ego_lite_mcp_desktop::sidecar::{Sidecar, SidecarConfig, SidecarState};
+use ego_lite_mcp_desktop::ipc::{Event, IpcError};
+use ego_lite_mcp_desktop::sidecar::{Sidecar, SidecarConfig, SidecarError, SidecarState};
 use serde_json::{Value, json};
 
 fn repo_bin(name: &str) -> PathBuf {
@@ -496,8 +496,24 @@ fn four_workspaces_drive_real_go_sidecar() {
     let sid2 = created2["session_id"].as_str().expect("second session id").to_string();
     let _ = drain_events(&ts, &mut model, &sidecar);
     assert!(model.sessions.sessions.iter().any(|s| s.id == sid2 && s.state == "active"));
+    // Transient failure followed by real success must clear the stale failure
+    // banner and preserve the previous explicit feedback (same order as the
+    // fixture placeholder-sidecar error + deterministic respond path).
+    let failed_detail = model.issue_request(AppModel::session_detail_request(&sid2));
+    model.apply_response(
+        &failed_detail,
+        Err(SidecarError::Remote(IpcError {
+            code: "sidecar_unavailable".into(),
+            message: "sidecar is not running".into(),
+        })),
+    );
+    assert!(model.last_action_is_error);
+    assert!(model.last_error.is_some());
+    assert!(model.last_action.as_deref().unwrap().contains("操作失败"));
     // User selects the second session (explicit detail load).
     run_spec(&sidecar, &mut model, AppModel::session_detail_request(&sid2)).expect("select second session");
+    assert_eq!(model.last_error, None);
+    assert!(!model.last_action_is_error);
     // Detail load updates the inline blue result inside the detail page but
     // must not raise a duplicate global green banner or overwrite prior
     // global feedback.

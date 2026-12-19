@@ -452,6 +452,8 @@ impl OverviewState {
 #[derive(Debug, Clone)]
 struct FeedbackSnapshot {
     last_action: Option<String>,
+    last_action_is_error: bool,
+    last_non_error_action: Option<String>,
     last_error: Option<String>,
     overview_last_result: Option<String>,
     overview_error: Option<String>,
@@ -482,6 +484,13 @@ pub struct AppModel {
     pub connection_url: String,
     pub clipboard_notice: Option<String>,
     pub last_action: Option<String>,
+    /// Whether `last_action` is an error banner rather than explicit success
+    /// feedback. Used so a later silent success can clear a stale failure
+    /// banner without clobbering earlier explicit operation feedback.
+    pub last_action_is_error: bool,
+    /// Most recent non-error `last_action`, restored when a newer success
+    /// resolves a transient failure banner.
+    pub last_non_error_action: Option<String>,
     pub last_error: Option<String>,
     /// Monotonic request sequence counter (user + background requests).
     pub next_request_seq: u64,
@@ -530,6 +539,8 @@ impl AppModel {
             connection_url: String::new(),
             clipboard_notice: None,
             last_action: None,
+            last_action_is_error: false,
+            last_non_error_action: None,
             last_error: None,
             next_request_seq: 0,
             last_feedback_seq: 0,
@@ -624,6 +635,7 @@ impl AppModel {
         self.status_line = format!("重新启动 sidecar 失败：{reason}");
         self.last_error = Some(self.status_line.clone());
         self.last_action = Some(self.status_line.clone());
+        self.last_action_is_error = true;
     }
 
     /// Called by the status polling loop. Returns true the first time the
@@ -1270,6 +1282,7 @@ impl AppModel {
         self.last_feedback_seq = seq;
         let message = message.into();
         self.last_action = Some(format!("操作失败：{message}"));
+        self.last_action_is_error = true;
         self.last_error = Some(message.clone());
         match workspace {
             Workspace::Overview => self.overview.set_error(message),
@@ -1287,6 +1300,7 @@ impl AppModel {
     fn fail(&mut self, kind: &RequestKind, message: String) {
         self.last_error = Some(message.clone());
         self.last_action = Some(format!("操作失败：{message}"));
+        self.last_action_is_error = true;
         match kind {
             RequestKind::Status
             | RequestKind::Doctor
@@ -1321,8 +1335,23 @@ impl AppModel {
     }
 
     fn succeed(&mut self, message: impl Into<String>) {
+        let message = message.into();
         self.last_error = None;
-        self.last_action = Some(message.into());
+        self.last_action = Some(message.clone());
+        self.last_action_is_error = false;
+        self.last_non_error_action = Some(message);
+    }
+
+    /// A silent/state-only success (e.g. SessionDetail/SessionAudit) resolves
+    /// a stale failure banner without inventing or overwriting explicit
+    /// operation feedback: clear `last_error`; if the current banner is an
+    /// error, restore the previous explicit success action (or no banner).
+    fn clear_failure_feedback_after_success(&mut self) {
+        self.last_error = None;
+        if self.last_action_is_error {
+            self.last_action = self.last_non_error_action.clone();
+            self.last_action_is_error = false;
+        }
     }
 
     fn apply_inner(&mut self, kind: &RequestKind, value: &Value) -> Result<Option<String>, String> {
@@ -1488,6 +1517,8 @@ impl AppModel {
     fn capture_feedback(&self) -> FeedbackSnapshot {
         FeedbackSnapshot {
             last_action: self.last_action.clone(),
+            last_action_is_error: self.last_action_is_error,
+            last_non_error_action: self.last_non_error_action.clone(),
             last_error: self.last_error.clone(),
             overview_last_result: self.overview.last_result.clone(),
             overview_error: self.overview.error.clone(),
@@ -1504,6 +1535,8 @@ impl AppModel {
 
     fn restore_feedback(&mut self, snap: FeedbackSnapshot) {
         self.last_action = snap.last_action;
+        self.last_action_is_error = snap.last_action_is_error;
+        self.last_non_error_action = snap.last_non_error_action;
         self.last_error = snap.last_error;
         self.overview.last_result = snap.overview_last_result;
         self.overview.error = snap.overview_error;
@@ -1734,7 +1767,13 @@ impl AppModel {
                     ) {
                         // A newer detail/audit response already updated the
                         // inline session state; do not raise a global banner.
-                        self.restore_feedback(before);
+                        // If this is the latest user feedback, still clear a
+                        // stale failure banner.
+                        if feedback_allowed {
+                            self.clear_failure_feedback_after_success();
+                        } else {
+                            self.restore_feedback(before);
+                        }
                     } else if feedback_allowed {
                         // Key create/rotate carry the one-time secret; preserve
                         // that user-visible side effect even if a background
@@ -1775,7 +1814,7 @@ impl AppModel {
                                 if let Some(msg) = message {
                                     self.succeed(msg);
                                 } else {
-                                    self.last_error = None;
+                                    self.clear_failure_feedback_after_success();
                                 }
                                 if seq > 0 {
                                     self.last_feedback_seq = seq;
@@ -2033,6 +2072,73 @@ mod tests {
         assert_eq!(
             model.sessions.last_result.as_deref(),
             Some("已加载会话详情")
+        );
+
+        // 3) Failure followed by success for the same request must not leave a
+        // stale failure banner (the fixture placeholder sidecar exits before
+        // the deterministic response is applied).
+        let detail_fail = model.issue_request(AppModel::session_detail_request("s1"));
+        model.apply_response(
+            &detail_fail,
+            Err(SidecarError::Remote(crate::ipc::IpcError {
+                code: "sidecar_unavailable".into(),
+                message: "sidecar is not running".into(),
+            })),
+        );
+        assert!(model.last_action_is_error);
+        assert!(model.last_error.is_some());
+        assert!(model.last_action.as_deref().unwrap().contains("sidecar is not running"));
+        model.apply_response(&detail_fail, Ok(ok_session("s1", "active")));
+        assert_eq!(model.last_error, None);
+        assert!(!model.last_action_is_error);
+        assert_eq!(
+            model.last_action.as_deref(),
+            Some(cancel_msg),
+            "silent detail success clears the stale failure and preserves prior explicit success feedback"
+        );
+        assert_eq!(
+            model.sessions.last_result.as_deref(),
+            Some("已加载会话详情")
+        );
+
+        // 4) Clean model with no earlier explicit success: failure -> success
+        // clears the global action banner entirely.
+        let mut clean = AppModel::default();
+        let failed = clean.issue_request(AppModel::session_detail_request("s2"));
+        clean.apply_response(
+            &failed,
+            Err(SidecarError::Remote(crate::ipc::IpcError {
+                code: "sidecar_unavailable".into(),
+                message: "sidecar is not running".into(),
+            })),
+        );
+        assert!(clean.last_action_is_error);
+        clean.apply_response(&failed, Ok(ok_session("s2", "active")));
+        assert_eq!(clean.last_action, None);
+        assert_eq!(clean.last_error, None);
+        assert!(!clean.last_action_is_error);
+        assert_eq!(
+            clean.sessions.last_result.as_deref(),
+            Some("已加载会话详情")
+        );
+
+        // 5) SessionAudit failure followed by success also leaves no stale
+        // failure banner (success feedback replaces it).
+        let audit = clean.issue_request(AppModel::session_audit_request("s2"));
+        clean.apply_response(
+            &audit,
+            Err(SidecarError::Remote(crate::ipc::IpcError {
+                code: "sidecar_unavailable".into(),
+                message: "sidecar is not running".into(),
+            })),
+        );
+        assert!(clean.last_action_is_error);
+        clean.apply_response(&audit, Ok(json!({"items": [], "total": 0})));
+        assert!(!clean.last_action_is_error);
+        assert_eq!(clean.last_error, None);
+        assert_eq!(
+            clean.last_action.as_deref(),
+            Some("已加载会话审计记录：0 条")
         );
     }
 

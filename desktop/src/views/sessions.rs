@@ -197,9 +197,9 @@ pub(crate) fn render(
             sess.state_label(),
             if sess.ownership.is_empty() { "—" } else { &sess.ownership }
         );
-        content = content.child(
-            div()
+        let row_card = div()
                 .id(named_id("session-row", &sess.id))
+                .w_full()
                 .p(px(10.0))
                 .bg(rgb(row_bg))
                 .border_1()
@@ -211,10 +211,8 @@ pub(crate) fn render(
                 .child(
                     view.record_control(
                         select_control_id,
-                        view.track_row_bounds(
-                            &sess.id,
-                            div()
-                                .id(named_id("session-select", &sess.id))
+                        div()
+                            .id(named_id("session-select", &sess.id))
                             .cursor_pointer()
                             .flex()
                             .flex_row()
@@ -252,7 +250,6 @@ pub(crate) fn render(
                                 )
                                 .flex_none(),
                             ),
-                        ),
                     ),
                 )
                 .child(
@@ -299,8 +296,8 @@ pub(crate) fn render(
                                         })),
                                 ),
                         ),
-                ),
-        );
+                );
+        content = content.child(view.track_row_bounds(&sess.id, row_card));
     }
     content
 }

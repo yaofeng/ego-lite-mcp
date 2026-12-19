@@ -78,3 +78,14 @@
 - **详情加载提示**：`sessions.get`（打开/刷新会话详情）成功只更新详情页内的蓝色内联结果 `已加载会话详情`（`sessions.last_result`），不再写入全局 `last_action`，因此不会出现绿色“执行结果：已加载会话详情”与蓝色“已加载会话详情”两条重复提示；也不会覆盖此前用户操作（如取消在途调用）的全局反馈。版本冲突/乱序的详情响应同样不产生全局提示条。
 - **返回列表的会话行定位**：所有构建都会记录历史会话行（`session-select-*`）的实际绘制边界。进入详情时保存列表滚动偏移、原滚动视口位置/高度、列表最大偏移及目标行 id；返回列表时先恢复原偏移，再按当前滚动视口（包含此时存在的全局提示条造成的 41.5px 压缩）计算最小位移，使目标行完整位于视口内并保留上下 6px 安全边距；随后一帧用行实际绘制边界复核并在需要时再次校正。无提示条场景偏移保持精确不变；有提示条场景只向下微调（如 1280×800 实测 `-1280 → -1289`，行 `756..794`）。
 - **回归**：`scripts/ui-theme-acceptance.py` 保留 1280×800/1100×720 × 亮/暗全部历史与外观断言，并在 1280×800 亮/暗新增 `history_clean.*` 场景：进入详情前无任何全局提示条，验证详情加载不新增全局提示条（滚动视口 top/height 不变）、返回无额外 IPC、偏移精确恢复且原行保留 6px 安全边距；原有 `history_navigation.*` 场景在正文取消操作产生全局提示条后返回，验证按当前布局最小校正偏移（期望偏移由行内容坐标与当前视口精确计算）且行安全边距满足。`layout.scroll` 新增视口 `left/top/bottom/width/height`。
+
+
+## 9. 失败提示清理与完整会话卡片可见（T30 之后）
+
+- **失败提示清理语义**：模型跟踪 `last_action_is_error` 与 `last_non_error_action`。`fail`/本地校验失败/重启失败将 `last_action` 标记为错误并保留最近一次显式成功反馈；静默成功路径（如 `SessionDetail`/`SessionAudit` 等 `message=None` 的 User 成功或过期/乱序的详情成功）调用 `clear_failure_feedback_after_success`：
+  - 清除 `last_error`；
+  - 若当前 `last_action` 是错误横幅，则恢复最近一次显式成功反馈（没有则清空），因此不会残留绿色“执行结果：操作失败：sidecar is not running”，也不会覆盖此前“已取消会话…”等显式操作反馈；
+  - 过期/更早的响应仍受 `last_feedback_seq` 保护，不会清除更新的失败反馈。
+  - 单测覆盖失败→成功、先成功→失败→成功、以及 `SessionAudit` 失败→成功；真实 sidecar 集成测试先注入一次失败的详情请求再执行真实成功请求，验证失败横幅被清除且此前显式反馈保留。
+- **完整会话卡片可见**：历史会话行以完整 `session-row` 卡片（约 118px，含 URL 行与操作按钮）为跟踪/定位单位；`session_row_bounds` 在所有构建记录完整卡片边界，acceptance 构建同时暴露 `session-row-<id>` 控制边界（`session-select-<id>` 仍用于点击）。进入详情保存原偏移、卡片与视口信息；返回时按完整卡片与上下/左右 6px 安全边距计算最小校正，并在下一帧用实际卡片边界复核。无提示条场景偏移精确恢复；有提示条场景仅做必要下移（1280×800 fixture 完整卡片示例：`-1329 → -1359`，卡片底边 `794` 保留 6px）。
+- **回归**：`history_navigation.*` 与 `history_clean.*` 均在 1280×800、1100×720 × 亮/暗下执行，滚动目标与返回断言改为完整卡片（新增 `card_visible_before_open`、`returned_card_visible`、`returned_card_visible_safe_margin`，保留原头部可见/安全边距断言）；`history_clean.*` 覆盖无全局提示条场景并扩展到两种尺寸；`detail_load_has_no_global_banner`、`refresh_does_not_overwrite_global_feedback`、`stress.*.refresh_has_no_global_banner` 均按新清理语义精确断言。
