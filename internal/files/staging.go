@@ -156,6 +156,10 @@ func copyFile(src, dst string) error {
 
 // ScheduleCleanup removes dir after delay (used to clean up late writes that
 // may recreate files in a cancelled request's staging directory).
+//
+// Callers must only schedule cleanup after the request has finished
+// (success, failure or cancellation); starting this timer before a runtime op
+// can delete a staging directory or file that is still in use.
 func ScheduleCleanup(dir string, delay time.Duration) *time.Timer {
 	if dir == "" {
 		return nil

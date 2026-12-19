@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"path/filepath"
 	"time"
 
 	"github.com/yaofeng/ego-lite-mcp/internal/files"
@@ -37,7 +38,11 @@ func (r *Registry) toolFileUpload(ctx context.Context, call Call, lease *session
 	if err != nil {
 		return ErrorResult("file_staging_failed", "failed to stage upload file")
 	}
+	// Remove the staging copy when this request finishes, then keep a bounded
+	// late-write cleanup timer only after completion. Never schedule a timer
+	// while RunOp is still using the staged path.
 	defer cleanup()
+	defer files.ScheduleCleanup(filepath.Dir(stagedPath), r.deps.CleanupDelay)
 	args := map[string]any{
 		"staged_path": stagedPath,
 		"space_name":  lease.Session.SpaceName,
@@ -88,9 +93,10 @@ func (r *Registry) toolFileDownload(ctx context.Context, call Call, lease *sessi
 	if err != nil {
 		return ErrorResult("file_staging_failed", "failed to prepare download staging")
 	}
-	// Any late write that recreates files under this staging directory after
-	// cancellation/completion is removed by the bounded cleanup timer.
-	files.ScheduleCleanup(stagingDir, r.deps.CleanupDelay)
+	// Start the bounded late-write cleanup timer only when this request returns
+	// (success, failure or cancellation). Scheduling it before RunOp let the
+	// timer delete an in-flight download's staging file on slow runtimes.
+	defer files.ScheduleCleanup(stagingDir, r.deps.CleanupDelay)
 
 	if a.TimeoutMS <= 0 || time.Duration(a.TimeoutMS)*time.Millisecond > TimeoutFile {
 		a.TimeoutMS = int(TimeoutFile / time.Millisecond)
@@ -113,7 +119,6 @@ func (r *Registry) toolFileDownload(ctx context.Context, call Call, lease *sessi
 	res, terr := lease.RunOp(ctx, "download", args, time.Duration(a.TimeoutMS)*time.Millisecond)
 	if terr != nil {
 		_ = os.RemoveAll(stagingDir)
-		files.ScheduleCleanup(stagingDir, r.deps.CleanupDelay)
 		requestCanceled := terr.Code == "canceled" || terr.Code == "upstream_timeout" || terr.Code == "key_revoked" || terr.Code == "key_disabled" || ctx.Err() != nil
 		underlying := "unknown"
 		switch terr.Code {
@@ -143,7 +148,6 @@ func (r *Registry) toolFileDownload(ctx context.Context, call Call, lease *sessi
 	}
 	if terr := lease.VerifyDomainsAfterAction(ctx); terr != nil {
 		_ = os.RemoveAll(stagingDir)
-		files.ScheduleCleanup(stagingDir, r.deps.CleanupDelay)
 		return errorResultWith(terr.Code, terr.Message, map[string]any{
 			"request_canceled": false, "underlying_transfer": "completed", "delivered": false,
 		})

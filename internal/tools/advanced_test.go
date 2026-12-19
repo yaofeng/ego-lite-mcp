@@ -414,3 +414,96 @@ func TestAdvancedFiles(t *testing.T) {
 	}
 	_ = downloadCalls
 }
+
+// Slow runtimes must not lose their staging files to a cleanup timer that was
+// scheduled before the runtime op completed (CI race where node takes longer
+// than CleanupDelay).
+func TestFileDownloadStagingSurvivesSlowRuntime(t *testing.T) {
+	env := newTestEnv(t)
+	enableAllAdvanced(env)
+	sid := env.createSession()
+	env.reg.deps.CleanupDelay = 25 * time.Millisecond
+	payload := "slow-download-payload"
+	var stagingFileSeen string
+	env.ego.setHandler(func(op string, args map[string]any) (ego.OpResult, *ego.OpError, bool) {
+		if op != "download" {
+			return ego.OpResult{}, nil, false
+		}
+		saveTo, _ := args["save_to"].(string)
+		stagingFileSeen = saveTo
+		if err := os.MkdirAll(filepath.Dir(saveTo), 0o700); err != nil {
+			t.Errorf("mkdir staging: %v", err)
+			return ego.OpResult{}, &ego.OpError{Code: "upstream_error", Message: "mkdir failed"}, true
+		}
+		if err := os.WriteFile(saveTo, []byte(payload), 0o600); err != nil {
+			t.Errorf("write staging: %v", err)
+			return ego.OpResult{}, &ego.OpError{Code: "upstream_error", Message: "write failed"}, true
+		}
+		// Runtime is still busy after producing the file, for much longer than
+		// CleanupDelay. The cleanup timer must not run until the request ends.
+		time.Sleep(150 * time.Millisecond)
+		if _, err := os.Stat(saveTo); err != nil {
+			t.Errorf("staging file removed while request still active: %v", err)
+		}
+		return ego.OpResult{Data: json.RawMessage(`{"suggested_name":"slow.bin"}`)}, nil, true
+	})
+	res := env.callTool("file_download", map[string]any{"browser_session_id": sid, "url": "https://example.com/slow"})
+	if res.IsError {
+		t.Fatalf("slow file_download failed: %+v", res.StructuredContent)
+	}
+	if res.StructuredContent["delivered"] != true || res.StructuredContent["name"] != "slow.bin" {
+		t.Errorf("slow file_download result = %+v", res.StructuredContent)
+	}
+	delivered, err := os.ReadFile(filepath.Join(env.dataDir, "downloads", sid, "slow.bin"))
+	if err != nil || string(delivered) != payload {
+		t.Errorf("slow delivered content = %q err=%v", delivered, err)
+	}
+	if stagingFileSeen == "" {
+		t.Error("runtime did not receive save_to staging path")
+	}
+	stagingDir := filepath.Join(env.dataDir, "tmp", env.call.RequestID)
+	if _, err := os.Stat(stagingDir); !os.IsNotExist(err) {
+		t.Errorf("staging dir still present immediately after delivery: %v", err)
+	}
+}
+
+func TestFileUploadStagingSurvivesSlowRuntime(t *testing.T) {
+	env := newTestEnv(t)
+	enableAllAdvanced(env)
+	sid := env.createSession()
+	env.reg.deps.CleanupDelay = 25 * time.Millisecond
+	uploadRoot := filepath.Join(env.dataDir, "uploads")
+	if err := os.MkdirAll(uploadRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	uploadFile := filepath.Join(uploadRoot, "slow-upload.txt")
+	if err := os.WriteFile(uploadFile, []byte("slow-upload-payload"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var stagedSeen string
+	env.ego.setHandler(func(op string, args map[string]any) (ego.OpResult, *ego.OpError, bool) {
+		if op != "upload" {
+			return ego.OpResult{}, nil, false
+		}
+		sp, _ := args["staged_path"].(string)
+		stagedSeen = sp
+		if _, err := os.Stat(sp); err != nil {
+			t.Errorf("staged upload missing at runtime start: %v", err)
+		}
+		time.Sleep(150 * time.Millisecond)
+		if _, err := os.Stat(sp); err != nil {
+			t.Errorf("staged upload removed while runtime still active: %v", err)
+		}
+		return ego.OpResult{}, nil, true
+	})
+	res := env.callTool("file_upload", map[string]any{"browser_session_id": sid, "local_path": uploadFile, "selector": "#file"})
+	if res.IsError {
+		t.Fatalf("slow file_upload failed: %+v", res.StructuredContent)
+	}
+	if stagedSeen == "" {
+		t.Fatal("runtime did not receive staged_path")
+	}
+	if _, err := os.Stat(stagedSeen); !os.IsNotExist(err) {
+		t.Errorf("staged upload not removed after request completion: %v", err)
+	}
+}
