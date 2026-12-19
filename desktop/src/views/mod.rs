@@ -386,17 +386,6 @@ pub(crate) fn format_remaining(seconds: i64) -> String {
     format!("{:02}:{:02}", s / 60, s % 60)
 }
 
-pub(crate) fn ellipsize_middle(text: &str, max_chars: usize) -> String {
-    let chars: Vec<char> = text.chars().collect();
-    if chars.len() <= max_chars || max_chars < 8 {
-        return text.to_string();
-    }
-    let head = max_chars / 2 - 1;
-    let tail = max_chars - head - 1;
-    let h: String = chars[..head].iter().collect();
-    let t: String = chars[chars.len() - tail..].iter().collect();
-    format!("{h}…{t}")
-}
 
 /// 32px rounded avatar square with two-letter initials and deterministic tone
 /// derived from the client name (Claude / Codex / default tokens).

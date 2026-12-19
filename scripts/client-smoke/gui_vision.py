@@ -63,7 +63,10 @@ class Bmp:
         comps = []
         cur = None
         for y, xs, rl in rows:
-            if cur is not None and y - cur["y1"] <= 4:
+            # Solid-color buttons can render as a few horizontal strips with
+            # 6-7px gaps between text baseline rows; merge those into one
+            # component so button hit targets stay whole.
+            if cur is not None and y - cur["y1"] <= 8:
                 cur["y1"] = y
                 cur["x0"] = min(cur["x0"], xs)
                 cur["x1"] = max(cur["x1"], xs + rl)

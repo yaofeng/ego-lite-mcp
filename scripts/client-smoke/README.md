@@ -57,7 +57,7 @@ python3 scripts/client-smoke/claude_https_gpui.py \
 - **Claude Code + HTTPS 回环代理 + GPUI 显式审批（32 项）**
   - 配置：`claude mcp add --scope user --transport http egolite https://localhost:<port>/mcp --header "Authorization: Bearer <redacted>"`，写入隔离 `CLAUDE_CONFIG_DIR/.claude.json`。
   - CA 信任：不注入测试 CA 时 `claude mcp list` 失败（`UNABLE_TO_VERIFY_LEAF_SIGNATURE`）；设置 `NODE_EXTRA_CA_CERTS=<临时 CA 证书>` 后 `✔ Connected`。
-  - 完整流程：两次 `claude -p --output-format stream-json --verbose` 调用间，由离屏 GPUI 验收驱动在 History 页打开 620px 居中授权模态框并点击 `approval_primary`（浅色 `#b45309` / 深色 `#d88a2d`）“授权并继续”，而非 IPC 自动批准；核对 `session.resumed` 审计 `actor=local_user` + `approval_id` 与 `fresh_read_required=true`。`gui_vision.py` 按 1280×800@2x → 640×400 缩放定位。
+  - 完整流程：两次 `claude -p --output-format stream-json --verbose` 调用间，由离屏 GPUI 验收驱动在 History 页打开 620px 居中授权模态框并点击 `approval_primary`（浅色 `#b45309` / 深色 `#d88a2d`）“授权并继续”，而非 IPC 自动批准；核对 `session.resumed` 审计 `actor=local_user` + `approval_id` 与 `fresh_read_required=true`。`gui_vision.py` 按 1280×800@2x → 640×400 缩放定位，并将按钮色条行间距合并阈值调为 8px（适配新审批按钮渲染行距）。
   - 审计：`protocol_version=2026-07-28`、`transport_mode=stateless`、`remote_addr` 回环；负面覆盖错误 Key 401、禁用 Key 403、坏 Host/Origin 403、暂停 403/恢复 200、服务停止后直连拒绝/代理 502。
 - 所有结果 JSON 在落盘前经 `common.sanitize_obj` 脱敏：`egomcp_*` token、`Authorization` 头、用户主目录（`/Users/*`、`/home/*`、`C:\Users\*`）、邮箱、`.local` 主机名、临时/输出/仓库路径均替换为占位符；结果中不写原始 token。
 

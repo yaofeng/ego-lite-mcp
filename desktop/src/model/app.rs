@@ -2351,4 +2351,31 @@ mod tests {
         assert_eq!(model.settings.error.as_deref(), Some("端口冲突草稿错误"));
     }
 
+
+    #[test]
+    fn test_copy_long_connection_url_uses_full_address() {
+        let long_url = "http://127.0.0.1:38471/mcp/workspaces/production-long-access-path-0123456789abcdef";
+        let mut model = AppModel::default();
+        model.apply_result(
+            RequestKind::SettingsGet,
+            Ok(json!({
+                "settings": {
+                    "listen_host": "127.0.0.1", "listen_port": 38471,
+                    "network_mode": "loopback", "retention_days": 30,
+                    "screenshot_storage": "session_cache",
+                    "upload_roots": [], "download_root": "",
+                    "max_upload_bytes": 1, "max_download_file_bytes": 1,
+                    "max_download_session_bytes": 1, "max_request_body_bytes": 1
+                },
+                "url": long_url,
+                "listen_addr": "127.0.0.1:38471"
+            })),
+        );
+        assert_eq!(model.current_url(), long_url);
+        let copied = model.copy_connection_url().expect("copy url");
+        assert_eq!(copied, long_url);
+        assert!(model.clipboard_notice.as_deref().unwrap_or("").contains(long_url));
+        assert!(model.clipboard_notice.as_deref().unwrap_or("").len() > long_url.len());
+    }
+
 }

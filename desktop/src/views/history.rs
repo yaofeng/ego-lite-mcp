@@ -297,12 +297,15 @@ pub(crate) fn render(
                                 )),
                         ),
                 )
-                .child(status_pill(
-                    if row.result_status.is_empty() { "—" } else { &row.result_status },
-                    tone,
-                    theme,
-                ))
-                .child(faint(format!("{} ms", row.duration_ms), theme)),
+                .child(
+                    status_pill(
+                        if row.result_status.is_empty() { "—" } else { &row.result_status },
+                        tone,
+                        theme,
+                    )
+                    .flex_none(),
+                )
+                .child(faint(format!("{} ms", row.duration_ms), theme).flex_none()),
         );
     }
     content = content.child(rows_card);

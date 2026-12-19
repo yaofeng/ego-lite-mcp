@@ -29,7 +29,8 @@ cargo build --manifest-path desktop/Cargo.toml --bin acceptance --features accep
 
   ```bash
   EGOMCP_DATA_DIR=/tmp/isolated-data TMPDIR=/tmp/isolated-tmp \
-    desktop/target/debug/acceptance --fixture desktop/testdata/ui_fixture.json --screen overview
+    desktop/target/debug/acceptance --fixture desktop/testdata/ui_fixture.json --screen overview \
+    --width 1100 --height 720        # 或 --size 1100x720；默认 1280x800
   ```
 
   通过 stdin 发送 JSONL 命令：`theme light|dark|system`、`simulate-appearance light|dark`、
@@ -38,6 +39,8 @@ cargo build --manifest-path desktop/Cargo.toml --bin acceptance --features accep
 - 客户端 smoke / 真实 sidecar 模式（原 T25 协议）：
   `state/click/move/scroll/type/key/scroll/pump/tick/shot/a11y/message/hold/apply_held/sidecar/quit`。
   `scripts/client-smoke/claude_https_gpui.py` 继续用该模式驱动真实 sidebar/session/approval UI。
+- 窗口尺寸：`--width N --height N` 或 `--size WxH`（默认 1280x800；离屏窗口逻辑尺寸，2x 截图为 2 倍像素，如 1100x720 → 2200x1440）。
+- 压力夹具 `desktop/testdata/ui_fixture_stress.json`：长中文标题/长 URL/长 Key 名/长理由，用于 1280x800 与 1100x720 的溢出与按钮点击回归。
 
 ## 验收脚本
 

@@ -53,9 +53,14 @@ done
 
 HOST_OS=$(host_os)
 HOST_ARCH=$(host_arch)
+VERSION="${VERSION:-0.1.0-internal.2}"
+BUILD_COMMIT=$(git rev-parse --short HEAD 2>/dev/null || echo unknown)
+BUILD_TIME=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+LDFLAGS="-X github.com/yaofeng/ego-lite-mcp/internal/buildinfo.Version=${VERSION} -X github.com/yaofeng/ego-lite-mcp/internal/buildinfo.Commit=${BUILD_COMMIT} -X github.com/yaofeng/ego-lite-mcp/internal/buildinfo.BuildTime=${BUILD_TIME}"
 echo "== host =="
 uname -a
 echo "host=$HOST_OS/$HOST_ARCH"
+echo "build version=$VERSION commit=$BUILD_COMMIT"
 mkdir -p "$OUT" bin
 
 if ! command -v "$GO" >/dev/null 2>&1; then
@@ -63,8 +68,10 @@ if ! command -v "$GO" >/dev/null 2>&1; then
 fi
 if command -v "$GO" >/dev/null 2>&1; then
   echo "== build Go binaries ($("$GO" version)) =="
-  CGO_ENABLED=0 "$GO" build -trimpath -o bin/egomcp ./cmd/egomcp
-  CGO_ENABLED=0 "$GO" build -trimpath -o bin/egosmoke ./cmd/egosmoke
+  # Embed version/commit/build time so `--expect-commit`/`--expect-version`
+  # checks against the freshly built sidecar match the current checkout.
+  CGO_ENABLED=0 "$GO" build -trimpath -ldflags "$LDFLAGS" -o bin/egomcp ./cmd/egomcp
+  CGO_ENABLED=0 "$GO" build -trimpath -ldflags "$LDFLAGS" -o bin/egosmoke ./cmd/egosmoke
   CGO_ENABLED=0 "$GO" build -trimpath -o bin/testpage ./cmd/testpage
   CGO_ENABLED=0 "$GO" build -trimpath -o bin/fakeego ./testdata/fakeego
 fi

@@ -296,13 +296,25 @@ pub(crate) fn render(
                         .gap(px(8.0))
                         .child(
                             div()
-                                .text_size(px(12.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(theme.text))
-                                .child(key.name.clone()),
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(theme.text))
+                                        .truncate()
+                                        .child(key.name.clone()),
+                                )
+                                .child(
+                                    faint(format!("{} · id {}", key.profile, key.id), theme)
+                                        .truncate(),
+                                ),
                         )
-                        .child(faint(format!("{} · id {}", key.profile, key.id), theme))
-                        .child(status_pill(key.status_label(), tone, theme)),
+                        .child(status_pill(key.status_label(), tone, theme).flex_none()),
                 )
                 .child(faint(
                     format!(
@@ -336,14 +348,30 @@ pub(crate) fn render(
             .child(
                 div()
                     .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .child(subheading(format!("选中 Key：{}（{}）", key.name, key.id), theme))
+                    .flex_col()
+                    .gap(px(8.0))
                     .child(
                         div()
                             .flex()
                             .flex_row()
+                            .items_center()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .truncate()
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(theme.text))
+                                    .child(format!("选中 Key：{}（{}）", key.name, key.id)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
                             .gap(px(6.0))
                             .child(
                                 secondary_button(
@@ -351,16 +379,19 @@ pub(crate) fn render(
                                     if disabled { "启用 Key" } else { "禁用 Key" },
                                     theme,
                                 )
+                                .flex_none()
                                 .on_click(cx.listener(move |view, _, _, cx| {
                                     view.toggle_key_disabled(cx, &key_id, !disabled)
                                 })),
                             )
                             .child(
                                 secondary_button("key-rotate", "轮换 secret", theme)
+                                    .flex_none()
                                     .on_click(cx.listener(|view, _, _, cx| view.rotate_selected_key(cx))),
                             )
                             .child(
                                 danger_button("key-revoke", "撤销 Key", theme)
+                                    .flex_none()
                                     .on_click(cx.listener(|view, _, _, cx| view.revoke_selected_key(cx))),
                             ),
                     ),
@@ -453,7 +484,15 @@ pub(crate) fn render(
             button("key-save-edit", "保存权限", theme)
                 .on_click(cx.listener(|view, _, _, cx| view.save_key_edit(cx))),
         );
-        content = content.child(div().flex().flex_row().gap(px(14.0)).items_start().child(left).child(div().w(px(400.0)).flex_none().child(detail)));
+        content = content.child(
+            div()
+                .flex()
+                .flex_row()
+                .gap(px(14.0))
+                .items_start()
+                .child(left)
+                .child(div().w(px(400.0)).flex_none().min_w(px(0.0)).child(detail)),
+        );
     } else {
         content = content.child(left);
         if !keys.keys.is_empty() {

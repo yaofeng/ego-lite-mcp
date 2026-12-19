@@ -31,7 +31,7 @@
 | macOS | 内容视图 `viewDidChangeEffectiveAppearance` 监听 `NSWindow.effectiveAppearance`（Aqua/DarkAqua/Vibrant），系统外观或 `NSApplication.appearance` 变化都会触发；`set_window_appearance(Some)` 设置 `NSApplication.appearance` 并停止跟随系统，`None` 恢复跟随 | `gpui_platform_macos-0.3.0/src/window.rs`、`platform.rs` |
 | Windows | 窗口过程处理 `WM_SETTINGCHANGE`（`lParam=="ImmersiveColorSet"`），按 `UISettings::GetColorValue(Foreground)` 重算亮暗并同步原生标题栏 `DWMWA_USE_IMMERSIVE_DARK_MODE`；`set_window_appearance` 为空操作 | `gpui_platform_windows-0.3.0/src/events.rs`、`util.rs`、`window.rs` |
 | 平台限制 | Windows 强制非 System 偏好时原生标题栏仍随系统（GPUI 空操作）；无高对比度处理；`Vibrant*` 需归一 | 同上及 `gpui-0.3.0/src/platform.rs` |
-| 自动化验证 | `TestWindow::simulate_appearance_change` 方法本身为 `pub`，但 `TestAppContext::test_window()` 在 0.3.0 为 `pub(crate)`（外部集成测试无法取得 `TestWindow`）；因此 `desktop/tests/appearance_observer.rs` 验证观察者注册与首帧 `window.appearance()` 读取/主题映射，`ThemeState::apply_system_appearance` 单测覆盖所有外观变体，离屏验收使用 `simulate-appearance` / `theme` 测试钩子；`VisualTestAppContext` 不转发平台模拟 | `gpui-0.3.0/src/platform/test/window.rs`、`src/app/test_context.rs`、`desktop/tests/appearance_observer.rs` |
+| 自动化验证 | `TestWindow::simulate_appearance_change` 方法本身为 `pub`，但 `TestAppContext::test_window()` 在 0.3.0 为 `pub(crate)`（外部集成测试无法取得 `TestWindow`）；`open_window_sync` 还会延迟派发一次初始 `appearance_changed`，因此 `desktop/tests/appearance_observer.rs` 断言初始观察记录 = 首帧直接读取 + 1 次延迟初始通知（共 2 条且值一致，之后不重复），并验证主题映射；`ThemeState::apply_system_appearance` 单测覆盖所有外观变体，离屏验收使用 `simulate-appearance` / `theme` 测试钩子；`VisualTestAppContext` 不转发平台模拟 | `gpui-0.3.0/src/platform/test/window.rs`、`src/app/test_context.rs`、`src/app.rs`、`desktop/tests/appearance_observer.rs` |
 
 ## 3. 审批框事件处理（Athena 修正）
 
@@ -56,3 +56,11 @@
 - Linux 宿主可运行：`cargo test --manifest-path desktop/Cargo.toml`（主题令牌/对比度/偏好持久化/概览指标/日界/会话行/审批卡/详情页签/审批详情/事件自动关框/草稿保留/夹具解析等）；`cargo check --target x86_64-apple-darwin`（类型检查；本机无 Metal/AppKit，使用既有 0 字节 `stitched_shaders.metal` 占位仅做类型检查，不提交）。
 - 需要真机（Task 8 Intel Mac）：`desktop/tests/appearance_observer.rs`、离屏驱动 12 张亮暗截图与运行中切换验收脚本 `scripts/ui-theme-acceptance.py`、真实系统外观切换与原生标题栏、解锁桌面后的窗口/托盘交互；Windows 11 真机验证 `WM_SETTINGCHANGE` 与字体换行；Apple Silicon 同 Task 21。
 - 已知取舍：原生标题栏替代效果图自绘标题栏；不显示个人姓名/owner；不显示运行时长（改显示 pid/活跃子进程）；概览不显示每会话调用数；不提供“打开浏览器 Space/帮助与诊断/设置”等无 IPC 支撑入口；不使用“暂不处理”文字（改为“查看会话”）；Windows 强制非 System 时原生标题栏仍随系统。
+
+
+## 6. 布局溢出与复验修复（2ba638f 之后）
+
+- **Keys 右侧详情卡**：标题改为可省略单行，操作按钮独立成行并 `flex_wrap` + `flex_none`，默认 1280×800 与 1100×720 下“禁用 Key / 轮换 secret / 撤销 Key / 保存权限”均完整可见可点；列表行 Key 名称/Profile 按可用宽度省略，状态徽标预留空间不收缩。
+- **概览 Hero**：中间地址区 `flex_1 + min_w(0)`，MCP URL 与网络模式说明按可用宽度省略，复制按钮 `flex_none` 且始终复制完整地址；左侧状态区固定宽、右侧操作按钮 `flex_none`，1100×720 与长 URL 压力下 `刷新`/`Doctor`/`暂停服务` 全部可见可点。
+- **会话详情标题**：标题栏左侧 `flex_1 + min_w(0)`、标题省略、状态徽标与刷新按钮 `flex_none`；摘要条标题与右栏信息值同样省略；长中文标题下状态徽标与刷新按钮不被挤出。
+- **验收驱动与脚本**：`acceptance --width N --height N`（或 `--size WxH`）可直接指定窗口尺寸；`scripts/ui-theme-acceptance.py` 增加 1280×800 与 1100×720 的亮暗主题压力矩阵（`desktop/testdata/ui_fixture_stress.json`：长中文标题/长 URL/长 Key 名/长理由），并做按钮可见性与点击回归（概览暂停、Keys 撤销/保存、Settings 复制完整 URL、会话详情刷新与状态徽标、审批“授权并继续”）；修正真实 sidecar 阶段强制浅色断言；`gui_vision.py` 按钮色条合并阈值 4→8；`verify-real-ego.sh` 构建 Go 二进制注入 version/commit/build_time ldflags，`--expect-commit` 可直接复跑。

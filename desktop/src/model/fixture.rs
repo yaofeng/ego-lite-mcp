@@ -457,4 +457,32 @@ mod tests {
         assert_eq!(light_state.theme.mode, ThemeMode::Dark);
         assert_eq!(dark_state.theme.mode, ThemeMode::Light);
     }
+
+    #[test]
+    fn stress_fixture_keeps_long_chinese_long_url_and_drafts() {
+        let raw = include_str!("../../testdata/ui_fixture_stress.json");
+        let f = UiFixture::from_json(raw).expect("stress fixture parses");
+        assert!(f.sessions["sessions"][0]["title"].as_str().unwrap().chars().count() > 30);
+        assert!(f.settings["url"].as_str().unwrap().len() > 60);
+        assert!(f.keys["keys"][0]["name"].as_str().unwrap().chars().count() > 15);
+        let model = f.build_model(FixtureScreen::ApprovalDialog);
+        let long_url = f.settings["url"].as_str().unwrap();
+        assert_eq!(model.current_url(), long_url);
+        let long_title = f.sessions["sessions"][0]["title"].as_str().unwrap();
+        assert_eq!(model.session_detail_title(), long_title);
+        let dialog = model.sessions.dialog.as_ref().expect("dialog open");
+        assert_eq!(dialog.approval_id, "appr_q4_resume");
+        assert_eq!(dialog.remaining_seconds, 98);
+        let view = model.approval_dialog_view().expect("dialog view");
+        assert!(view.reason.chars().count() > 40);
+        // Copy always uses the complete address even when the UI truncates it.
+        let mut m2 = model.clone();
+        assert_eq!(m2.copy_connection_url().as_deref(), Some(long_url));
+        assert!(m2.clipboard_notice.as_deref().unwrap_or("").contains(long_url));
+        // The stress drafts are still present for theme-switch retention.
+        assert_eq!(model.keys.wizard.name, f.drafts.key_wizard_name.clone().unwrap());
+        assert!(!model.keys.show_wizard);
+        assert_eq!(model.settings.form.listen_port, "38999");
+    }
+
 }

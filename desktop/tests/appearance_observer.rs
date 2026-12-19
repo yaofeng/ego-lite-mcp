@@ -77,8 +77,29 @@ fn appearance_observer_registers_and_reads_initial_appearance(cx: &mut TestAppCo
             assert_eq!(window.appearance(), view.initial);
         })
         .expect("update");
+    // GPUI's `open_window_sync` defers one initial `appearance_changed`
+    // notification after the first frame (`gpui-0.3.0/src/app.rs`), so the
+    // observer records the initial value once directly plus once from that
+    // initial notification. Both values must match and no further duplicate
+    // notifications may fire without a real appearance change.
     assert_eq!(observed.first().copied(), Some(initial));
-    assert_eq!(observed.len(), 1, "observer only fires on later changes");
+    assert_eq!(
+        observed.len(),
+        2,
+        "initial read + one delayed initial appearance_changed notification"
+    );
+    assert!(
+        observed.iter().all(|a| *a == initial),
+        "all initial notifications carry the platform appearance: {observed:?}"
+    );
+    cx.run_until_parked();
+    let observed_again = handle
+        .read_with(cx, |view, _| view.observed.borrow().clone())
+        .expect("view readable");
+    assert_eq!(
+        observed_again, observed,
+        "no duplicate initial appearance notifications after the first delivery"
+    );
 
     // Initial appearance maps into the theme state deterministically.
     let initial_sys = map_appearance(initial);

@@ -235,16 +235,18 @@ pub(crate) fn render(
                                 )
                                 .child(faint(subtitle, theme)),
                         )
-                        .child(status_pill(
-                            if waiting {
-                                "等待授权"
-                            } else {
-                                ov::session_state_label(sess)
-                            },
-                            tone,
-                            theme,
-                        ))
-                        .child(faint(ov::session_display_title(sess, None), theme)),
+                        .child(
+                            status_pill(
+                                if waiting {
+                                    "等待授权"
+                                } else {
+                                    ov::session_state_label(sess)
+                                },
+                                tone,
+                                theme,
+                            )
+                            .flex_none(),
+                        ),
                 )
                 .child(
                     div()
@@ -254,6 +256,9 @@ pub(crate) fn render(
                         .justify_between()
                         .child(
                             div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .truncate()
                                 .text_size(px(10.5))
                                 .font_family(crate::theme::mono_font_family())
                                 .text_color(rgb(theme.text_muted))
@@ -264,6 +269,7 @@ pub(crate) fn render(
                         )
                         .child(
                             div()
+                                .flex_none()
                                 .flex()
                                 .flex_row()
                                 .gap(px(6.0))

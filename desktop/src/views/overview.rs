@@ -159,7 +159,7 @@ pub(crate) fn render(
 
     // ---- Hero status card (98px) ----
     let mut hero = div()
-        .h(px(98.0))
+        .min_h(px(98.0))
         .w_full()
         .px(px(18.0))
         .py(px(14.0))
@@ -170,11 +170,12 @@ pub(crate) fn render(
         .flex()
         .flex_row()
         .items_center()
-        .gap(px(22.0));
+        .gap(px(16.0));
     hero = hero.child(
         div()
-            .w(px(248.0))
+            .w(px(232.0))
             .flex_none()
+            .min_w(px(0.0))
             .flex()
             .flex_col()
             .gap(px(3.0))
@@ -210,10 +211,12 @@ pub(crate) fn render(
                 theme,
             )),
     );
-    hero = hero.child(div().w(px(1.0)).h(px(56.0)).bg(rgb(theme.border)));
+    hero = hero
+        .child(div().w(px(1.0)).flex_none().h(px(56.0)).bg(rgb(theme.border)));
     hero = hero.child(
         div()
             .flex_1()
+            .min_w(px(0.0))
             .flex()
             .flex_col()
             .gap(px(4.0))
@@ -226,46 +229,58 @@ pub(crate) fn render(
                     .gap(px(8.0))
                     .child(
                         div()
-                            .text_size(px(16.0))
+                            .id("overview-url")
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .truncate()
+                            .text_size(px(15.0))
                             .font_weight(FontWeight::BOLD)
                             .font_family(crate::theme::mono_font_family())
                             .text_color(rgb(theme.text))
                             .child(if url.is_empty() {
                                 "（尚未获取）".to_string()
                             } else {
-                                super::ellipsize_middle(&url, 44)
+                                url.clone()
                             }),
                     )
                     .child(
                         secondary_button("ov-copy-url", "复制", theme)
+                            .flex_none()
                             .on_click(cx.listener(|view, _, _, cx| view.copy_url(cx))),
                     ),
             )
-            .child(faint(format!("{} · {}", risk.title, risk.body), theme)),
+            .child(
+                faint(format!("{} · {}", risk.title, risk.body), theme).truncate(),
+            ),
     );
-    let mut actions = div().flex().flex_row().items_center().gap(px(8.0));
+    let mut actions = div().flex().flex_row().flex_none().items_center().gap(px(8.0));
     actions = actions
         .child(
             secondary_button("ov-refresh", "刷新", theme)
+                .flex_none()
                 .on_click(cx.listener(|view, _, _, cx| view.refresh_overview(cx))),
         )
         .child(
             secondary_button("ov-doctor", "Doctor", theme)
+                .flex_none()
                 .on_click(cx.listener(|view, _, _, cx| view.run_doctor(cx))),
         );
     if stopped {
         actions = actions.child(
             secondary_button("ov-restart", "重新启动服务", theme)
+                .flex_none()
                 .on_click(cx.listener(|view, _, _, cx| view.restart_sidecar(cx))),
         );
     } else if paused {
         actions = actions.child(
             super::button("ov-pause", "恢复服务", theme)
+                .flex_none()
                 .on_click(cx.listener(|view, _, _, cx| view.toggle_pause(cx))),
         );
     } else {
         actions = actions.child(
             secondary_button("ov-pause", "暂停服务", theme)
+                .flex_none()
                 .on_click(cx.listener(|view, _, _, cx| view.toggle_pause(cx))),
         );
     }
@@ -462,7 +477,7 @@ pub(crate) fn render(
                         )
                         .child(faint(format!("{} · {}", row.key_name, row.profile), theme)),
                 )
-                .child(status_pill(row.state_label, row.tone, theme))
+                .child(status_pill(row.state_label, row.tone, theme).flex_none())
                 .child(
                     div()
                         .w(px(72.0))
@@ -703,6 +718,7 @@ pub(crate) fn render(
                         )
                         .child(
                             div()
+                                .flex_none()
                                 .text_size(px(14.0))
                                 .font_weight(FontWeight::BOLD)
                                 .font_features(gpui::FontFeatures(std::sync::Arc::new(vec![
@@ -731,6 +747,7 @@ pub(crate) fn render(
                     div()
                         .flex()
                         .flex_row()
+                        .flex_wrap()
                         .gap(px(8.0))
                         .child(
                             secondary_button(
@@ -754,9 +771,11 @@ pub(crate) fn render(
                     div()
                         .flex()
                         .flex_row()
+                        .flex_wrap()
                         .gap(px(8.0))
                         .child(
                             secondary_button("approval-view-session", "查看会话", theme)
+                                .flex_none()
                                 .on_click(cx.listener(move |view, _, _, cx| {
                                     view.open_session(cx, &sid);
                                 })),
@@ -767,6 +786,7 @@ pub(crate) fn render(
                                 "审核授权",
                                 theme,
                             )
+                            .flex_none()
                             .on_click(cx.listener(move |view, _, _, cx| {
                                 view.approval_open(cx, &aid);
                             })),

@@ -46,9 +46,12 @@ fn detail_row(
         .items_start()
         .justify_between()
         .gap(px(8.0))
-        .child(faint(label, theme))
+        .child(faint(label, theme).flex_none())
         .child(
             div()
+                .flex_1()
+                .min_w(px(0.0))
+                .text_right()
                 .text_size(px(11.0))
                 .text_color(rgb(theme.text))
                 .font_weight(FontWeight::MEDIUM)
@@ -76,8 +79,8 @@ pub(crate) fn render(
     let mut content = div().flex().flex_col().gap(px(14.0)).w_full();
 
     // ---- 84px title bar with back button ----
-    let mut title_bar = div()
-        .h(px(64.0))
+    let title_bar = div()
+        .h(px(84.0))
         .flex()
         .flex_row()
         .items_center()
@@ -85,6 +88,8 @@ pub(crate) fn render(
         .gap(px(12.0))
         .child(
             div()
+                .flex_1()
+                .min_w(px(0.0))
                 .flex()
                 .flex_row()
                 .items_center()
@@ -92,6 +97,7 @@ pub(crate) fn render(
                 .child(
                     div()
                         .id("session-back")
+                        .flex_none()
                         .px(px(10.0))
                         .py(px(6.0))
                         .rounded(px(8.0))
@@ -106,43 +112,51 @@ pub(crate) fn render(
                 )
                 .child(
                     div()
+                        .flex_1()
+                        .min_w(px(0.0))
                         .flex()
                         .flex_row()
                         .items_center()
                         .gap(px(9.0))
                         .child(
                             div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .truncate()
                                 .text_size(px(17.0))
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(rgb(theme.text))
-                                .truncate()
                                 .child(title.clone()),
                         )
                         .when_some(session.as_ref(), |el, s| {
-                            el.child(status_pill(
-                                if s.is_waiting_user() {
-                                    "等待授权"
-                                } else {
-                                    ov::session_state_label(s)
-                                },
-                                ov::session_tone(s),
-                                theme,
-                            ))
+                            el.child(
+                                status_pill(
+                                    if s.is_waiting_user() {
+                                        "等待授权"
+                                    } else {
+                                        ov::session_state_label(s)
+                                    },
+                                    ov::session_tone(s),
+                                    theme,
+                                )
+                                .flex_none(),
+                            )
                         }),
                 ),
         )
         .child(
             div()
+                .flex_none()
                 .flex()
                 .flex_row()
                 .items_center()
                 .gap(px(8.0))
                 .child(
                     secondary_button("session-refresh", "刷新", theme)
+                        .flex_none()
                         .on_click(cx.listener(|view, _, _, cx| view.refresh_session_detail(cx))),
                 ),
         );
-    title_bar = title_bar.child(div());
     content = content.child(title_bar);
 
     if let Some(err) = &sessions.error {
@@ -206,13 +220,15 @@ pub(crate) fn render(
                         .gap(px(10.0))
                         .child(
                             div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .truncate()
                                 .text_size(px(16.0))
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(rgb(theme.text))
-                                .truncate()
                                 .child(title.clone()),
                         )
-                        .child(faint(format!("会话 {}", sess.id), theme)),
+                        .child(faint(format!("会话 {}", sess.id), theme).flex_none()),
                 )
                 .child(
                     div()
@@ -395,12 +411,16 @@ pub(crate) fn render(
                     .justify_between()
                     .child(
                         div()
+                            .flex_1()
+                            .min_w(px(0.0))
                             .flex()
                             .flex_row()
                             .items_center()
                             .gap(px(8.0))
                             .child(
                                 div()
+                                    .min_w(px(0.0))
+                                    .truncate()
                                     .text_size(px(12.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .font_family(crate::theme::mono_font_family())
@@ -411,14 +431,20 @@ pub(crate) fn render(
                                         row.tool.clone()
                                     }),
                             )
-                            .child(status_pill(
-                                if row.result_status.is_empty() { "—" } else { &row.result_status },
-                                tone,
-                                theme,
-                            ))
-                            .child(faint(format!("decision={}", if row.decision.is_empty() { "—" } else { &row.decision }), theme)),
+                            .child(
+                                status_pill(
+                                    if row.result_status.is_empty() { "—" } else { &row.result_status },
+                                    tone,
+                                    theme,
+                                )
+                                .flex_none(),
+                            )
+                            .child(
+                                faint(format!("decision={}", if row.decision.is_empty() { "—" } else { &row.decision }), theme)
+                                    .flex_none(),
+                            ),
                     )
-                    .child(faint(format!("{} ms", row.duration_ms), theme)),
+                    .child(faint(format!("{} ms", row.duration_ms), theme).flex_none()),
             );
         if !row.error_code.is_empty() {
             r = r.child(

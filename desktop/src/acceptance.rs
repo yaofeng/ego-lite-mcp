@@ -301,23 +301,54 @@ fn parse_appearance(s: &str) -> Option<SystemAppearance> {
     }
 }
 
-/// Parse `--fixture <path> [--screen <id>]` from process arguments.
-fn parse_driver_args() -> (Option<PathBuf>, Option<FixtureScreen>) {
+/// Parse `--fixture <path> [--screen <id>] [--width N] [--height N]` (or
+/// `--size WxH`) from process arguments. Default window size is 1280x800.
+fn parse_driver_args() -> (Option<PathBuf>, Option<FixtureScreen>, f32, f32) {
     let mut args = std::env::args().skip(1);
     let mut fixture: Option<PathBuf> = None;
     let mut screen: Option<FixtureScreen> = None;
+    let mut width: f32 = 1280.0;
+    let mut height: f32 = 800.0;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--fixture" => fixture = args.next().map(PathBuf::from),
             "--screen" => screen = args.next().and_then(|s| FixtureScreen::parse(&s)),
+            "--width" => {
+                if let Some(w) = args.next().and_then(|s| s.parse::<f32>().ok()) {
+                    if w >= 800.0 {
+                        width = w;
+                    }
+                }
+            }
+            "--height" => {
+                if let Some(h) = args.next().and_then(|s| s.parse::<f32>().ok()) {
+                    if h >= 600.0 {
+                        height = h;
+                    }
+                }
+            }
+            "--size" => {
+                if let Some(spec) = args.next() {
+                    let lower = spec.to_lowercase();
+                    let parts: Vec<&str> = lower.split(['x', '*']).collect();
+                    if parts.len() == 2 {
+                        if let (Ok(w), Ok(h)) = (parts[0].parse::<f32>(), parts[1].parse::<f32>()) {
+                            if w >= 800.0 && h >= 600.0 {
+                                width = w;
+                                height = h;
+                            }
+                        }
+                    }
+                }
+            }
             _ => {}
         }
     }
-    (fixture, screen)
+    (fixture, screen, width, height)
 }
 
 pub fn run_cli() {
-    let (fixture_arg, screen_arg) = parse_driver_args();
+    let (fixture_arg, screen_arg, win_width, win_height) = parse_driver_args();
     let fixture_data = fixture_arg
         .as_ref()
         .map(|p| UiFixture::load(p).unwrap_or_else(|e| {
@@ -357,7 +388,7 @@ pub fn run_cli() {
         let model: SharedAppModel = Rc::new(RefCell::new(fixture_model));
         let view = cx.new(|cx| AppView::new(cx, model.clone(), slot.clone()));
         let window: WindowHandle<AppView> = cx
-            .open_offscreen_window(size(px(1280.0), px(800.0)), move |_window, _cx| view)
+            .open_offscreen_window(size(px(win_width), px(win_height)), move |_window, _cx| view)
             .expect("open offscreen window");
         // Restore fixture focus.
         if let Some(field_key) = &fixture.drafts.focused_field {
@@ -411,7 +442,7 @@ pub fn run_cli() {
 
         let root_view = view.clone();
         let window: WindowHandle<AppView> = cx
-            .open_offscreen_window(size(px(1280.0), px(800.0)), move |_window, _cx| root_view)
+            .open_offscreen_window(size(px(win_width), px(win_height)), move |_window, _cx| root_view)
             .expect("open offscreen window");
 
         // Let the status loop complete the first IPC round and initial load.
@@ -466,6 +497,7 @@ pub fn run_cli() {
                 v["window_open"] = json!(true);
                 v["theme"] = theme_json;
                 v["fixture_mode"] = json!(fixture_data.is_some());
+                v["window_size"] = json!({"width": win_width, "height": win_height});
                 if let Some((base, elapsed)) = fixture_clock {
                     v["fixture_clock_unix"] = json!(base + elapsed / 1000);
                 }

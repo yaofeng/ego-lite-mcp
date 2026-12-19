@@ -13,8 +13,8 @@ cargo build --manifest-path desktop/Cargo.toml --bin acceptance --features accep
 cargo build --manifest-path desktop/Cargo.toml --offline   # 可选：构建桌面端（macOS 原生）
 ```
 
-- 本开发宿主（Linux）已验证：`cargo test` 全部通过（70 项，含主题令牌/对比度/偏好持久化/概览指标/日界/会话行/审批卡/详情页签/审批详情/事件自动关框/草稿保留/夹具解析）；`cargo check --target x86_64-apple-darwin --tests` 与 `--features acceptance --bin acceptance` 通过（仅类型检查，使用 0 字节 `stitched_shaders.metal` 占位；未提交）。
-- 需 Intel Mac 执行：`cargo test --test appearance_observer`、离屏 acceptance 驱动构建与运行（`acceptance` 使用 macOS `VisualTestAppContext`，GPUI 0.3.0 仅在 macOS 提供；Linux/Windows 不支持该驱动）、`scripts/ui-theme-acceptance.py`、更新后的 `scripts/client-smoke/claude_https_gpui.py`（32/32）。
+- 本开发宿主（Linux）已验证：`cargo test` 全部通过（72 项，含主题令牌/对比度/偏好持久化/概览指标/日界/会话行/审批卡/详情页签/审批详情/事件自动关框/草稿保留/夹具解析/长 URL 复制与压力夹具）；`cargo check --target x86_64-apple-darwin --tests` 与 `--features acceptance --bin acceptance` 通过（仅类型检查，使用 0 字节 `stitched_shaders.metal` 占位；未提交）。
+- 需 Intel Mac 执行：`cargo test --test appearance_observer`（初始通知计数已按 GPUI 延迟初始 `appearance_changed` 修正为 2 条且不重复）、离屏 acceptance 驱动构建与运行（`acceptance` 使用 macOS `VisualTestAppContext`，GPUI 0.3.0 仅在 macOS 提供；Linux/Windows 不支持该驱动；支持 `--width/--height/--size`）、`scripts/ui-theme-acceptance.py`（含压力矩阵）、更新后的 `scripts/client-smoke/claude_https_gpui.py`（32/32，`gui_vision.py` 行间距阈值 4→8）。
 
 ## 2. 离屏验收（Intel Mac，锁屏可用）
 
@@ -31,6 +31,7 @@ python3 scripts/ui-theme-acceptance.py --driver desktop/target/debug/acceptance 
 脚本断言并写入 `build/ui-theme-acceptance/results.json`：
 
 - **12 张亮暗截图**：`overview|keys|settings|history|session-detail|approval-dialog` × `light|dark`，均为 2560×1600；成对 `state` 除 `theme` 外逐字段相等；审批倒计时同为 `01:38`；关键像素采样与 §3 令牌一致（侧栏/背景/卡片/遮罩/审批主色；深色无大块纯白遗留）。
+- **压力矩阵（T26 溢出回归）**：1280×800 与 1100×720 × 5 屏（overview/keys/settings/session-detail/approval-dialog）× light/dark，共 20 张（2200×1440 或 2560×1600）；使用 `desktop/testdata/ui_fixture_stress.json`（长中文标题/长 URL/长 Key 名/长理由）；校验 `connection_url` 与 `detail_title` 在模型中保留完整值、侧栏/背景令牌与遮罩色、深色无大块纯白、亮暗成对 state 一致；并在有 `sips` 的 macOS 上做按钮可见性与点击回归：概览暂停按钮、Keys `撤销 Key` 与 `保存权限`（像素定位完整位于窗口内并点击后 `next_request_seq` 递增）、Settings `复制 URL`（点击后 `clipboard_notice` 含完整长 URL 且无 IPC）、会话详情状态徽标可见 + 刷新按钮可点（+2 IPC）、审批“授权并继续”按钮可见可点。
 - **运行中切换**：System→Light→Dark→System 与 `simulate-appearance`；`next_request_seq` 不变（无额外 IPC）；页面、选中 Key/会话、Keys 向导草稿与 ack、Settings 未保存端口/保留期、History 筛选、详情页签、审批对话框与剩余秒数、`focused_field` 全部保持；强制的 Dark 忽略系统变亮，切回 System 立即跟随。
 - **输入焦点与草稿**：Settings 聚焦端口输入并键入后切换亮暗，端口文本与焦点保留且仍可继续输入。
 - **倒计时**：`tick 10000` 后剩余 88s；切换主题不重置；继续到期后 `expired=true`、`can_submit=false`；不产生 `approvals.decide`。

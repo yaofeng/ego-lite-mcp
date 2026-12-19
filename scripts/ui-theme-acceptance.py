@@ -17,6 +17,10 @@ Optional real-sidecar runtime phase (no fixture):
     --egomcp /path/to/EgoLiteMCP.app/Contents/Resources/egomcp \
     --ego-browser "$(command -v ego-browser)"
 
+It also runs a 1280x800 / 1100x720 x light/dark stress matrix
+(`--stress-fixture`, default `desktop/testdata/ui_fixture_stress.json`) with
+long Chinese titles/URLs and button visibility/click regressions (needs macOS
+`sips`/PIL for pixel checks; skipped otherwise).
 The script never touches user Spaces or user config: fixture runs use isolated
 temporary data dirs; the optional runtime phase requires explicit paths and
 only checks theme switching (it does not create sessions/keys).
@@ -42,14 +46,16 @@ THEME = {
         "bg": 0xf4f6f9, "surface": 0xffffff, "surface_alt": 0xf8fafc, "sidebar": 0xf9fafb,
         "border": 0xe6eaf0, "text": 0x1d2939, "accent": 0x2563eb, "accent_soft": 0xedf2ff,
         "warning": 0xb45309, "warning_soft": 0xfff5e6, "approval_bg": 0xfffbf4,
-        "approval_primary": 0xb45309, "success": 0x067a56,
+        "approval_primary": 0xb45309, "success": 0x067a56, "danger": 0xc43232,
+        "primary": 0x2563eb, "info_soft": 0xedf4ff, "dialog_close_bg": 0xf4f6f8,
         "overlay_rgb": 0x121c2d, "overlay_alpha": 0.42,
     },
     "dark": {
         "bg": 0x0b1220, "surface": 0x111b2d, "surface_alt": 0x16243a, "sidebar": 0x0e1727,
         "border": 0x243349, "text": 0xe8eff8, "accent": 0x60a5fa, "accent_soft": 0x172e4e,
         "warning": 0xf8bd62, "warning_soft": 0x352a1b, "approval_bg": 0x2d251b,
-        "approval_primary": 0xd88a2d, "success": 0x3ddc97,
+        "approval_primary": 0xd88a2d, "success": 0x3ddc97, "danger": 0xff8585,
+        "primary": 0x2563eb, "info_soft": 0x172e4e, "dialog_close_bg": 0x1b2a42,
         "overlay_rgb": 0x000000, "overlay_alpha": 0.58,
     },
 }
@@ -74,12 +80,13 @@ def blend(src, overlay_rgb, alpha):
 
 
 class Driver:
-    def __init__(self, binary, fixture=None, screen=None, env_extra=None, log_path=None):
+    def __init__(self, binary, fixture=None, screen=None, env_extra=None, log_path=None, width=1280, height=800):
         env = os.environ.copy()
         env.setdefault("TMPDIR", tempfile.gettempdir())
         if env_extra:
             env.update(env_extra)
         args = [str(binary)]
+        args += ["--width", str(width), "--height", str(height)]
         if fixture:
             args += ["--fixture", str(fixture)]
             if screen:
@@ -149,6 +156,9 @@ class Driver:
     def type_text(self, text):
         return self.cmd("type " + text)
 
+    def click(self, x, y):
+        return self.cmd("click %.1f %.1f" % (x, y))
+
     def quit(self):
         if self.closed:
             return
@@ -188,6 +198,98 @@ class BMP:
         o = self.off + yy * self.row + x * self.bytespp
         b, g, r = self.d[o], self.d[o + 1], self.d[o + 2]
         return (r, g, b)
+
+    def components(self, rgb, tol=16, min_run=8, min_height=4):
+        """Solid-colour connected runs (rows merged when gap <= 8)."""
+        t = rgb_tuple(rgb)
+        rows = []
+        step = 1
+        for y in range(0, self.h, step):
+            yy = y if self.top_down else (self.h - 1 - y)
+            base = self.off + yy * self.row
+            run = 0
+            start = 0
+            for x in range(self.w):
+                o = base + x * self.bytespp
+                if abs(self.d[o + 2] - t[0]) <= tol and abs(self.d[o + 1] - t[1]) <= tol and abs(self.d[o] - t[2]) <= tol:
+                    if run == 0:
+                        start = x
+                    run += 1
+                else:
+                    if run >= min_run:
+                        rows.append((y, start, run))
+                    run = 0
+            if run >= min_run:
+                rows.append((y, start, run))
+        comps = []
+        cur = None
+        for y, xs, rl in rows:
+            if cur is not None and y - cur["y1"] <= 8:
+                cur["y1"] = y
+                cur["x0"] = min(cur["x0"], xs)
+                cur["x1"] = max(cur["x1"], xs + rl)
+            else:
+                if cur is not None:
+                    comps.append(cur)
+                cur = {"y0": y, "y1": y, "x0": xs, "x1": xs + rl}
+        if cur is not None:
+            comps.append(cur)
+        out = []
+        for c in comps:
+            if c["y1"] - c["y0"] + 1 >= min_height:
+                c["w"] = c["x1"] - c["x0"]
+                c["h"] = c["y1"] - c["y0"] + 1
+                out.append(c)
+        return out
+
+    def count_in_region(self, rgb, x0, y0, x1, y1, tol=10):
+        t = rgb_tuple(rgb)
+        hit = 0
+        x0, y0 = max(0, int(x0)), max(0, int(y0))
+        x1, y1 = min(self.w, int(x1)), min(self.h, int(y1))
+        for y in range(y0, y1):
+            for x in range(x0, x1):
+                c = self.rgb_at(x, y)
+                if c is not None and close_rgb(c, t, tol):
+                    hit += 1
+        return hit
+
+
+def load_scaled_bmp(path, logical_w, logical_h, target_w=640):
+    """Downscale a screenshot to target_w (aspect preserved) and return BMP +
+    logical/pixel scale factors. Returns None when sips is unavailable."""
+    if not shutil.which("sips"):
+        return None
+    target_h = max(1, round(target_w * logical_h / logical_w))
+    tmpdir = tempfile.mkdtemp(prefix="uitheme-small-")
+    bmp_path = os.path.join(tmpdir, "small.bmp")
+    try:
+        r = subprocess.run(
+            ["sips", "-z", str(target_h), str(target_w), "-s", "format", "bmp", str(path), "--out", bmp_path],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if r.returncode != 0 or not os.path.exists(bmp_path):
+            return None
+        bmp = BMP(bmp_path)
+        return {
+            "bmp": bmp,
+            "scale_x": logical_w / float(bmp.w),
+            "scale_y": logical_h / float(bmp.h),
+        }
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+def logical_components(sc, rgb, tol=16, min_run=6, min_height=4):
+    comps = sc["bmp"].components(rgb, tol=tol, min_run=min_run, min_height=min_height)
+    out = []
+    for c in comps:
+        out.append({
+            "x0": c["x0"] * sc["scale_x"], "x1": c["x1"] * sc["scale_x"],
+            "y0": c["y0"] * sc["scale_y"], "y1": c["y1"] * sc["scale_y"],
+            "w": (c["x1"] - c["x0"]) * sc["scale_x"],
+            "h": (c["y1"] - c["y0"] + 1) * sc["scale_y"],
+        })
+    return out
 
 
 def load_image(path):
@@ -297,11 +399,12 @@ class Runner:
             "EGOMCP_DESKTOP_LOCK": str(base / "desktop.lock"),
         }
 
-    def start_fixture(self, fixture, screen, tag, reuse_dir=None):
+    def start_fixture(self, fixture, screen, tag, reuse_dir=None, width=1280, height=800):
         env = self.fresh_env(tag, reuse_dir=reuse_dir)
         log = self.out / "logs" / (tag + ".stderr.log")
         log.parent.mkdir(parents=True, exist_ok=True)
-        return Driver(self.args.driver, fixture=str(fixture), screen=screen, env_extra=env, log_path=str(log)), env
+        return Driver(self.args.driver, fixture=str(fixture), screen=screen, env_extra=env,
+                      log_path=str(log), width=width, height=height), env
 
     def run_screenshots(self, fixture):
         expected_dims = None
@@ -396,6 +499,183 @@ class Runner:
         self.artifacts["screenshots"] = sorted(str(p.name) for p in (self.out / "screenshots").glob("*.png"))
         self.artifacts["states"] = {k: {"light": strip_state(v["light"]), "dark": strip_state(v["dark"])}
                                     for k, v in pairs.items()}
+
+    def run_stress_matrix(self, fixture_path):
+        """Task 8 feedback regressions: 1280x800 and 1100x720 x light/dark with
+        long Chinese titles, long URLs and button visibility/click checks."""
+        fixture = json.loads(Path(fixture_path).read_text(encoding="utf-8"))
+        long_url = fixture["settings"]["url"]
+        long_title = fixture["sessions"]["sessions"][0]["title"]
+        screens = ["overview", "keys", "settings", "session-detail", "approval-dialog"]
+        sizes = [(1280, 800), (1100, 720)]
+        decoded_any = False
+        for W, H in sizes:
+            for screen in screens:
+                tag = "stress-%dx%d-%s" % (W, H, screen)
+                d, _ = self.start_fixture(fixture_path, screen, tag, width=W, height=H)
+                shots = {}
+                try:
+                    states = {}
+                    for mode in ("light", "dark"):
+                        d.theme(mode)
+                        st = d.state()
+                        self.check("stress.%dx%d.%s.%s.workspace" % (W, H, screen, mode),
+                                   st.get("workspace") == SCREEN_WORKSPACE[screen],
+                                   {"workspace": st.get("workspace")})
+                        if screen == "overview":
+                            self.check("stress.%dx%d.%s.%s.connection_url_is_full" % (W, H, screen, mode),
+                                       st.get("connection_url") == long_url,
+                                       {"connection_url": st.get("connection_url")})
+                        if screen == "session-detail":
+                            self.check("stress.%dx%d.%s.%s.title_is_full_in_model" % (W, H, screen, mode),
+                                       (st.get("sessions") or {}).get("detail_title") == long_title,
+                                       {"detail_title": (st.get("sessions") or {}).get("detail_title")})
+                        p = self.out / "screenshots" / "stress" / ("%dx%d-%s-%s.png" % (W, H, screen, mode))
+                        p.parent.mkdir(parents=True, exist_ok=True)
+                        r = d.shot(str(p))
+                        self.check("stress.%dx%d.%s.%s.dims" % (W, H, screen, mode),
+                                   r.get("dims") == [W * 2, H * 2], {"dims": r.get("dims")})
+                        shots[mode] = str(p)
+                        states[mode] = st
+                    diff = json_diff(strip_state(states["light"]), strip_state(states["dark"]))
+                    self.check("stress.%dx%d.%s.paired_state_identical_except_theme" % (W, H, screen),
+                               not diff, {"diff": diff[:8]})
+                    self.artifacts.setdefault("stress_screenshots", []).extend(
+                        os.path.basename(x) for x in shots.values())
+                    ims = {m: load_image(p) for m, p in shots.items()}
+                    scaled = {m: load_scaled_bmp(p, W, H) for m, p in shots.items()}
+                    if ims["light"]["pixel"] is None or scaled["light"] is None:
+                        self.skip("stress.%dx%d.%s.pixels_and_clicks" % (W, H, screen),
+                                  "sips/PIL image decoder unavailable")
+                        continue
+                    decoded_any = True
+                    for mode in ("light", "dark"):
+                        tok = THEME[mode]
+                        im = ims[mode]
+                        pix = im["pixel"]
+                        side_pt = pix(20, min(800, (H - 100) * 2))
+                        header_pt = pix((W - 100) * 2, 20)
+                        if screen == "approval-dialog":
+                            exp_side = blend(rgb_tuple(tok["sidebar"]), tok["overlay_rgb"], tok["overlay_alpha"])
+                            exp_bg = blend(rgb_tuple(tok["bg"]), tok["overlay_rgb"], tok["overlay_alpha"])
+                        else:
+                            exp_side = rgb_tuple(tok["sidebar"])
+                            exp_bg = rgb_tuple(tok["bg"])
+                        self.check("stress.%dx%d.%s.%s.colors" % (W, H, screen, mode),
+                                   side_pt is not None and close_rgb(side_pt, exp_side, 8)
+                                   and header_pt is not None and close_rgb(header_pt, exp_bg, 8),
+                                   {"sidebar": side_pt, "expected_sidebar": exp_side,
+                                    "header": header_pt, "expected_bg": exp_bg})
+                        if mode == "dark":
+                            white = sample_has_color(im, 0xffffff, tol=2, step=8, min_ratio=0.0)
+                            self.check("stress.%dx%d.%s.dark.no_large_white" % (W, H, screen),
+                                       white is not None and white[1] < 0.005,
+                                       {"white_ratio": round(white[1], 4) if white else None})
+                    # Light/dark differ.
+                    diff_px = 0
+                    tot = 0
+                    for y in range(20, H * 2 - 20, 160):
+                        for x in range(20, W * 2 - 20, 160):
+                            tot += 1
+                            a = ims["light"]["pixel"](x, y)
+                            b = ims["dark"]["pixel"](x, y)
+                            if a is not None and b is not None and not close_rgb(a, b, 6):
+                                diff_px += 1
+                    self.check("stress.%dx%d.%s.light_dark_differ" % (W, H, screen),
+                               diff_px > tot // 3, {"changed": diff_px, "total": tot})
+                finally:
+                    d.quit()
+
+                # Button visibility + click regressions run on a fresh driver
+                # per (size, screen, mode) so side effects never disturb the
+                # paired-state comparison above.
+                if not decoded_any and not shots:
+                    continue
+                if not shutil.which("sips"):
+                    continue
+                for mode in ("light", "dark"):
+                    dm, _ = self.start_fixture(fixture_path, screen, tag + "-" + mode, width=W, height=H)
+                    try:
+                        dm.theme(mode)
+                        st0 = dm.state()
+                        sc = load_scaled_bmp(shots[mode], W, H)
+                        if sc is None:
+                            continue
+                        self.run_stress_clicks(dm, st0, screen, mode, W, H, sc, long_url)
+                    finally:
+                        dm.quit()
+
+    def run_stress_clicks(self, d, st0, screen, mode, W, H, sc, long_url):
+        tok = THEME[mode]
+        seq = st0["model_meta"]["next_request_seq"]
+        if screen == "overview":
+            d.click(W - 80, 133)
+            st = d.state()
+            self.check("stress.%dx%d.overview.%s.pause_button_visible_and_clickable" % (W, H, mode),
+                       st["model_meta"]["next_request_seq"] == seq + 1,
+                       {"seq_before": seq, "seq_after": st["model_meta"]["next_request_seq"]})
+        elif screen == "keys":
+            danger = [c for c in logical_components(sc, tok["danger"], tol=18)
+                      if c["w"] >= 40 and c["h"] >= 14 and c["x0"] >= 208
+                      and c["x1"] <= W - 6 and c["y0"] >= 70 and c["y1"] <= H - 6]
+            self.check("stress.%dx%d.keys.%s.revoke_button_visible" % (W, H, mode), bool(danger),
+                       {"components": danger[:3]})
+            if danger:
+                c = max(danger, key=lambda x: x["w"] * x["h"])
+                d.click((c["x0"] + c["x1"]) / 2.0, (c["y0"] + c["y1"]) / 2.0)
+                st = d.state()
+                self.check("stress.%dx%d.keys.%s.revoke_button_clickable" % (W, H, mode),
+                           st["model_meta"]["next_request_seq"] == seq + 1,
+                           {"seq_before": seq, "seq_after": st["model_meta"]["next_request_seq"]})
+                seq = st["model_meta"]["next_request_seq"]
+            prim = [c for c in logical_components(sc, tok["primary"], tol=18)
+                    if c["w"] >= 40 and c["h"] >= 14 and c["x0"] >= 208
+                    and c["x1"] <= W - 6 and c["y0"] >= 80 and c["y1"] <= H - 6]
+            self.check("stress.%dx%d.keys.%s.save_button_visible" % (W, H, mode), bool(prim),
+                       {"components": prim[:4]})
+            if prim:
+                c = max(prim, key=lambda x: x["y1"])
+                d.click((c["x0"] + c["x1"]) / 2.0, (c["y0"] + c["y1"]) / 2.0)
+                st = d.state()
+                self.check("stress.%dx%d.keys.%s.save_button_clickable" % (W, H, mode),
+                           st["model_meta"]["next_request_seq"] == seq + 1,
+                           {"seq_before": seq, "seq_after": st["model_meta"]["next_request_seq"]})
+        elif screen == "settings":
+            d.click(W - 76, 138)
+            st = d.state()
+            note = st.get("clipboard_notice") or ""
+            self.check("stress.%dx%d.settings.%s.copy_button_copies_full_url" % (W, H, mode),
+                       long_url in note and st["model_meta"]["next_request_seq"] == seq,
+                       {"clipboard_notice": note, "seq_before": seq,
+                        "seq_after": st["model_meta"]["next_request_seq"]})
+        elif screen == "session-detail":
+            # The whole long title must truncate without pushing the status
+            # pill or the refresh button out of the window.
+            pill_px = sc["bmp"].count_in_region(
+                tok["warning_soft"],
+                int(208 / sc["scale_x"]), int(76 / sc["scale_y"]),
+                int((W - 22) / sc["scale_x"]), int(176 / sc["scale_y"]), tol=8)
+            self.check("stress.%dx%d.session-detail.%s.status_pill_visible" % (W, H, mode),
+                       pill_px >= 20, {"warning_soft_pixels": pill_px})
+            d.click(W - 48, 126)
+            st = d.state()
+            # Refresh sends sessions.get + audit.session (two sequenced specs).
+            self.check("stress.%dx%d.session-detail.%s.refresh_button_visible_and_clickable" % (W, H, mode),
+                       st["model_meta"]["next_request_seq"] == seq + 2,
+                       {"seq_before": seq, "seq_after": st["model_meta"]["next_request_seq"]})
+        elif screen == "approval-dialog":
+            approve = [c for c in logical_components(sc, tok["approval_primary"], tol=18)
+                       if c["w"] >= 50 and c["h"] >= 16 and c["x0"] >= 208
+                       and c["x1"] <= W - 6 and c["y0"] >= H / 3.0 and c["y1"] <= H - 6]
+            self.check("stress.%dx%d.approval-dialog.%s.approve_button_visible" % (W, H, mode),
+                       bool(approve), {"components": approve[:3]})
+            if approve:
+                c = max(approve, key=lambda x: x["y1"])
+                d.click((c["x0"] + c["x1"]) / 2.0, (c["y0"] + c["y1"]) / 2.0)
+                st = d.state()
+                self.check("stress.%dx%d.approval-dialog.%s.approve_button_clickable" % (W, H, mode),
+                           st["model_meta"]["next_request_seq"] == seq + 1,
+                           {"seq_before": seq, "seq_after": st["model_meta"]["next_request_seq"]})
 
     def run_switch_controls(self, fixture):
         # --- A. Dialog + drafts + focus + countdown across theme changes ---
@@ -657,10 +937,22 @@ class Runner:
             self.check("runtime.theme_switch_no_extra_ipc",
                        s2["model_meta"]["next_request_seq"] == seq0,
                        {"seq_before": seq0, "seq_after": s2["model_meta"]["next_request_seq"]})
+            # Forced light must ignore simulated system appearance; switching
+            # back to System follows the simulated value and subsequent changes.
             d.simulate("dark")
             s3 = d.state()
-            self.check("runtime.simulated_appearance_updates_theme",
-                       (s3.get("theme") or {}).get("mode") == "dark", s3.get("theme"))
+            self.check("runtime.forced_light_ignores_simulated_dark",
+                       (s3.get("theme") or {}).get("mode") == "light"
+                       and (s3.get("theme") or {}).get("system_mode") == "dark",
+                       s3.get("theme"))
+            d.theme("system")
+            s4 = d.state()
+            self.check("runtime.system_preference_follows_simulated_dark",
+                       (s4.get("theme") or {}).get("mode") == "dark", s4.get("theme"))
+            d.simulate("light")
+            s5 = d.state()
+            self.check("runtime.system_preference_follows_simulated_light",
+                       (s5.get("theme") or {}).get("mode") == "light", s5.get("theme"))
         finally:
             d.quit()
 
@@ -688,6 +980,7 @@ def main():
     ap.add_argument("--driver", default="desktop/target/debug/acceptance",
                     help="path to the acceptance driver built with --features acceptance")
     ap.add_argument("--fixture", default="desktop/testdata/ui_fixture.json")
+    ap.add_argument("--stress-fixture", default="desktop/testdata/ui_fixture_stress.json")
     ap.add_argument("--out", default="build/ui-theme-acceptance")
     ap.add_argument("--egomcp", default="")
     ap.add_argument("--ego-browser", default="")
@@ -696,6 +989,7 @@ def main():
     ap.add_argument("--skip-controls", action="store_true")
     ap.add_argument("--skip-events", action="store_true")
     ap.add_argument("--skip-persistence", action="store_true")
+    ap.add_argument("--skip-stress", action="store_true")
     ap.add_argument("--keep", action="store_true")
     args = ap.parse_args()
     driver = Path(args.driver)
@@ -717,6 +1011,12 @@ def main():
                 runner.run_remote_cancel_events(fixture)
             if not args.skip_persistence:
                 runner.run_persistence(fixture)
+            if not args.skip_stress:
+                stress = Path(args.stress_fixture).resolve()
+                if stress.is_file():
+                    runner.run_stress_matrix(stress)
+                else:
+                    runner.check("stress.fixture_exists", False, {"path": str(stress)})
             runner.run_runtime_phase()
     except Exception as e:
         runner.check("suite.completed_without_exception", False, {"exception": repr(e)})
