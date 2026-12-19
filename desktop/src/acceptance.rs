@@ -20,8 +20,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AppContext, Modifiers, Point, ScrollDelta, ScrollEvent, TouchPhase, VisualTestAppContext,
-    WindowHandle, point, px, size,
+    AppContext, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, Point, ScrollDelta,
+    ScrollEvent, TouchPhase, VisualTestAppContext, WindowHandle, point, px, size,
 };
 use gpui_platform::current_platform;
 use serde_json::{Value, json};
@@ -514,6 +514,10 @@ pub fn run_cli() {
                     "version_line": crate::build_info::version_line(),
                 });
                 v["ui_version"] = json!(crate::views::shell::displayed_version());
+                let drag_events = window
+                    .read_with(&cx, |view, _cx| view.drag_events.clone())
+                    .unwrap_or_default();
+                v["drag_events"] = json!(drag_events);
                 v["scroll"] = layout["scroll"].clone();
                 if let Some((base, elapsed)) = fixture_clock {
                     v["fixture_clock_unix"] = json!(base + elapsed / 1000);
@@ -531,6 +535,42 @@ pub fn run_cli() {
                     cx.run_until_parked();
                     let m = model.borrow();
                     ok(id, json!({"clicked": [nums[0], nums[1]], "workspace": format!("{:?}", m.workspace), "last_action": m.last_action, "error": m.last_error}))
+                }
+            }
+            "draghit" => {
+                // Simulate a left mouse down/up with an explicit click_count on
+                // a custom titlebar drag region (acceptance records the hit).
+                let nums: Vec<f32> = arg.split_whitespace().filter_map(|s| s.parse().ok()).collect();
+                if nums.len() < 2 {
+                    err(id, "usage: draghit x y [click_count]")
+                } else {
+                    let click_count = nums.get(2).copied().unwrap_or(1.0).max(1.0) as usize;
+                    let pos: Point<gpui::Pixels> = point(px(nums[0]), px(nums[1]));
+                    cx.simulate_mouse_move(window.into(), pos, None, Modifiers::default());
+                    cx.simulate_event(
+                        window.into(),
+                        MouseDownEvent {
+                            button: MouseButton::Left,
+                            position: pos,
+                            modifiers: Modifiers::default(),
+                            click_count,
+                            first_mouse: false,
+                        },
+                    );
+                    cx.simulate_event(
+                        window.into(),
+                        MouseUpEvent {
+                            button: MouseButton::Left,
+                            position: pos,
+                            modifiers: Modifiers::default(),
+                            click_count,
+                        },
+                    );
+                    cx.run_until_parked();
+                    let drag_events = window
+                        .read_with(&cx, |view, _cx| view.drag_events.clone())
+                        .unwrap_or_default();
+                    ok(id, json!({"draghit": [nums[0], nums[1]], "click_count": click_count, "drag_events": drag_events}))
                 }
             }
             "move" => {

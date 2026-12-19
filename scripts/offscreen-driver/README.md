@@ -53,6 +53,9 @@ cargo build --manifest-path desktop/Cargo.toml --bin acceptance --features accep
   观察者处理函数（`VisualTestAppContext` 不分发 AppKit 通知），随后 `notify` 重绘；
   模拟值独立于用户主题偏好。真实操作系统外观通知与原生标题栏行为仍需解锁的
   Intel Mac 单独复验。
+  macOS 方案 A：`layout.control_bounds` 额外暴露 `drag-sidebar`/`drag-header` 拖拽热区、
+  `nav-*` 侧栏导航与页头按钮边界；`state.drag_events` 记录 acceptance 模式下热区点击
+  （`draghit x y [click_count]` 命令可模拟带 click_count 的按下，不触发真实 AppKit 拖拽/缩放）。
   会话详情进入时会将 `workspace-scroll` 重置到顶部，返回列表恢复进入前偏移
   并按当前滚动视口（含全局提示条）校正，使完整 `session-row` 卡片（约 118px，
   `control_bounds` 暴露 `session-row-<id>`；`session-select-<id>` 用于点击）完整可见

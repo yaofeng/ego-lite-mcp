@@ -85,3 +85,11 @@ python3 scripts/client-smoke/claude_https_gpui.py \
 
 - fixture 占位 sidecar 先失败、`respond` 后成功的路径已在模型层修复：静默成功清除旧失败 `last_action` 并恢复此前显式成功反馈，不再出现绿色“执行结果：操作失败：sidecar is not running”提示条或压缩视口；真实 sidecar 先失败后成功同理。
 - 返回列表断言覆盖完整 `session-row` 卡片（约 118px，`session-row-<id>`）而非仅 38px 头部：1280×800、1100×720 × 亮/暗 × 有/无提示条均断言完整卡片位于滚动视口内且满足 6px 安全边距；无提示条场景偏移精确恢复，有提示条场景按完整卡片计算最小校正；无额外 IPC。
+
+
+## 9. macOS 去标题栏（方案 A）验收补充
+
+- 新截图基线（macOS）：侧栏顶部增加 34px 信号灯/拖拽保留行，品牌/工作区卡片/导航相对旧基线整体下移 16px（工作区卡片上沿约 y=95，与内容首卡 y≈94 对齐），底部连接卡/主题切换/版本行保持贴底；66px 页头延伸到窗口 y=0（内容区不再被原生标题栏下推）。离屏截图仍为 1280×800 内容视图，不包含 AppKit 原生信号灯/窗口装饰。
+- `shell_chrome.{1280x800,1100x720}.{light,dark}.*` 新增覆盖：`drag-sidebar`（x≥76、≤200、y 3..31、宽≥80）、`drag-header`（位于标题与页头按钮之间、距按钮≥8px、y 11..55）、拖拽热区与侧栏导航/页头按钮无重叠、点击 `nav-*` 切换工作区、点击 `hdr-copy-url`/`hdr-refresh`/`keys-toggle-wizard`/`keys-refresh`/`settings-refresh`/`settings-save`/`sessions-refresh` 均生效且不产生 `drag_events`、`draghit` 命中两个热区分别记录 `start_window_move`/`titlebar_double_click` 且无额外 IPC。
+- 既有主题像素/成对状态/草稿焦点倒计时/审批自动关框/历史滚动返回/外观观察者回归保留；Windows 原生标题栏与验收不受影响。
+- 需 Intel Mac 实机复验：信号灯实际灯位与品牌留白（必要时微调 `traffic_light_position`）、拖拽与双击缩放/填充/最小化、全屏过渡与全屏悬停信号灯占位、原生边缘缩放、1100×720 真实窗口目视、强制亮暗透明标题栏与信号灯重绘。

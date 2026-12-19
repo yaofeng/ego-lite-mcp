@@ -89,3 +89,14 @@
   - 单测覆盖失败→成功、先成功→失败→成功、以及 `SessionAudit` 失败→成功；真实 sidecar 集成测试先注入一次失败的详情请求再执行真实成功请求，验证失败横幅被清除且此前显式反馈保留。
 - **完整会话卡片可见**：历史会话行以完整 `session-row` 卡片（约 118px，含 URL 行与操作按钮）为跟踪/定位单位；`session_row_bounds` 在所有构建记录完整卡片边界，acceptance 构建同时暴露 `session-row-<id>` 控制边界（`session-select-<id>` 仍用于点击）。进入详情保存原偏移、卡片与视口信息；返回时按完整卡片与上下/左右 6px 安全边距计算最小校正，并在下一帧用实际卡片边界复核。无提示条场景偏移精确恢复；有提示条场景仅做必要下移（1280×800 fixture 完整卡片示例：`-1329 → -1359`，卡片底边 `794` 保留 6px）。
 - **回归**：`history_navigation.*` 与 `history_clean.*` 均在 1280×800、1100×720 × 亮/暗下执行，滚动目标与返回断言改为完整卡片（新增 `card_visible_before_open`、`returned_card_visible`、`returned_card_visible_safe_margin`，保留原头部可见/安全边距断言）；`history_clean.*` 覆盖无全局提示条场景并扩展到两种尺寸；`detail_load_has_no_global_banner`、`refresh_does_not_overwrite_global_feedback`、`stress.*.refresh_has_no_global_banner` 均按新清理语义精确断言。
+
+
+## 10. macOS 去标题栏（方案 A：侧栏一体式，macOS 专属）
+
+- **窗口选项**（`desktop/src/app.rs` `show_window`）：仅 `target_os = "macos"` 启用 `TitlebarOptions { appears_transparent: true, traffic_light_position: Some(point(px(16.0), px(15.0))) }` 与 `WindowOptions.app_owns_titlebar_drag: true`；`window_min_size` 保持 1100×720。标准 12×12 AppKit 按钮下首灯中心约为 `(22, 21)` pt，左缘与侧栏品牌图标（x=16）对齐；灯距与点击区域由系统控制。Windows 保持原 `TitlebarOptions` 与 `app_owns_titlebar_drag: false`（原生标题栏），Go sidecar 不变。
+- **布局（208px 侧栏 + 66px 页头延伸到窗顶）**：`desktop/src/views/shell.rs`
+  - 侧栏：macOS 使用 34px 顶部保留行（替换原 18px 顶内边距，工作区卡片/导航下移 16px，卡片上沿约 y=95 与概览首卡 y≈94 对齐）；行内左侧留给原生信号灯，右侧为 `drag-sidebar` 热区（108×28，x≈84..192、y≈3..31），避开信号灯、窗口边缘与导航；品牌/导航/底部连接卡-主题切换-版本行在 1100×720 下不重叠不裁切；全屏时保留同样顶部占位，品牌/导航不随信号灯显隐跳动。
+  - 页头：标题区 `flex_none`，右侧操作区 `flex_none`，中间为自适应 `drag-header` 热区（`flex_1 + min_w(16) + h44 + mx8`，随标题/按钮实际边界收缩，避开窗口边缘与按钮）；在会话详情中“返回/刷新”仍在正文内，不进入拖拽热区。
+  - 拖拽/双击：`window_drag_mouse_down` 在 `click_count >= 2` 时调用 `Window::titlebar_double_click()`（遵循系统 AppleActionOnDoubleClick：填充/缩放还原/最小化/无操作），否则调用 `Window::start_window_move()`；Windows 不绑定这些热区。
+- **验收覆盖**：`acceptance` 的 `layout.control_bounds` 暴露 `drag-sidebar`、`drag-header`、`nav-*` 与页头按钮 `hdr-copy-url/hdr-refresh/keys-refresh/keys-toggle-wizard/settings-refresh/settings-save/sessions-refresh`；`state.drag_events` 记录热区点击（acceptance 构建不触发真实 AppKit 拖拽/缩放）；`scripts/ui-theme-acceptance.py` 的 `shell_chrome.*` 在 1280×800/1100×720 × 亮/暗下断言热区边界与留白、不覆盖页头按钮/侧栏导航、点击导航/各工作区页头按钮生效、拖拽热区命中（单击=move、双击=titlebar_double_click）且不产生额外 IPC。原有主题/草稿/焦点/倒计时/历史滚动/审批/外观断言保留。
+- **仍需 Intel Mac 实机确认**：原生信号灯实际中心/间距与悬停/失焦外观（GPUI 不暴露按钮几何，`traffic_light_position` 可能需要 ±1–2px 微调）、`drag-sidebar`/`drag-header` 真实拖拽与双击系统偏好动作、全屏进入/退出及悬停显示信号灯时的占位与重贴、原生边缘缩放、强制亮暗下透明标题栏背景；离屏截图只含内容视图，不包含 AppKit 绘制的信号灯。

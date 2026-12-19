@@ -10,6 +10,11 @@ use crate::app::AppView;
 use crate::model::{AppModel, StatusTone, Workspace};
 use crate::theme::{Theme, ThemePreference};
 
+#[cfg(target_os = "macos")]
+const SIDEBAR_TOP_PAD: f32 = 0.0;
+#[cfg(not(target_os = "macos"))]
+const SIDEBAR_TOP_PAD: f32 = 18.0;
+
 fn network_mode_label(mode: &str) -> &'static str {
     match mode {
         "loopback" => "仅本机访问",
@@ -81,7 +86,6 @@ pub(crate) fn sidebar(
     theme: &Theme,
     cx: &mut Context<AppView>,
 ) -> AnyElement {
-    let _ = view;
     let mode = model
         .overview
         .status
@@ -105,9 +109,46 @@ pub(crate) fn sidebar(
         .border_r_1()
         .border_color(rgb(theme.border))
         .px(px(16.0))
-        .pt(px(18.0))
+        .pt(px(SIDEBAR_TOP_PAD))
         .pb(px(14.0))
         .flex_none();
+
+    // macOS scheme A: 34px top row reserved for native traffic lights (left)
+    // and a drag hot zone to their right (avoids lights + window edges).
+    // The brand/workspace/nav group below shifts down 16px relative to the
+    // Windows/native-titlebar layout; the bottom connection/theme/version
+    // group stays anchored by the flex spacer.
+    #[cfg(target_os = "macos")]
+    {
+        #[allow(unused_mut)]
+        let mut sidebar_drag = div().w(px(108.0)).h(px(28.0)).rounded(px(6.0));
+        #[cfg(feature = "acceptance")]
+        {
+            let controls = view.control_bounds.clone();
+            sidebar_drag = sidebar_drag
+                .on_children_prepainted(move |children, _, _| {
+                    if let Some(bounds) = children.first() {
+                        controls.borrow_mut().insert("drag-sidebar".to_string(), *bounds);
+                    }
+                })
+                .child(div().size_full());
+        }
+        let sidebar_drag = sidebar_drag
+            .id("drag-sidebar")
+            .on_mouse_down(gpui::MouseButton::Left, cx.listener(|view, event, window, cx| {
+                view.window_drag_mouse_down("drag-sidebar", event, window, cx);
+            }));
+        sidebar = sidebar.child(
+            div()
+                .h(px(34.0))
+                .w_full()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_end()
+                .child(sidebar_drag),
+        );
+    }
 
     // Brand.
     sidebar = sidebar.child(
@@ -213,6 +254,7 @@ pub(crate) fn sidebar(
         };
         let mut item = div()
             .id(named_id("workspace", ws.id()))
+            .w_full()
             .h(px(36.0))
             .px(px(10.0))
             .rounded(px(9.0))
@@ -260,7 +302,7 @@ pub(crate) fn sidebar(
                     .child(format!("{pending}")),
             );
         }
-        nav = nav.child(item);
+        nav = nav.child(view.record_control(format!("nav-{}", ws.id()), item));
     }
     sidebar = sidebar.child(nav);
 
@@ -361,21 +403,22 @@ pub(crate) fn page_header(
     theme: &Theme,
     cx: &mut Context<AppView>,
 ) -> AnyElement {
-    let _ = view;
     let ws = model.workspace;
     let stopped = !model.sidecar_running && model.sidecar_line.contains("已停止");
-    let mut actions = div().flex().flex_row().items_center().gap(px(8.0));
+    let mut actions = div().flex().flex_row().items_center().gap(px(8.0)).flex_none();
     match ws {
         Workspace::Overview => {
             actions = actions
-                .child(
+                .child(view.record_control_flex_none(
+                    "hdr-copy-url",
                     secondary_button("hdr-copy-url", "复制 URL", theme)
                         .on_click(cx.listener(|view, _, _, cx| view.copy_url(cx))),
-                )
-                .child(
+                ))
+                .child(view.record_control_flex_none(
+                    "hdr-refresh",
                     secondary_button("hdr-refresh", "全部刷新", theme)
                         .on_click(cx.listener(|view, _, _, cx| view.refresh_all(cx))),
-                );
+                ));
             if stopped {
                 actions = actions.child(
                     status_pill("服务已停止", StatusTone::Danger, theme),
@@ -384,39 +427,58 @@ pub(crate) fn page_header(
         }
         Workspace::Keys => {
             actions = actions
-                .child(
+                .child(view.record_control_flex_none(
+                    "keys-refresh",
                     secondary_button("keys-refresh", "刷新列表", theme)
                         .on_click(cx.listener(|view, _, _, cx| view.keys_refresh(cx))),
-                )
-                .child(
+                ))
+                .child(view.record_control_flex_none(
+                    "keys-toggle-wizard",
                     button(
                         "keys-toggle-wizard",
                         if model.keys.show_wizard { "收起新建向导" } else { "新建 Key" },
                         theme,
                     )
                     .on_click(cx.listener(|view, _, _, cx| view.toggle_key_wizard(cx))),
-                );
+                ));
         }
         Workspace::Settings => {
             actions = actions
-                .child(
+                .child(view.record_control_flex_none(
+                    "settings-refresh",
                     secondary_button("settings-refresh", "重新加载", theme)
                         .on_click(cx.listener(|view, _, _, cx| view.settings_refresh(cx))),
-                )
-                .child(
+                ))
+                .child(view.record_control_flex_none(
+                    "settings-save",
                     button("settings-save", "保存并应用", theme)
                         .on_click(cx.listener(|view, _, _, cx| view.settings_save(cx))),
-                );
+                ));
         }
         Workspace::History => {
-            actions = actions.child(
+            actions = actions.child(view.record_control_flex_none(
+                "sessions-refresh",
                 secondary_button("sessions-refresh", "刷新会话", theme)
                     .on_click(cx.listener(|view, _, _, cx| view.sessions_refresh(cx))),
-            );
+            ));
         }
     }
 
-    div()
+    let title_block = div()
+        .flex()
+        .flex_col()
+        .gap(px(2.0))
+        .child(
+            div()
+                .text_size(px(10.5))
+                .text_color(rgb(theme.text_faint))
+                .child(format!("工作区 / {}", ws.label())),
+        )
+        .child(super::heading(ws.label(), theme));
+    #[cfg(target_os = "macos")]
+    let title_block = title_block.flex_none();
+    #[allow(unused_mut)]
+    let mut header = div()
         .id("page-header")
         .h(px(66.0))
         .flex_none()
@@ -428,19 +490,35 @@ pub(crate) fn page_header(
         .bg(rgb(theme.bg))
         .border_b_1()
         .border_color(rgb(theme.border))
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(2.0))
-                .child(
-                    div()
-                        .text_size(px(10.5))
-                        .text_color(rgb(theme.text_faint))
-                        .child(format!("工作区 / {}", ws.label())),
-                )
-                .child(super::heading(ws.label(), theme)),
-        )
-        .child(actions)
-        .into_any_element()
+        .child(title_block);
+    // macOS scheme A: the 66px page header extends to the window top; the
+    // flexible whitespace between the page title and the right actions is a
+    // drag/double-click hot zone that shrinks with the real control bounds.
+    #[cfg(target_os = "macos")]
+    {
+        #[allow(unused_mut)]
+        let mut header_drag = div()
+            .flex_1()
+            .min_w(px(16.0))
+            .h(px(44.0))
+            .mx(px(8.0));
+        #[cfg(feature = "acceptance")]
+        {
+            let controls = view.control_bounds.clone();
+            header_drag = header_drag
+                .on_children_prepainted(move |children, _, _| {
+                    if let Some(bounds) = children.first() {
+                        controls.borrow_mut().insert("drag-header".to_string(), *bounds);
+                    }
+                })
+                .child(div().size_full());
+        }
+        let header_drag = header_drag
+            .id("drag-header")
+            .on_mouse_down(gpui::MouseButton::Left, cx.listener(|view, event, window, cx| {
+                view.window_drag_mouse_down("drag-header", event, window, cx);
+            }));
+        header = header.child(header_drag);
+    }
+    header.child(actions).into_any_element()
 }

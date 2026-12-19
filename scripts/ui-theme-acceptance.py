@@ -166,6 +166,9 @@ class Driver:
     def layout(self):
         return self.cmd("layout")
 
+    def draghit(self, x, y, click_count=1):
+        return self.cmd("draghit %.1f %.1f %d" % (x, y, click_count))
+
     def respond(self, seq, value):
         payload = {"seq": seq, "value": value}
         return self.cmd("respond " + json.dumps(payload, ensure_ascii=False))
@@ -461,6 +464,34 @@ class Runner:
                          (bounds["y0"] + bounds["y1"]) / 2.0)
         return result, bounds
 
+    def click_header_control(self, d, control, width, height, check_name):
+        layout = d.layout()
+        bounds = (layout.get("control_bounds") or {}).get(control)
+        visible = bool(bounds and bounds["x0"] >= 208 and bounds["x1"] <= width - 6
+                       and bounds["y0"] >= 2 and bounds["y1"] <= 64
+                       and bounds["w"] > 0 and bounds["h"] > 0)
+        self.check(check_name + ".actual_bounds_visible", visible,
+                   {"control": control, "bounds": bounds})
+        if not visible:
+            return None, bounds
+        result = d.click((bounds["x0"] + bounds["x1"]) / 2.0,
+                         (bounds["y0"] + bounds["y1"]) / 2.0)
+        return result, bounds
+
+    def click_sidebar_control(self, d, control, width, height, check_name):
+        layout = d.layout()
+        bounds = (layout.get("control_bounds") or {}).get(control)
+        visible = bool(bounds and bounds["x0"] >= 8 and bounds["x1"] <= 200
+                       and bounds["y0"] >= 0 and bounds["y1"] <= height - 6
+                       and bounds["w"] > 0 and bounds["h"] > 0)
+        self.check(check_name + ".actual_bounds_visible", visible,
+                   {"control": control, "bounds": bounds})
+        if not visible:
+            return None, bounds
+        result = d.click((bounds["x0"] + bounds["x1"]) / 2.0,
+                         (bounds["y0"] + bounds["y1"]) / 2.0)
+        return result, bounds
+
     def assert_request(self, name, request, method, kind, params, origin="User"):
         expected = {"method": method, "kind": kind, "origin": origin, "params": params}
         actual = {k: (request or {}).get(k) for k in expected}
@@ -701,6 +732,8 @@ class Runner:
                             dm.quit()
 
             self.run_appearance_redraw(fixture_path, W, H)
+            for mode in ("light", "dark"):
+                self.run_shell_chrome_regression(fixture_path, W, H, mode)
             if not shutil.which("sips"):
                 self.skip("history_navigation.%dx%d.requires_macos_driver" % (W, H),
                           "macOS offscreen driver and sips are required")
@@ -1378,6 +1411,197 @@ class Runner:
             returned_shot = shots_dir / ("%dx%d-%s-clean-list-returned.png" % (W, H, mode))
             d.shot(str(returned_shot))
             self.artifacts.setdefault("history_navigation_screenshots", []).append(returned_shot.name)
+        finally:
+            d.quit()
+
+    def run_shell_chrome_regression(self, fixture_path, W, H, mode):
+        """macOS scheme A: transparent titlebar hot zones, actual nav/header
+        button clicks not swallowed by drag regions, and geometry at W x H."""
+        fixture = json.loads(Path(fixture_path).read_text(encoding="utf-8"))
+        url = fixture["settings"]["url"]
+        prefix = "shell_chrome.%dx%d.%s" % (W, H, mode)
+        d, _ = self.start_fixture(fixture_path, "overview",
+                                  "shell-chrome-%dx%d-%s" % (W, H, mode),
+                                  width=W, height=H)
+        try:
+            d.theme(mode)
+            s0 = d.state()
+            seq0 = s0["model_meta"]["next_request_seq"]
+            layout = d.layout()
+            controls = layout.get("control_bounds") or {}
+            sb = controls.get("drag-sidebar")
+            hd = controls.get("drag-header")
+            self.check(prefix + ".drag_sidebar_bounds",
+                       bool(sb) and sb["x0"] >= 76.0 and sb["x1"] <= 200.0
+                       and sb["y0"] >= 2.0 and sb["y1"] <= 34.0
+                       and sb["w"] >= 80.0 and sb["h"] >= 20.0,
+                       {"bounds": sb})
+            self.check(prefix + ".drag_header_bounds",
+                       bool(hd) and hd["x0"] >= 240.0 and hd["x1"] <= W - 30.0
+                       and hd["y0"] >= 4.0 and hd["y1"] <= 62.0
+                       and hd["w"] >= 100.0 and hd["h"] >= 24.0,
+                       {"bounds": hd})
+
+            def overlaps(a, b):
+                return not (a["x1"] <= b["x0"] or b["x1"] <= a["x0"]
+                            or a["y1"] <= b["y0"] or b["y1"] <= a["y0"])
+
+            # Drag hot zones must not overlap header action buttons or sidebar nav rows.
+            hdr_actions = [controls.get(k) for k in ("hdr-copy-url", "hdr-refresh")
+                           if controls.get(k)]
+            self.check(prefix + ".drag_header_clear_of_actions",
+                       bool(hd) and len(hdr_actions) == 2
+                       and all(hd["x1"] <= b["x0"] - 8.0 + 0.5 for b in hdr_actions),
+                       {"drag_header": hd, "actions": hdr_actions})
+            nav_bounds = [controls.get("nav-" + k) for k in
+                          ("overview", "keys", "settings", "history") if controls.get("nav-" + k)]
+            self.check(prefix + ".sidebar_nav_visible_and_clear_of_drag",
+                       len(nav_bounds) == 4
+                       and all(b["x0"] >= 8.0 and b["x1"] <= 200.0
+                               and b["y0"] >= 0.0 and b["y1"] <= H - 6.0
+                               and (not sb or not overlaps(sb, b)) for b in nav_bounds),
+                       {"drag_sidebar": sb, "nav": nav_bounds})
+            if sb and hd:
+                self.check(prefix + ".drag_regions_disjoint", not overlaps(sb, hd),
+                           {"sidebar": sb, "header": hd})
+                sb_cx = (sb["x0"] + sb["x1"]) / 2.0
+                sb_cy = (sb["y0"] + sb["y1"]) / 2.0
+                hd_cx = (hd["x0"] + hd["x1"]) / 2.0
+                hd_cy = (hd["y0"] + hd["y1"]) / 2.0
+                d.draghit(sb_cx, sb_cy, 1)
+                st = d.state()
+                ev = st.get("drag_events") or []
+                self.check(prefix + ".drag_sidebar_records_move",
+                           len(ev) == 1 and ev[-1].get("region") == "drag-sidebar"
+                           and ev[-1].get("click_count") == 1
+                           and ev[-1].get("action") == "start_window_move"
+                           and st["model_meta"]["next_request_seq"] == seq0,
+                           {"events": ev})
+                d.draghit(hd_cx, hd_cy, 2)
+                st = d.state()
+                ev = st.get("drag_events") or []
+                self.check(prefix + ".drag_header_records_double_click",
+                           len(ev) == 2 and ev[-1].get("region") == "drag-header"
+                           and ev[-1].get("click_count") == 2
+                           and ev[-1].get("action") == "titlebar_double_click"
+                           and st["model_meta"]["next_request_seq"] == seq0,
+                           {"events": ev})
+
+            # Overview header actions: copy URL (no IPC) + refresh (Status request).
+            drag_count = len(d.state().get("drag_events") or [])
+            result, _ = self.click_header_control(d, "hdr-copy-url", W, H,
+                                                  prefix + ".hdr_copy_url")
+            st = d.state()
+            self.check(prefix + ".hdr_copy_url_click_works",
+                       result is not None
+                       and st.get("clipboard_notice") == "已复制接入 URL：" + url
+                       and st["model_meta"]["next_request_seq"] == seq0
+                       and len(st.get("drag_events") or []) == drag_count,
+                       {"clipboard_notice": st.get("clipboard_notice"),
+                        "seq": st["model_meta"]["next_request_seq"]})
+            seq_before = st["model_meta"]["next_request_seq"]
+            result, _ = self.click_header_control(d, "hdr-refresh", W, H,
+                                                  prefix + ".hdr_refresh")
+            st = d.state()
+            reqs = self.requests_after(st, seq_before)
+            self.check(prefix + ".hdr_refresh_click_works",
+                       result is not None and any(r.get("kind") == "Status" for r in reqs)
+                       and len(st.get("drag_events") or []) == drag_count,
+                       {"requests": [r.get("kind") for r in reqs[:6]],
+                        "drag_events": st.get("drag_events")})
+
+            # Sidebar navigation click must not be swallowed by drag hot zones.
+            result, _ = self.click_sidebar_control(d, "nav-keys", W, H, prefix + ".nav_keys")
+            st = d.state()
+            self.check(prefix + ".sidebar_nav_click_works",
+                       result is not None and st.get("workspace") == "Keys"
+                       and len(st.get("drag_events") or []) == drag_count,
+                       {"workspace": st.get("workspace"), "result": result})
+            controls_k = d.layout().get("control_bounds") or {}
+            hd_k = controls_k.get("drag-header")
+            keys_actions = [controls_k.get(k) for k in ("keys-refresh", "keys-toggle-wizard")
+                            if controls_k.get(k)]
+            self.check(prefix + ".keys_drag_header_clear_of_actions",
+                       bool(hd_k) and len(keys_actions) == 2
+                       and all(hd_k["x1"] <= b["x0"] - 8.0 + 0.5 for b in keys_actions),
+                       {"drag_header": hd_k, "actions": keys_actions})
+            seq_before = st["model_meta"]["next_request_seq"]
+            result, _ = self.click_header_control(d, "keys-toggle-wizard", W, H,
+                                                  prefix + ".keys_toggle_wizard")
+            st = d.state()
+            self.check(prefix + ".keys_toggle_wizard_click_works",
+                       result is not None and st["keys"].get("show_wizard") is True
+                       and st["model_meta"]["next_request_seq"] == seq_before
+                       and len(st.get("drag_events") or []) == drag_count,
+                       {"show_wizard": st["keys"].get("show_wizard"),
+                        "seq": st["model_meta"]["next_request_seq"]})
+            seq_before = st["model_meta"]["next_request_seq"]
+            result, _ = self.click_header_control(d, "keys-refresh", W, H,
+                                                  prefix + ".keys_refresh")
+            st = d.state()
+            reqs = self.requests_after(st, seq_before)
+            self.check(prefix + ".keys_refresh_click_works",
+                       result is not None and any(r.get("kind") == "KeysList" for r in reqs)
+                       and len(st.get("drag_events") or []) == drag_count,
+                       {"requests": [r.get("kind") for r in reqs[:5]]})
+
+            # Settings header actions.
+            result, _ = self.click_sidebar_control(d, "nav-settings", W, H, prefix + ".nav_settings")
+            st = d.state()
+            self.check(prefix + ".nav_settings_click_works",
+                       result is not None and st.get("workspace") == "Settings"
+                       and len(st.get("drag_events") or []) == drag_count,
+                       {"workspace": st.get("workspace")})
+            controls_s = d.layout().get("control_bounds") or {}
+            hd_s = controls_s.get("drag-header")
+            settings_actions = [controls_s.get(k) for k in ("settings-refresh", "settings-save")
+                                if controls_s.get(k)]
+            self.check(prefix + ".settings_drag_header_clear_of_actions",
+                       bool(hd_s) and len(settings_actions) == 2
+                       and all(hd_s["x1"] <= b["x0"] - 8.0 + 0.5 for b in settings_actions),
+                       {"drag_header": hd_s, "actions": settings_actions})
+            seq_before = st["model_meta"]["next_request_seq"]
+            result, _ = self.click_header_control(d, "settings-refresh", W, H,
+                                                  prefix + ".settings_refresh")
+            st = d.state()
+            reqs = self.requests_after(st, seq_before)
+            self.check(prefix + ".settings_refresh_click_works",
+                       result is not None and any(r.get("kind") == "SettingsGet" for r in reqs)
+                       and len(st.get("drag_events") or []) == drag_count,
+                       {"requests": [r.get("kind") for r in reqs[:5]]})
+            seq_before = st["model_meta"]["next_request_seq"]
+            result, _ = self.click_header_control(d, "settings-save", W, H,
+                                                  prefix + ".settings_save")
+            st = d.state()
+            reqs = self.requests_after(st, seq_before)
+            self.check(prefix + ".settings_save_click_works",
+                       result is not None and any(r.get("kind") == "SettingsUpdate" for r in reqs)
+                       and len(st.get("drag_events") or []) == drag_count,
+                       {"requests": [r.get("kind") for r in reqs[:5]]})
+
+            # History header action + nav click + no drag swallowing.
+            result, _ = self.click_sidebar_control(d, "nav-history", W, H, prefix + ".nav_history")
+            st = d.state()
+            self.check(prefix + ".nav_history_click_works",
+                       result is not None and st.get("workspace") == "History"
+                       and len(st.get("drag_events") or []) == drag_count,
+                       {"workspace": st.get("workspace")})
+            controls_h = d.layout().get("control_bounds") or {}
+            hd_h = controls_h.get("drag-header")
+            sessions_btn = controls_h.get("sessions-refresh")
+            self.check(prefix + ".history_drag_header_clear_of_actions",
+                       bool(hd_h) and bool(sessions_btn)
+                       and hd_h["x1"] <= sessions_btn["x0"] - 8.0 + 0.5,
+                       {"drag_header": hd_h, "action": sessions_btn})
+            seq_before = st["model_meta"]["next_request_seq"]
+            result, _ = self.click_header_control(d, "sessions-refresh", W, H,
+                                                  prefix + ".sessions_refresh")
+            st = d.state()
+            reqs = self.requests_after(st, seq_before)
+            self.check(prefix + ".sessions_refresh_click_works",
+                       result is not None and any(r.get("kind") == "SessionsList" for r in reqs)
+                       and len(st.get("drag_events") or []) == drag_count,
+                       {"requests": [r.get("kind") for r in reqs[:5]]})
         finally:
             d.quit()
 

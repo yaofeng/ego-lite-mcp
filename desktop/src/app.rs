@@ -21,6 +21,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+#[cfg(target_os = "macos")]
+use gpui::{MouseButton, MouseDownEvent};
 use gpui::{
     App, Bounds, ClipboardItem, Context, Entity, FocusHandle, Global, KeyDownEvent, QuitMode,
     Render, ScrollHandle, Subscription, TitlebarOptions, Window, WindowAppearance, WindowBounds,
@@ -139,6 +141,8 @@ pub(crate) struct AppView {
     pub(crate) appearance_notifications: u64,
     #[cfg(feature = "acceptance")]
     pub(crate) render_count: u64,
+    #[cfg(feature = "acceptance")]
+    pub(crate) drag_events: Vec<serde_json::Value>,
 }
 
 fn map_gpui_appearance(appearance: WindowAppearance) -> SystemAppearance {
@@ -185,6 +189,8 @@ impl AppView {
             appearance_notifications: 0,
             #[cfg(feature = "acceptance")]
             render_count: 0,
+            #[cfg(feature = "acceptance")]
+            drag_events: Vec::new(),
         }
     }
 
@@ -200,6 +206,46 @@ impl AppView {
     #[cfg(feature = "acceptance")]
     pub(crate) fn appearance_observer_registered(&self) -> bool {
         self.appearance_sub.is_some()
+    }
+
+    /// Custom titlebar drag / double-click handler used by the macOS sidebar
+    /// and page-header hot zones. Acceptance builds record the event instead
+    /// of invoking AppKit drag/zoom on simulated mouse events.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn window_drag_mouse_down(
+        &mut self,
+        region: &'static str,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.button != MouseButton::Left {
+            return;
+        }
+        #[cfg(feature = "acceptance")]
+        {
+            let action = if event.click_count >= 2 {
+                "titlebar_double_click"
+            } else {
+                "start_window_move"
+            };
+            self.drag_events.push(json!({
+                "region": region,
+                "click_count": event.click_count,
+                "action": action,
+            }));
+            let _ = window;
+            cx.notify();
+        }
+        #[cfg(not(feature = "acceptance"))]
+        {
+            let _ = (region, cx);
+            if event.click_count >= 2 {
+                window.titlebar_double_click();
+            } else {
+                window.start_window_move();
+            }
+        }
     }
 
     #[allow(dead_code)]
@@ -1300,14 +1346,29 @@ fn show_window(cx: &mut App) {
     let view = cx.global::<AppState>().view.clone();
     cx.global_mut::<WindowRegistry>().lifecycle.on_window_opened();
     let bounds = Bounds::centered(None, size(px(1280.0), px(800.0)), cx);
+    // macOS scheme A: full-size content under a transparent titlebar with
+    // native traffic lights moved into the sidebar top-left. Windows keeps
+    // the native titlebar (GPUI does not draw Windows caption buttons).
+    #[cfg(target_os = "macos")]
+    let titlebar = TitlebarOptions {
+        title: Some("EgoLite MCP".into()),
+        appears_transparent: true,
+        // First light center target ~(22, 21) pt: close button top-left inset
+        // (16, 15) for the standard 12x12 AppKit button; spacing is native.
+        traffic_light_position: Some(point(px(16.0), px(15.0))),
+    };
+    #[cfg(not(target_os = "macos"))]
+    let titlebar = TitlebarOptions {
+        title: Some("EgoLite MCP".into()),
+        ..Default::default()
+    };
     let opening = cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             window_min_size: Some(size(px(1100.0), px(720.0))),
-            titlebar: Some(TitlebarOptions {
-                title: Some("EgoLite MCP".into()),
-                ..Default::default()
-            }),
+            titlebar: Some(titlebar),
+            #[cfg(target_os = "macos")]
+            app_owns_titlebar_drag: true,
             ..Default::default()
         },
         move |_window, _cx| view,
