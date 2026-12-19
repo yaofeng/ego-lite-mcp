@@ -1,153 +1,246 @@
 //! GPUI management views for the four workspaces (macOS / Windows builds).
+//!
+//! Scheme-1 layout: fixed 208px sidebar + 66px page header + content area.
+//! Every view receives `&Theme`; no palette constants or raw colours live in
+//! the views.
 
 pub mod approval;
 pub mod history;
 pub mod keys;
 pub mod overview;
+pub mod session_detail;
 pub mod sessions;
 pub mod settings;
+pub mod shell;
 
 use gpui::{
-    ClickEvent, Context, Div, ElementId, FontWeight, KeyDownEvent, MouseButton, SharedString,
-    Stateful, div, prelude::*, px, rgb,
+    ClickEvent, Context, Div, ElementId, FontWeight, KeyDownEvent, MouseButton, Rgba,
+    SharedString, Stateful, div, prelude::*, px, rgb,
 };
 
 use crate::app::AppView;
-use crate::model::{AppModel, RiskLevel, TextFieldId};
-use crate::theme;
+use crate::model::{AppModel, RiskLevel, StatusTone, TextFieldId};
+use crate::theme::Theme;
 
 pub(crate) fn named_id(prefix: &str, value: &str) -> ElementId {
     ElementId::Name(SharedString::from(format!("{prefix}-{value}")))
 }
 
-pub(crate) fn card() -> Div {
-    div()
-        .p_3()
-        .bg(rgb(theme::SURFACE))
-        .border_1()
-        .border_color(rgb(theme::BORDER))
-        .rounded_md()
+pub(crate) fn overlay(theme: &Theme) -> Rgba {
+    let r = ((theme.overlay_rgb >> 16) & 0xff) as f32 / 255.0;
+    let g = ((theme.overlay_rgb >> 8) & 0xff) as f32 / 255.0;
+    let b = (theme.overlay_rgb & 0xff) as f32 / 255.0;
+    Rgba {
+        r,
+        g,
+        b,
+        a: theme.overlay_alpha,
+    }
 }
 
-pub(crate) fn heading(text: impl Into<SharedString>) -> Div {
+pub(crate) fn card(_theme: &Theme) -> Div {
+    div().rounded(px(14.0)).border_1().border_color(rgb(_theme.border))
+}
+
+pub(crate) fn card_bg(theme: &Theme) -> Div {
+    card(theme).bg(rgb(theme.surface))
+}
+
+pub(crate) fn heading(text: impl Into<SharedString>, theme: &Theme) -> Div {
     div()
-        .text_lg()
+        .text_size(px(19.0))
         .font_weight(FontWeight::BOLD)
-        .text_color(rgb(theme::TEXT))
+        .text_color(rgb(theme.text))
         .child(text.into())
 }
 
-pub(crate) fn subheading(text: impl Into<SharedString>) -> Div {
+pub(crate) fn subheading(text: impl Into<SharedString>, theme: &Theme) -> Div {
     div()
+        .text_size(px(13.0))
         .font_weight(FontWeight::SEMIBOLD)
-        .text_color(rgb(theme::TEXT))
+        .text_color(rgb(theme.text))
         .child(text.into())
 }
 
-pub(crate) fn muted(text: impl Into<SharedString>) -> Div {
+pub(crate) fn muted(text: impl Into<SharedString>, theme: &Theme) -> Div {
     div()
-        .text_color(rgb(theme::MUTED))
+        .text_size(px(12.0))
+        .text_color(rgb(theme.text_muted))
         .child(text.into())
 }
 
-pub(crate) fn button(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
+pub(crate) fn faint(text: impl Into<SharedString>, theme: &Theme) -> Div {
+    div()
+        .text_size(px(11.0))
+        .text_color(rgb(theme.text_faint))
+        .child(text.into())
+}
+
+pub(crate) fn button(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    theme: &Theme,
+) -> Stateful<Div> {
     div()
         .id(id)
-        .px_3()
-        .py_1()
-        .bg(rgb(theme::ACCENT))
-        .text_color(rgb(theme::WHITE))
-        .rounded_md()
+        .px(px(14.0))
+        .py(px(7.0))
+        .bg(rgb(theme.primary))
+        .text_color(rgb(theme.primary_text))
+        .text_size(px(12.0))
+        .font_weight(FontWeight::SEMIBOLD)
+        .rounded(px(8.0))
         .cursor_pointer()
         .child(label.into())
 }
 
-pub(crate) fn secondary_button(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
+pub(crate) fn secondary_button(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    theme: &Theme,
+) -> Stateful<Div> {
     div()
         .id(id)
-        .px_3()
-        .py_1()
-        .bg(rgb(theme::SURFACE_ALT))
-        .text_color(rgb(theme::TEXT))
+        .px(px(14.0))
+        .py(px(7.0))
+        .bg(rgb(theme.surface))
+        .text_color(rgb(theme.text))
+        .text_size(px(12.0))
+        .font_weight(FontWeight::MEDIUM)
         .border_1()
-        .border_color(rgb(theme::BORDER))
-        .rounded_md()
+        .border_color(rgb(theme.border_strong))
+        .rounded(px(8.0))
         .cursor_pointer()
         .child(label.into())
 }
 
-pub(crate) fn danger_button(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
+pub(crate) fn small_button(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    theme: &Theme,
+) -> Stateful<Div> {
     div()
         .id(id)
-        .px_3()
-        .py_1()
-        .bg(rgb(theme::DANGER))
-        .text_color(rgb(theme::WHITE))
-        .rounded_md()
+        .px(px(11.0))
+        .py(px(6.0))
+        .bg(rgb(theme.small_button_bg))
+        .text_color(rgb(theme.small_button_text))
+        .text_size(px(11.0))
+        .font_weight(FontWeight::SEMIBOLD)
+        .border_1()
+        .border_color(rgb(theme.small_button_border))
+        .rounded(px(7.0))
         .cursor_pointer()
         .child(label.into())
 }
 
-pub(crate) fn success_button(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
+pub(crate) fn approval_primary_button(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    theme: &Theme,
+) -> Stateful<Div> {
     div()
         .id(id)
-        .px_3()
-        .py_1()
-        .bg(rgb(theme::SUCCESS))
-        .text_color(rgb(theme::WHITE))
-        .rounded_md()
+        .px(px(18.0))
+        .py(px(9.0))
+        .bg(rgb(theme.approval_primary))
+        .text_color(rgb(theme.approval_primary_text))
+        .text_size(px(12.0))
+        .font_weight(FontWeight::BOLD)
+        .rounded(px(8.0))
+        .cursor_pointer()
+        .child(label.into())
+}
+
+pub(crate) fn danger_button(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    theme: &Theme,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .px(px(14.0))
+        .py(px(7.0))
+        .bg(rgb(theme.danger))
+        .text_color(rgb(0xffffff))
+        .text_size(px(12.0))
+        .font_weight(FontWeight::SEMIBOLD)
+        .rounded(px(8.0))
         .cursor_pointer()
         .child(label.into())
 }
 
 pub(crate) fn badge(text: impl Into<SharedString>, fg: u32, bg: u32) -> Div {
     div()
-        .px_2()
-        .py_0p5()
+        .px(px(8.0))
+        .py(px(2.0))
         .bg(rgb(bg))
         .text_color(rgb(fg))
-        .rounded_md()
+        .text_size(px(11.0))
+        .font_weight(FontWeight::SEMIBOLD)
+        .rounded(px(999.0))
         .child(text.into())
 }
 
-pub(crate) fn risk_badge(level: RiskLevel) -> Div {
-    match level {
-        RiskLevel::Info => badge(level.label(), theme::ACCENT, theme::ACCENT_SOFT),
-        RiskLevel::Warning => badge(level.label(), theme::WARNING, theme::WARNING_SOFT),
-        RiskLevel::Danger => badge(level.label(), theme::DANGER, theme::DANGER_SOFT),
+pub(crate) fn tone_colors(theme: &Theme, tone: StatusTone) -> (u32, u32) {
+    match tone {
+        StatusTone::Success => (theme.success, theme.success_soft),
+        StatusTone::Warning => (theme.warning, theme.warning_soft),
+        StatusTone::Danger => (theme.danger, theme.danger_soft),
+        StatusTone::Neutral => (theme.text_muted, theme.surface_alt),
     }
 }
 
-pub(crate) fn error_box(message: &str) -> Div {
+pub(crate) fn status_pill(
+    label: impl Into<SharedString>,
+    tone: StatusTone,
+    theme: &Theme,
+) -> Div {
+    let (fg, bg) = tone_colors(theme, tone);
+    badge(label, fg, bg)
+}
+
+pub(crate) fn risk_badge(level: RiskLevel, theme: &Theme) -> Div {
+    match level {
+        RiskLevel::Info => badge(level.label(), theme.accent, theme.accent_soft),
+        RiskLevel::Warning => badge(level.label(), theme.warning, theme.warning_soft),
+        RiskLevel::Danger => badge(level.label(), theme.danger, theme.danger_soft),
+    }
+}
+
+pub(crate) fn error_box(message: &str, theme: &Theme) -> Div {
     div()
-        .p_2()
-        .bg(rgb(theme::DANGER_SOFT))
-        .text_color(rgb(theme::DANGER))
+        .p(px(10.0))
+        .bg(rgb(theme.danger_soft))
+        .text_color(rgb(theme.danger))
+        .text_size(px(12.0))
         .border_1()
-        .border_color(rgb(theme::DANGER))
-        .rounded_md()
+        .border_color(rgb(theme.danger))
+        .rounded(px(9.0))
         .child(message.to_string())
 }
 
-pub(crate) fn ok_box(message: &str) -> Div {
+pub(crate) fn ok_box(message: &str, theme: &Theme) -> Div {
     div()
-        .p_2()
-        .bg(rgb(theme::SUCCESS_SOFT))
-        .text_color(rgb(theme::SUCCESS))
+        .p(px(10.0))
+        .bg(rgb(theme.success_soft))
+        .text_color(rgb(theme.success))
+        .text_size(px(12.0))
         .border_1()
-        .border_color(rgb(theme::SUCCESS))
-        .rounded_md()
+        .border_color(rgb(theme.success))
+        .rounded(px(9.0))
         .child(message.to_string())
 }
 
-pub(crate) fn info_box(message: &str) -> Div {
+pub(crate) fn info_box(message: &str, theme: &Theme) -> Div {
     div()
-        .p_2()
-        .bg(rgb(theme::ACCENT_SOFT))
-        .text_color(rgb(theme::ACCENT))
+        .p(px(10.0))
+        .bg(rgb(theme.info_soft))
+        .text_color(rgb(theme.info))
+        .text_size(px(12.0))
         .border_1()
-        .border_color(rgb(theme::ACCENT))
-        .rounded_md()
+        .border_color(rgb(theme.info))
+        .rounded(px(9.0))
         .child(message.to_string())
 }
 
@@ -156,6 +249,7 @@ pub(crate) fn info_box(message: &str) -> Div {
 pub(crate) fn text_field(
     view: &AppView,
     model: &AppModel,
+    theme: &Theme,
     id: TextFieldId,
     placeholder: &str,
     cx: &mut Context<AppView>,
@@ -163,15 +257,16 @@ pub(crate) fn text_field(
     let value = model.field_text(id);
     let focused = view.focused_field == Some(id);
     let focus = view.field_focus(id);
-    let display: SharedString = if value.is_empty() {
+    let empty = value.is_empty();
+    let display: SharedString = if empty {
         placeholder.to_string().into()
     } else {
         value.into()
     };
-    let text_color = if model.field_text(id).is_empty() {
-        rgb(theme::MUTED)
+    let text_color = if empty {
+        rgb(theme.text_muted)
     } else {
-        rgb(theme::TEXT)
+        rgb(theme.text)
     };
     div()
         .id(ElementId::Name(SharedString::from(format!("field-{}", id.key()))))
@@ -185,14 +280,19 @@ pub(crate) fn text_field(
         .on_key_down(cx.listener(move |view, event: &KeyDownEvent, _window, cx| {
             view.on_field_key(id, event, cx);
         }))
-        .min_w(px(180.0))
-        .px_2()
-        .py_1()
-        .bg(rgb(theme::WHITE))
+        .min_w(px(160.0))
+        .px(px(10.0))
+        .py(px(7.0))
+        .bg(rgb(theme.surface))
         .text_color(text_color)
+        .text_size(px(12.0))
         .border_1()
-        .border_color(if focused { rgb(theme::ACCENT) } else { rgb(theme::BORDER) })
-        .rounded_md()
+        .border_color(if focused {
+            rgb(theme.focus_ring)
+        } else {
+            rgb(theme.border_strong)
+        })
+        .rounded(px(8.0))
         .cursor_text()
         .child(display)
 }
@@ -201,6 +301,7 @@ pub(crate) fn labeled_field(
     label: &str,
     view: &AppView,
     model: &AppModel,
+    theme: &Theme,
     id: TextFieldId,
     placeholder: &str,
     cx: &mut Context<AppView>,
@@ -208,31 +309,34 @@ pub(crate) fn labeled_field(
     div()
         .flex()
         .flex_col()
-        .gap_1()
-        .child(div().text_color(rgb(theme::MUTED)).child(label.to_string()))
-        .child(text_field(view, model, id, placeholder, cx))
+        .gap(px(5.0))
+        .child(faint(label, theme))
+        .child(text_field(view, model, theme, id, placeholder, cx))
 }
 
 pub(crate) fn selectable_chip(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
     selected: bool,
+    theme: &Theme,
     on_click: impl Fn(&ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
 ) -> Stateful<Div> {
     let (fg, bg, border) = if selected {
-        (theme::WHITE, theme::ACCENT, theme::ACCENT)
+        (theme.accent, theme.accent_soft, theme.accent)
     } else {
-        (theme::TEXT, theme::SURFACE_ALT, theme::BORDER)
+        (theme.text_muted, theme.surface, theme.border)
     };
     div()
         .id(id)
-        .px_3()
-        .py_1()
+        .px(px(11.0))
+        .py(px(6.0))
         .bg(rgb(bg))
         .text_color(rgb(fg))
+        .text_size(px(11.5))
+        .font_weight(FontWeight::MEDIUM)
         .border_1()
         .border_color(rgb(border))
-        .rounded_md()
+        .rounded(px(8.0))
         .cursor_pointer()
         .on_click(on_click)
         .child(label.into())
@@ -242,6 +346,7 @@ pub(crate) fn checkbox_row(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
     checked: bool,
+    theme: &Theme,
     cx: &mut Context<AppView>,
     on_toggle: impl Fn(&mut AppView, &mut Context<AppView>) + 'static + Clone,
 ) -> Stateful<Div> {
@@ -251,7 +356,7 @@ pub(crate) fn checkbox_row(
         .flex()
         .flex_row()
         .items_center()
-        .gap_2()
+        .gap(px(8.0))
         .cursor_pointer()
         .on_click(cb)
         .child(
@@ -259,27 +364,86 @@ pub(crate) fn checkbox_row(
                 .w(px(16.0))
                 .h(px(16.0))
                 .border_1()
-                .border_color(rgb(theme::BORDER))
-                .rounded_md()
-                .bg(rgb(if checked { theme::ACCENT } else { theme::WHITE }))
-                .text_color(rgb(theme::WHITE))
+                .border_color(rgb(theme.border_strong))
+                .rounded(px(4.0))
+                .bg(rgb(if checked { theme.primary } else { theme.surface }))
+                .text_color(rgb(theme.primary_text))
                 .flex()
                 .items_center()
                 .justify_center()
                 .child(if checked { "✓" } else { "" }),
         )
-        .child(div().child(label.into()))
+        .child(
+            div()
+                .text_size(px(12.0))
+                .text_color(rgb(theme.text))
+                .child(label.into()),
+        )
+}
+
+pub(crate) fn format_remaining(seconds: i64) -> String {
+    let s = seconds.max(0);
+    format!("{:02}:{:02}", s / 60, s % 60)
+}
+
+pub(crate) fn ellipsize_middle(text: &str, max_chars: usize) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= max_chars || max_chars < 8 {
+        return text.to_string();
+    }
+    let head = max_chars / 2 - 1;
+    let tail = max_chars - head - 1;
+    let h: String = chars[..head].iter().collect();
+    let t: String = chars[chars.len() - tail..].iter().collect();
+    format!("{h}…{t}")
+}
+
+/// 32px rounded avatar square with two-letter initials and deterministic tone
+/// derived from the client name (Claude / Codex / default tokens).
+pub(crate) fn avatar(theme: &Theme, name: &str) -> Div {
+    let lower = name.to_lowercase();
+    let (bg, fg, initials): (u32, u32, SharedString) = if lower.contains("claude") {
+        (theme.avatar_claude_bg, theme.avatar_claude_fg, "CC".into())
+    } else if lower.contains("codex") {
+        (theme.avatar_codex_bg, theme.avatar_codex_fg, "Cx".into())
+    } else {
+        let first: String = name.chars().take(2).collect();
+        (theme.avatar_default_bg, theme.avatar_default_fg, first.into())
+    };
+    div()
+        .w(px(32.0))
+        .h(px(32.0))
+        .rounded(px(9.0))
+        .bg(rgb(bg))
+        .text_color(rgb(fg))
+        .text_size(px(11.0))
+        .font_weight(FontWeight::BOLD)
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(initials)
 }
 
 pub(crate) fn render_workspace(
     view: &AppView,
     model: &AppModel,
+    theme: &Theme,
     cx: &mut Context<AppView>,
- ) -> gpui::AnyElement {
+) -> gpui::AnyElement {
     match model.workspace {
-        crate::model::Workspace::Overview => overview::render(view, model, cx).into_any_element(),
-        crate::model::Workspace::Keys => keys::render(view, model, cx).into_any_element(),
-        crate::model::Workspace::Settings => settings::render(view, model, cx).into_any_element(),
-        crate::model::Workspace::History => history::render(view, model, cx).into_any_element(),
+        crate::model::Workspace::Overview => {
+            overview::render(view, model, theme, cx).into_any_element()
+        }
+        crate::model::Workspace::Keys => keys::render(view, model, theme, cx).into_any_element(),
+        crate::model::Workspace::Settings => {
+            settings::render(view, model, theme, cx).into_any_element()
+        }
+        crate::model::Workspace::History => {
+            if model.sessions.detail_open {
+                session_detail::render(view, model, theme, cx).into_any_element()
+            } else {
+                history::render(view, model, theme, cx).into_any_element()
+            }
+        }
     }
 }

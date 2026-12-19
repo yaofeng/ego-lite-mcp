@@ -1,0 +1,821 @@
+//! Offscreen GPUI visual acceptance driver (Task 7 / client-smoke).
+//!
+//! Derived from the portable T25 driver (`egomcp-offscreen-gpui-driver-555ebab`)
+//! and extended for the theme rework:
+//!   * `--fixture <path> [--screen overview|keys|settings|history|session-detail|approval-dialog]`
+//!     renders deterministic fixture models without a real sidecar/status loop;
+//!   * commands `theme <system|light|dark>`, `simulate-appearance <light|dark>`,
+//!     `fixture <path> [screen]`, `focus <field-key>`; `state` includes theme,
+//!     focused field and dialog state; `tick` advances the fixture clock too;
+//!   * original commands `state/click/move/scroll/type/key/pump/shot/a11y/
+//!     message/hold/apply_held/sidecar/quit` stay compatible with the portable
+//!     `g2lib.py` used by `scripts/client-smoke/claude_https_gpui.py`.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::io::{BufRead, Write};
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use gpui::{
+    AppContext, Modifiers, Point, ScrollDelta, ScrollEvent, TouchPhase, VisualTestAppContext,
+    WindowHandle, point, px, size,
+};
+use gpui_platform::current_platform;
+use serde_json::{Value, json};
+
+use crate::app::{AppView, SharedAppModel, build_tray, wire_status_loop};
+use crate::instance::SingleInstance;
+use crate::ipc::IpcError;
+use crate::model::fixture::{FixtureScreen, UiFixture, parse_text_field};
+use crate::model::{AppModel, RequestKind, RequestOrigin, RequestSpec};
+use crate::sidecar::{Sidecar, SidecarConfig, SidecarError};
+use crate::sidecar_slot::SidecarSlot;
+use crate::theme::{SystemAppearance, ThemePreference};
+use crate::tray_protocol::TrayCommand;
+
+fn model_json(m: &AppModel) -> Value {
+    let keys: Vec<Value> = m.keys.keys.iter().map(|k| json!({
+        "id": k.id, "name": k.name, "profile": k.profile, "scopes": k.scopes,
+        "advanced": k.advanced, "allowed_domains": k.allowed_domains,
+        "disabled": k.disabled, "revoked": k.revoked, "status_label": k.status_label(),
+        "created_at": k.created_at, "updated_at": k.updated_at,
+    })).collect();
+    let profiles: Vec<Value> = m.keys.profiles.iter().map(|p| json!({
+        "id": p.id, "name": p.name, "is_default": p.is_default,
+    })).collect();
+    let audit_items: Vec<Value> = m.audit.page.items.iter().map(|r| json!({
+        "id": r.id, "ts": r.ts, "mcp_method": r.mcp_method, "tool": r.tool,
+        "key_id": r.key_id, "key_name": r.key_name, "browser_session_id": r.browser_session_id,
+        "space_id": r.space_id, "profile": r.profile, "decision": r.decision,
+        "result_status": r.result_status, "error_code": r.error_code,
+        "duration_ms": r.duration_ms, "params_redacted": r.params_redacted,
+        "result_summary": r.result_summary, "screenshot_id": r.screenshot_id,
+    })).collect();
+    let sessions: Vec<Value> = m.sessions.sessions.iter().map(|s| json!({
+        "id": s.id, "key_id": s.key_id, "space_id": s.space_id, "space_name": s.space_name,
+        "profile": s.profile, "state": s.state, "ownership": s.ownership,
+        "fresh_read_required": s.fresh_read_required, "snapshot_id": s.snapshot_id,
+        "current_url": s.current_url, "title": s.title,
+        "created_at": s.created_at, "updated_at": s.updated_at, "closed_at": s.closed_at,
+        "is_waiting_user": s.is_waiting_user(),
+        "waiting_indicator": s.waiting_indicator(),
+    })).collect();
+    let pending: Vec<Value> = m.sessions.pending_approvals().iter().map(|a| json!({
+        "id": a.id, "session_id": a.session_id, "key_id": a.key_id, "reason": a.reason,
+        "status": a.status, "created_at": a.created_at, "expires_at": a.expires_at,
+        "decided_at": a.decided_at,
+    })).collect();
+    let approvals: Vec<Value> = m.sessions.approvals.iter().map(|a| json!({
+        "id": a.id, "session_id": a.session_id, "key_id": a.key_id, "reason": a.reason,
+        "status": a.status, "created_at": a.created_at, "expires_at": a.expires_at,
+        "decided_at": a.decided_at,
+    })).collect();
+    let dialog_can_submit = m.sessions.build_decision_params(true).is_ok();
+    json!({
+        "workspace": format!("{:?}", m.workspace),
+        "model_meta": {
+            "next_request_seq": m.next_request_seq,
+            "last_feedback_seq": m.last_feedback_seq,
+            "domain_seq": m.domain_seq,
+        },
+        "tray_line": m.tray_line,
+        "sidecar_line": m.sidecar_line,
+        "status_line": m.status_line,
+        "sidecar_running": m.sidecar_running,
+        "initial_loaded": m.initial_loaded,
+        "last_action": m.last_action,
+        "last_error": m.last_error,
+        "clipboard_notice": m.clipboard_notice,
+        "events": m.events.lines(),
+        "connection_url": m.current_url(),
+        "overview": {
+            "status": m.overview.status,
+            "doctor_summary": m.overview.doctor.as_ref().map(|d| d.summary()),
+            "doctor": m.overview.doctor.as_ref().map(|d| json!({
+                "compatible": d.compatible, "cli_available": d.cli_available,
+                "run_version": d.run_version, "disk_version": d.disk_version,
+                "skill_version": d.skill_version, "skill_compatible": d.skill_compatible,
+                "probe_ok": d.probe_ok, "issues": d.issues(),
+                "checks": d.checks.iter().map(|c| json!({"name": c.name, "ok": c.ok, "detail": c.detail})).collect::<Vec<_>>(),
+            })),
+            "summary_line": m.overview.summary_line,
+            "last_result": m.overview.last_result,
+            "error": m.overview.error,
+            "today_stats": m.overview.today_stats,
+            "yesterday_stats": m.overview.yesterday_stats,
+            "recent": m.overview.recent.iter().map(|r| json!({
+                "id": r.id, "ts": r.ts, "tool": r.tool, "browser_session_id": r.browser_session_id,
+                "result_status": r.result_status, "decision": r.decision, "duration_ms": r.duration_ms,
+            })).collect::<Vec<_>>(),
+        },
+        "keys": {
+            "count": m.keys.keys.len(),
+            "keys": keys,
+            "profiles": profiles,
+            "show_wizard": m.keys.show_wizard,
+            "wizard": {
+                "name": m.keys.wizard.name, "profile": m.keys.wizard.profile,
+                "allowed_domains": m.keys.wizard.allowed_domains,
+                "advanced": m.keys.wizard.advanced, "advanced_ack": m.keys.wizard.advanced_ack,
+            },
+            "selected_id": m.keys.selected_id,
+            "edit": {
+                "key_id": m.keys.edit.key_id, "profile": m.keys.edit.profile,
+                "allowed_domains": m.keys.edit.allowed_domains,
+                "advanced": m.keys.edit.advanced, "advanced_ack": m.keys.edit.advanced_ack,
+            },
+            "one_time_secret": m.keys.one_time_secret.as_ref().map(|s| json!({
+                "key_id": s.key_id, "key_name": s.key_name, "title": s.title, "token": s.token,
+            })),
+            "last_result": m.keys.last_result,
+            "error": m.keys.error,
+        },
+        "settings": {
+            "current": m.settings.current,
+            "form": {
+                "listen_host": m.settings.form.listen_host,
+                "listen_port": m.settings.form.listen_port,
+                "network_mode": m.settings.form.network_mode,
+                "dev_allow_plaintext_remote": m.settings.form.dev_allow_plaintext_remote,
+                "retention_days": m.settings.form.retention_days,
+                "screenshot_storage": m.settings.form.screenshot_storage,
+                "upload_roots": m.settings.form.upload_roots,
+                "download_root": m.settings.form.download_root,
+                "max_upload_bytes": m.settings.form.max_upload_bytes,
+                "max_download_file_bytes": m.settings.form.max_download_file_bytes,
+                "max_download_session_bytes": m.settings.form.max_download_session_bytes,
+                "allowed_hosts": m.settings.form.allowed_hosts,
+                "allowed_origins": m.settings.form.allowed_origins,
+            },
+            "url": m.settings.url,
+            "effective_url": m.settings.effective_url(),
+            "listen_addr": m.settings.listen_addr,
+            "loaded": m.settings.loaded,
+            "last_result": m.settings.last_result,
+            "error": m.settings.error,
+        },
+        "audit": {
+            "filter_form": {
+                "tool": m.audit.filter_form.tool, "key_id": m.audit.filter_form.key_id,
+                "session_id": m.audit.filter_form.session_id,
+                "status": m.audit.filter_form.status, "decision": m.audit.filter_form.decision,
+            },
+            "filter": {
+                "tool": m.audit.filter.tool, "key_id": m.audit.filter.key_id,
+                "session_id": m.audit.filter.session_id,
+                "status": m.audit.filter.status, "decision": m.audit.filter.decision,
+            },
+            "page": {
+                "items": audit_items,
+                "total": m.audit.page.total,
+                "next_cursor": m.audit.page.next_cursor,
+                "current_cursor": m.audit.page.current_cursor,
+                "prev_cursors": m.audit.page.prev_cursors,
+                "has_loaded": m.audit.page.has_loaded,
+                "page_size": m.audit.page_size,
+            },
+            "selected_id": m.audit.selected_id,
+            "selected_record": m.audit.selected_record().map(|r| json!({
+                "id": r.id, "ts": r.ts, "mcp_method": r.mcp_method, "tool": r.tool,
+                "key_id": r.key_id, "key_name": r.key_name,
+                "browser_session_id": r.browser_session_id, "space_id": r.space_id,
+                "profile": r.profile, "protocol_version": r.protocol_version,
+                "transport_mode": r.transport_mode, "remote_addr": r.remote_addr,
+                "decision": r.decision, "result_status": r.result_status,
+                "error_code": r.error_code, "duration_ms": r.duration_ms,
+                "params_redacted": r.params_redacted, "result_summary": r.result_summary,
+                "screenshot_id": r.screenshot_id, "has_screenshot": r.has_screenshot(),
+            })),
+            "stats": m.audit.stats,
+            "screenshot": m.audit.screenshot.as_ref().map(|s| json!({
+                "id": s.id, "mime": s.mime, "size_bytes": s.size_bytes,
+                "path": s.path.display().to_string(), "byte_len": s.bytes.len(),
+            })),
+            "last_result": m.audit.last_result,
+            "error": m.audit.error,
+        },
+        "sessions": {
+            "sessions": sessions,
+            "approvals": approvals,
+            "pending": pending,
+            "selected_session_id": m.sessions.selected_session_id,
+            "selected_session": m.sessions.selected_session,
+            "audit_rows": m.sessions.audit_rows.iter().map(|r| json!({
+                "id": r.id, "tool": r.tool, "mcp_method": r.mcp_method,
+                "decision": r.decision, "result_status": r.result_status,
+                "error_code": r.error_code, "duration_ms": r.duration_ms,
+                "params_redacted": r.params_redacted, "result_summary": r.result_summary,
+                "screenshot_id": r.screenshot_id,
+            })).collect::<Vec<_>>(),
+            "audit_total": m.sessions.audit_total,
+            "detail_open": m.sessions.detail_open,
+            "detail_tab": m.sessions.detail_tab.id(),
+            "detail_title": m.session_detail_title(),
+            "approval_dialog_view": m.approval_dialog_view().map(|v| json!({
+                "approval_id": v.approval_id, "key_display": v.key_display,
+                "session_id": v.session_id, "profile": v.profile,
+                "current_page": v.current_page, "space_name": v.space_name,
+                "reason": v.reason, "remaining_seconds": v.remaining_seconds,
+                "expired": v.expired,
+            })),
+            "dialog": m.sessions.dialog.as_ref().map(|d| json!({
+                "approval_id": d.approval_id, "session_id": d.session_id,
+                "reason": d.reason, "expires_at": d.expires_at,
+                "remaining_seconds": d.remaining_seconds, "expired": d.expired,
+                "can_submit": dialog_can_submit,
+            })),
+            "last_result": m.sessions.last_result,
+            "error": m.sessions.error,
+        },
+    })
+}
+
+fn build_spec(v: &Value) -> Result<RequestSpec, String> {
+    let kind = v.get("kind").and_then(|x| x.as_str()).unwrap_or("");
+    let id_arg = v.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string();
+    let approve = v.get("approve").and_then(|x| x.as_bool()).unwrap_or(true);
+    let default_params = v.get("params").cloned().unwrap_or(Value::Null);
+    let (method, req_kind, params): (&'static str, RequestKind, Value) = match kind {
+        "status" => ("system.status", RequestKind::Status, json!({})),
+        "doctor" => ("system.doctor", RequestKind::Doctor, json!({})),
+        "pause" => {
+            let paused = v.get("paused").and_then(|x| x.as_bool()).unwrap_or(true);
+            ("system.pause", RequestKind::Pause, json!({"paused": paused}))
+        }
+        "keys_list" => ("keys.list", RequestKind::KeysList, json!({})),
+        "profiles_list" => ("profiles.list", RequestKind::ProfilesList, json!({})),
+        "key_revoke" => ("keys.revoke", RequestKind::KeyRevoke { id: id_arg.clone() }, json!({"id": id_arg})),
+        "settings_get" => ("settings.get", RequestKind::SettingsGet, json!({})),
+        "settings_update" => ("settings.update", RequestKind::SettingsUpdate, json!({})),
+        "audit_query" => ("audit.query", RequestKind::AuditQuery, json!({})),
+        "audit_stats" => ("audit.stats", RequestKind::AuditStats, json!({})),
+        "sessions_list" => ("sessions.list", RequestKind::SessionsList, json!({})),
+        "approvals_list" => ("approvals.list", RequestKind::ApprovalsList, json!({})),
+        "session_detail" => ("sessions.get", RequestKind::SessionDetail { id: id_arg.clone() }, json!({"id": id_arg})),
+        "session_audit" => ("audit.session", RequestKind::SessionAudit { id: id_arg.clone() }, json!({"session_id": id_arg, "limit": 50})),
+        "approval_decide" => (
+            "approvals.decide",
+            RequestKind::ApprovalDecide { id: id_arg.clone(), approve },
+            json!({"id": id_arg, "decision": if approve { "approve" } else { "reject" }}),
+        ),
+        "session_cancel" => ("sessions.cancel", RequestKind::SessionCancel { id: id_arg.clone() }, json!({"id": id_arg})),
+        "session_close" => ("sessions.close", RequestKind::SessionClose { id: id_arg.clone() }, json!({"id": id_arg})),
+        "session_recover" => ("sessions.recover", RequestKind::SessionRecover { id: id_arg.clone() }, json!({"id": id_arg})),
+        other => return Err(format!("unknown spec kind: {other}")),
+    };
+    let params = if default_params.is_null() { params } else { default_params };
+    let origin = if v.get("origin").and_then(|x| x.as_str()) == Some("background") {
+        RequestOrigin::Background
+    } else {
+        RequestOrigin::User
+    };
+    Ok(RequestSpec { method, params, kind: req_kind, origin, seq: v.get("seq").and_then(|x| x.as_u64()).unwrap_or(0) })
+}
+
+fn ok(id: u64, result: Value) -> Value {
+    json!({"ok": true, "id": id, "result": result})
+}
+fn err(id: u64, message: impl Into<String>) -> Value {
+    json!({"ok": false, "id": id, "error": message.into()})
+}
+
+fn parse_pref(s: &str) -> Option<ThemePreference> {
+    match s.trim() {
+        "system" => Some(ThemePreference::System),
+        "light" => Some(ThemePreference::Light),
+        "dark" => Some(ThemePreference::Dark),
+        _ => None,
+    }
+}
+
+fn parse_appearance(s: &str) -> Option<SystemAppearance> {
+    match s.trim() {
+        "light" => Some(SystemAppearance::Light),
+        "dark" => Some(SystemAppearance::Dark),
+        "vibrant-light" | "vibrant_light" => Some(SystemAppearance::VibrantLight),
+        "vibrant-dark" | "vibrant_dark" => Some(SystemAppearance::VibrantDark),
+        _ => None,
+    }
+}
+
+/// Parse `--fixture <path> [--screen <id>]` from process arguments.
+fn parse_driver_args() -> (Option<PathBuf>, Option<FixtureScreen>) {
+    let mut args = std::env::args().skip(1);
+    let mut fixture: Option<PathBuf> = None;
+    let mut screen: Option<FixtureScreen> = None;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--fixture" => fixture = args.next().map(PathBuf::from),
+            "--screen" => screen = args.next().and_then(|s| FixtureScreen::parse(&s)),
+            _ => {}
+        }
+    }
+    (fixture, screen)
+}
+
+pub fn run_cli() {
+    let (fixture_arg, screen_arg) = parse_driver_args();
+    let fixture_data = fixture_arg
+        .as_ref()
+        .map(|p| UiFixture::load(p).unwrap_or_else(|e| {
+            eprintln!("acceptance: fixture load failed: {e}");
+            std::process::exit(5);
+        }));
+    let mut cx = VisualTestAppContext::new(current_platform(false));
+
+    // Single-instance lock mirrors app.rs start().
+    let lock_path = SingleInstance::default_lock_path();
+    let instance = match SingleInstance::acquire(&lock_path) {
+        Ok(lock) => lock,
+        Err(err) => {
+            eprintln!("acceptance: lock error: {err}");
+            std::process::exit(3);
+        }
+    };
+
+    let (model, tray, window): (SharedAppModel, Option<tray_icon::TrayIcon>, WindowHandle<AppView>) = if let Some(fixture) = &fixture_data {
+        // Fixture mode never touches a real sidecar: use a no-op process so
+        // AppView's slot exists, skip event/status wiring and build the model
+        // deterministically from the fixture JSON.
+        #[cfg(target_os = "macos")]
+        let dummy_config = SidecarConfig::new("/usr/bin/true");
+        #[cfg(target_os = "windows")]
+        let dummy_config = SidecarConfig::new("cmd.exe").arg("/C").arg("exit");
+        let sidecar = match Sidecar::spawn(dummy_config.clone()) {
+            Ok(s) => Arc::new(s),
+            Err(err) => {
+                eprintln!("acceptance: fixture dummy sidecar: {err}");
+                std::process::exit(4);
+            }
+        };
+        let slot = Arc::new(SidecarSlot::new(dummy_config, sidecar));
+        let screen = screen_arg.unwrap_or(FixtureScreen::Overview);
+        let fixture_model = fixture.build_model(screen);
+        let model: SharedAppModel = Rc::new(RefCell::new(fixture_model));
+        let view = cx.new(|cx| AppView::new(cx, model.clone(), slot.clone()));
+        let window: WindowHandle<AppView> = cx
+            .open_offscreen_window(size(px(1280.0), px(800.0)), move |_window, _cx| view)
+            .expect("open offscreen window");
+        // Restore fixture focus.
+        if let Some(field_key) = &fixture.drafts.focused_field {
+            if let Some(field) = parse_text_field(field_key) {
+                let _ = window.update(&mut cx, |view, window, cx| {
+                    view.focus_field(field, window, cx);
+                });
+            }
+        }
+        cx.run_until_parked();
+        (model, None, window)
+    } else {
+        let resolution = crate::locate::resolve_paths();
+        let program = resolution.sidecar_program.clone();
+        eprintln!(
+            "acceptance: starting sidecar from {} (source: {})",
+            program.display(),
+            resolution.sidecar_source
+        );
+        let mut config = SidecarConfig::new(program);
+        if let Some(ego) = &resolution.ego_browser {
+            config = config.env(
+                "EGOMCP_EGO_BROWSER_PATH",
+                ego.to_string_lossy().to_string(),
+            );
+        }
+        let sidecar = match Sidecar::spawn(config.clone()) {
+            Ok(s) => Arc::new(s),
+            Err(err) => {
+                eprintln!("acceptance: spawn sidecar: {err}");
+                std::process::exit(4);
+            }
+        };
+        let slot = Arc::new(SidecarSlot::new(config, sidecar));
+
+        let (command_tx, _command_rx) = async_channel::unbounded::<TrayCommand>();
+        let (tray, tray_line) = match build_tray(command_tx) {
+            Ok(t) => (Some(t), "托盘：已创建（显示窗口 / 退出）".to_string()),
+            Err(err) => {
+                eprintln!("acceptance: tray setup failed: {err}");
+                (None, format!("托盘创建失败：{err}"))
+            }
+        };
+
+        let model: SharedAppModel = Rc::new(RefCell::new(AppModel::new(tray_line)));
+        let view = cx.new(|cx| AppView::new(cx, model.clone(), slot.clone()));
+        view.update(&mut cx, |view, cx| {
+            view.attach_events(cx, slot.current());
+        });
+        cx.update(|cx| wire_status_loop(cx, slot.clone(), model.clone(), view.clone()));
+
+        let root_view = view.clone();
+        let window: WindowHandle<AppView> = cx
+            .open_offscreen_window(size(px(1280.0), px(800.0)), move |_window, _cx| root_view)
+            .expect("open offscreen window");
+
+        // Let the status loop complete the first IPC round and initial load.
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            cx.run_until_parked();
+            let ready = {
+                let m = model.borrow();
+                m.initial_loaded
+                    && m.overview.status.is_some()
+                    && m.settings.loaded
+                    && m.audit.page.has_loaded
+            };
+            if ready || Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        eprintln!(
+            "acceptance: ready initial_loaded={} sidecar_line={}",
+            model.borrow().initial_loaded,
+            model.borrow().sidecar_line
+        );
+        (model, tray, window)
+    };
+
+    let stdin = std::io::stdin();
+    let mut stdout = std::io::stdout();
+    let mut next_id = 0u64;
+    let held: Rc<RefCell<HashMap<String, RequestSpec>>> = Rc::new(RefCell::new(HashMap::new()));
+    let mut fixture_clock: Option<(i64, i64)> = fixture_data.as_ref().map(|f| (f.now_unix, 0));
+    for line in stdin.lock().lines() {
+        let Ok(line) = line else { break };
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        next_id += 1;
+        let id = next_id;
+        let parts: Vec<&str> = line.splitn(2, ' ').collect();
+        let cmd = parts[0];
+        let arg = parts.get(1).copied().unwrap_or("");
+        let response = match cmd {
+            "ping" => ok(id, json!("pong")),
+            "state" => {
+                cx.run_until_parked();
+                let m = model.borrow().clone();
+                let clipboard = cx.read_from_clipboard().and_then(|item| item.text());
+                let theme_json = window_theme_json(&window, &mut cx);
+                let mut v = model_json(&m);
+                v["clipboard"] = json!(clipboard);
+                v["window_open"] = json!(true);
+                v["theme"] = theme_json;
+                v["fixture_mode"] = json!(fixture_data.is_some());
+                if let Some((base, elapsed)) = fixture_clock {
+                    v["fixture_clock_unix"] = json!(base + elapsed / 1000);
+                }
+                ok(id, v)
+            }
+            "click" => {
+                let nums: Vec<f32> = arg.split_whitespace().filter_map(|s| s.parse().ok()).collect();
+                if nums.len() != 2 {
+                    err(id, "usage: click x y")
+                } else {
+                    let pos: Point<gpui::Pixels> = point(px(nums[0]), px(nums[1]));
+                    cx.simulate_mouse_move(window.into(), pos, None, Modifiers::default());
+                    cx.simulate_click(window.into(), pos, Modifiers::default());
+                    cx.run_until_parked();
+                    let m = model.borrow();
+                    ok(id, json!({"clicked": [nums[0], nums[1]], "workspace": format!("{:?}", m.workspace), "last_action": m.last_action, "error": m.last_error}))
+                }
+            }
+            "move" => {
+                let nums: Vec<f32> = arg.split_whitespace().filter_map(|s| s.parse().ok()).collect();
+                if nums.len() != 2 {
+                    err(id, "usage: move x y")
+                } else {
+                    cx.simulate_mouse_move(window.into(), point(px(nums[0]), px(nums[1])), None, Modifiers::default());
+                    cx.run_until_parked();
+                    ok(id, json!({"moved": [nums[0], nums[1]]}))
+                }
+            }
+            "scroll" => {
+                let nums: Vec<f32> = arg.split_whitespace().filter_map(|s| s.parse().ok()).collect();
+                if nums.len() != 3 {
+                    err(id, "usage: scroll x y dy")
+                } else {
+                    let pos: Point<gpui::Pixels> = point(px(nums[0]), px(nums[1]));
+                    let ev = ScrollEvent {
+                        position: pos,
+                        delta: ScrollDelta::Pixels(point(px(0.0), px(nums[2]))),
+                        modifiers: Modifiers::default(),
+                        touch_phase: TouchPhase::default(),
+                        source: Default::default(),
+                    };
+                    cx.simulate_mouse_move(window.into(), pos, None, Modifiers::default());
+                    cx.simulate_event(window.into(), ev);
+                    cx.run_until_parked();
+                    ok(id, json!({"scrolled": nums}))
+                }
+            }
+            "type" => {
+                cx.simulate_input(window.into(), arg);
+                cx.run_until_parked();
+                ok(id, json!({"typed_len": arg.chars().count()}))
+            }
+            "key" => {
+                cx.simulate_keystrokes(window.into(), arg);
+                cx.run_until_parked();
+                ok(id, json!({"key": arg}))
+            }
+            "tick" => {
+                let ms: u64 = arg.trim().parse().unwrap_or(0);
+                cx.advance_clock(Duration::from_millis(ms));
+                if let Some((base, elapsed)) = fixture_clock.as_mut() {
+                    *elapsed += ms as i64;
+                    let now = *base + *elapsed / 1000;
+                    {
+                        let mut m = model.borrow_mut();
+                        m.clock_unix_override = Some(now);
+                        m.sessions.tick_approval(now);
+                    }
+                    let _ = window.update(&mut cx, |_view, _window, cx| cx.notify());
+                }
+                cx.run_until_parked();
+                let dialog = model.borrow().sessions.dialog.clone();
+                ok(id, json!({"ticks_ms": ms, "dialog_remaining": dialog.as_ref().map(|d| d.remaining_seconds), "dialog_expired": dialog.as_ref().map(|d| d.expired)}))
+            }
+            "pump" => {
+                let nums: Vec<u64> = arg.split_whitespace().filter_map(|s| s.parse().ok()).collect();
+                let real_ms = nums.first().copied().unwrap_or(100);
+                let advance_ms = nums.get(1).copied().unwrap_or(0);
+                let start = Instant::now();
+                while start.elapsed() < Duration::from_millis(real_ms) {
+                    std::thread::sleep(Duration::from_millis(10));
+                    if advance_ms > 0 {
+                        cx.advance_clock(Duration::from_millis(advance_ms));
+                    }
+                    cx.run_until_parked();
+                }
+                ok(id, json!({"pumped_ms": real_ms}))
+            }
+            "shot" => {
+                let path = arg.trim();
+                if path.is_empty() {
+                    err(id, "usage: shot path")
+                } else {
+                    let _ = cx.update_window(window.into(), |_, window, _| {
+                        window.refresh();
+                    });
+                    cx.run_until_parked();
+                    match cx.capture_screenshot(window.into()) {
+                        Ok(img) => {
+                            let dims = json!([img.width(), img.height()]);
+                            match img.save(path) {
+                                Ok(()) => ok(id, json!({"path": path, "dims": dims, "bytes": std::fs::metadata(path).map(|m| m.len()).unwrap_or(0)})),
+                                Err(e) => err(id, format!("save png: {e}")),
+                            }
+                        }
+                        Err(e) => err(id, format!("capture: {e}")),
+                    }
+                }
+            }
+            "a11y" => {
+                let tree = cx
+                    .update_window(window.into(), |_, window, _| window.debug_a11y_tree_json())
+                    .ok()
+                    .flatten();
+                ok(id, json!({"tree": tree}))
+            }
+            "fixture" => {
+                let mut it = arg.split_whitespace();
+                let path = it.next().unwrap_or("");
+                let screen = it.next().and_then(FixtureScreen::parse);
+                match UiFixture::load(std::path::Path::new(path)) {
+                    Ok(f) => {
+                        let screen = screen.unwrap_or(FixtureScreen::Overview);
+                        let m = f.build_model(screen);
+                        *model.borrow_mut() = m;
+                        fixture_clock = Some((f.now_unix, 0));
+                        if let Some(field_key) = &f.drafts.focused_field {
+                            if let Some(field) = parse_text_field(field_key) {
+                                let _ = window.update(&mut cx, |view, window, cx| {
+                                    view.focus_field(field, window, cx);
+                                });
+                            }
+                        }
+                        let _ = window.update(&mut cx, |_view, _window, cx| cx.notify());
+                        cx.run_until_parked();
+                        ok(id, json!({"fixture": f.name, "screen": screen.id(), "now_unix": f.now_unix}))
+                    }
+                    Err(e) => err(id, e),
+                }
+            }
+            "theme" => match parse_pref(arg) {
+                None => err(id, "usage: theme system|light|dark"),
+                Some(pref) => {
+                    view_update_theme(&window, &mut cx, pref);
+                    cx.run_until_parked();
+                    let theme_json = window_theme_json(&window, &mut cx);
+                    ok(id, json!({"theme": theme_json}))
+                }
+            },
+            "simulate-appearance" => match parse_appearance(arg) {
+                None => err(id, "usage: simulate-appearance light|dark"),
+                Some(appearance) => {
+                    let _ = window.update(&mut cx, |view, _window, cx| {
+                        view.simulate_system_appearance(appearance, cx);
+                    });
+                    cx.run_until_parked();
+                    let theme_json = window_theme_json(&window, &mut cx);
+                    ok(id, json!({"appearance": format!("{appearance:?}"), "theme": theme_json}))
+                }
+            },
+            "open-approval" => {
+                let aid = arg.trim().to_string();
+                if aid.is_empty() {
+                    err(id, "usage: open-approval <approval-id>")
+                } else {
+                    let _ = window.update(&mut cx, |view, _window, cx| {
+                        view.approval_open(cx, &aid);
+                    });
+                    cx.run_until_parked();
+                    let dialog = model.borrow().sessions.dialog.clone();
+                    ok(id, json!({"approval_id": dialog.as_ref().map(|d| d.approval_id.clone()), "error": model.borrow().last_error}))
+                }
+            }
+            "nav" => {
+                let ws = match arg.trim() {
+                    "overview" => Some(crate::model::Workspace::Overview),
+                    "keys" => Some(crate::model::Workspace::Keys),
+                    "settings" => Some(crate::model::Workspace::Settings),
+                    "history" => Some(crate::model::Workspace::History),
+                    _ => None,
+                };
+                match ws {
+                    None => err(id, "usage: nav overview|keys|settings|history"),
+                    Some(ws) => {
+                        let _ = window.update(&mut cx, |view, _window, cx| {
+                            view.select_workspace(cx, ws);
+                        });
+                        cx.run_until_parked();
+                        ok(id, json!({"workspace": format!("{:?}", ws)}))
+                    }
+                }
+            }
+            "focus" => match parse_text_field(arg) {
+                None => err(id, format!("unknown field key: {arg}")),
+                Some(field) => {
+                    let _ = window.update(&mut cx, |view, window, cx| {
+                        view.focus_field(field, window, cx);
+                    });
+                    cx.run_until_parked();
+                    ok(id, json!({"focused_field": field.key()}))
+                }
+            },
+            "message" => {
+                let msg: Value = serde_json::from_str(arg).unwrap_or(Value::Null);
+                let changed = {
+                    let mut m = model.borrow_mut();
+                    match msg.get("type").and_then(|v| v.as_str()) {
+                        Some("push_event") => {
+                            let ev = crate::ipc::Event {
+                                v: 1,
+                                event: msg.get("event").and_then(|v| v.as_str()).unwrap_or("test.event").to_string(),
+                                seq: msg.get("seq").and_then(|v| v.as_u64()).unwrap_or(0),
+                                data: msg.get("data").cloned(),
+                            };
+                            m.push_event(&ev)
+                        }
+                        _ => false,
+                    }
+                };
+                let _ = window.update(&mut cx, |_view, _window, cx| cx.notify());
+                cx.run_until_parked();
+                ok(id, json!({"changed": changed}))
+            }
+            "hold" => {
+                let v: Value = serde_json::from_str(arg).unwrap_or(Value::Null);
+                let name = v.get("name").and_then(|x| x.as_str()).unwrap_or("old").to_string();
+                match build_spec(&v) {
+                    Ok(spec) => {
+                        let issued = model.borrow_mut().issue_request(spec);
+                        let seq = issued.seq;
+                        held.borrow_mut().insert(name.clone(), issued);
+                        let m = model.borrow();
+                        ok(id, json!({"held": name, "seq": seq, "last_feedback_seq": m.last_feedback_seq, "next_request_seq": m.next_request_seq}))
+                    }
+                    Err(e) => err(id, e),
+                }
+            }
+            "apply_held" => {
+                let v: Value = serde_json::from_str(arg).unwrap_or(Value::Null);
+                let name = v.get("name").and_then(|x| x.as_str()).unwrap_or("old");
+                let spec = held.borrow_mut().remove(name);
+                match spec {
+                    None => err(id, format!("held spec not found: {name}")),
+                    Some(spec) => {
+                        let okv = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(true);
+                        let result = if okv {
+                            Ok(v.get("value").cloned().unwrap_or(json!({})))
+                        } else {
+                            let code = v.get("error_code").and_then(|x| x.as_str()).unwrap_or("stale_error").to_string();
+                            let message = v.get("error_message").and_then(|x| x.as_str()).unwrap_or("stale error response").to_string();
+                            Err(SidecarError::Remote(IpcError { code, message }))
+                        };
+                        let seq = spec.seq;
+                        {
+                            let mut m = model.borrow_mut();
+                            m.apply_response(&spec, result);
+                        }
+                        let _ = window.update(&mut cx, |_view, _window, cx| cx.notify());
+                        cx.run_until_parked();
+                        let m = model.borrow();
+                        ok(id, json!({
+                            "name": name, "seq": seq,
+                            "last_action": m.last_action, "last_error": m.last_error,
+                            "last_feedback_seq": m.last_feedback_seq,
+                            "domain_seq": m.domain_seq,
+                            "overview": {"last_result": m.overview.last_result, "error": m.overview.error, "status": m.overview.status},
+                            "keys": {"last_result": m.keys.last_result, "error": m.keys.error},
+                            "settings": {"last_result": m.settings.last_result, "error": m.settings.error},
+                            "audit": {"last_result": m.audit.last_result, "error": m.audit.error},
+                            "sessions": {"last_result": m.sessions.last_result, "error": m.sessions.error},
+                        }))
+                    }
+                }
+            }
+            "sidecar" => {
+                let v: Value = serde_json::from_str(arg).unwrap_or(Value::Null);
+                let method = v.get("method").and_then(|x| x.as_str()).unwrap_or("");
+                let params = v.get("params").cloned().unwrap_or(json!({}));
+                if fixture_data.is_some() {
+                    err(id, "sidecar command is disabled in fixture mode")
+                } else {
+                    let res = model_slot(&window, &mut cx, |view| view.slot.current()).request(method, params);
+                    cx.run_until_parked();
+                    match res {
+                        Ok(val) => ok(id, json!({"ipc_ok": true, "result": val})),
+                        Err(e) => ok(id, json!({"ipc_ok": false, "error": e.to_string()})),
+                    }
+                }
+            }
+            "quit" => {
+                let _ = model_slot(&window, &mut cx, |view| view.slot.current());
+                if fixture_data.is_none() {
+                    let sidecar = model_slot(&window, &mut cx, |view| view.slot.current());
+                    sidecar.shutdown(Duration::from_secs(3));
+                }
+                let _ = cx.update_window(window.into(), |_, window, _| {
+                    window.refresh();
+                });
+                drop(tray);
+                drop(instance);
+                let _ = writeln!(stdout, "{}", ok(id, json!({"quit": true})));
+                let _ = stdout.flush();
+                std::process::exit(0);
+            }
+            other => err(id, format!("unknown command: {other}")),
+        };
+        if writeln!(stdout, "{}", response).is_err() {
+            break;
+        }
+        let _ = stdout.flush();
+    }
+
+    // EOF cleanup
+    if fixture_data.is_none() {
+        let sidecar = model_slot(&window, &mut cx, |view| view.slot.current());
+        sidecar.shutdown(Duration::from_secs(3));
+    }
+    drop(tray);
+    drop(instance);
+}
+
+fn window_theme_json(window: &WindowHandle<AppView>, cx: &mut VisualTestAppContext) -> Value {
+    window
+        .read_with(cx, |view, _cx| {
+            json!({
+                "preference": view.theme_preference().as_str(),
+                "mode": view.theme_mode().as_str(),
+                "system_mode": view.system_mode().as_str(),
+                "focused_field": view.focused_field.map(|f| f.key()),
+            })
+        })
+        .unwrap_or_else(|_| json!({"error": "window not readable"}))
+}
+
+fn view_update_theme(
+    window: &WindowHandle<AppView>,
+    cx: &mut VisualTestAppContext,
+    pref: ThemePreference,
+) {
+    let _ = window.update(cx, |view, _window, cx| {
+        view.set_theme_preference(cx, pref);
+    });
+}
+
+fn model_slot<R>(
+    window: &WindowHandle<AppView>,
+    cx: &mut VisualTestAppContext,
+    f: impl FnOnce(&AppView) -> R,
+) -> R {
+    window
+        .read_with(cx, |view, _cx| f(view))
+        .expect("window readable")
+}

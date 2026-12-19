@@ -1,0 +1,58 @@
+# 桌面端亮暗主题实现说明
+
+本轮桌面改版（方案 1 布局 + 亮暗双主题）基线：`main` `555ebab`（`desktop/` 产品源码自 `75b0a04` 未变）。只改 `desktop/`、测试夹具与验收脚本，不改 Go sidecar 的 IPC、鉴权、审计和审批语义。
+
+## 1. 主题模型（Task 1/2）
+
+- `desktop/src/theme.rs`
+  - `ThemePreference::{System, Light, Dark}`（默认 `System`，序列化为 `system|light|dark`）。
+  - `ThemeMode::{Light, Dark}`；`SystemAppearance` 镜像 GPUI `WindowAppearance`（`Vibrant*` 归一为亮/暗）。
+  - `resolve(preference, appearance)`：`System` 跟随系统；强制 `Light`/`Dark` 忽略系统变化。
+  - `ThemeState { preference, system_mode, theme }`：所有主题变更只修改这三个字段；**不进入 `AppModel`，不发 IPC、不重建 `AppView`/窗口**，因此页面、选中项、输入草稿、筛选项与审批对话框/倒计时天然保持不变。
+  - `Theme`：§3 全部语义令牌（`bg/surface/surface_alt/sidebar/border/border_strong/text/text_muted/text_faint/accent/.../approval_*/dialog_*/avatar_*` 等）的 Light/Dark 两套值；视图只接收 `&Theme`，不直接写死颜色。
+  - `contrast_ratio(fg, bg)`：WCAG 对比度；单测断言正文/状态/按钮/审批主按钮 ≥ 4.5:1。
+  - 字体：macOS `PingFang SC` / `Menlo`，Windows `Microsoft YaHei UI` / `Consolas`（不打包字体文件）；关键数字使用 `tnum`。
+- `desktop/src/ui_prefs.rs`
+  - `UiPrefs { theme }` 持久化到 `desktop-ui.json`（`{"theme":"system|light|dark"}`）。
+  - 默认路径：`EGOMCP_DATA_DIR/desktop-ui.json` → macOS `~/Library/Application Support/EgoLiteMCP/desktop-ui.json` → Windows `%LOCALAPPDATA%\EgoLiteMCP\desktop-ui.json` → 回退 `~/.config/EgoLiteMCP/desktop-ui.json`。
+  - 原子保存（临时文件 + rename）；缺失/损坏/非法值回退 `System`；保存失败只写 stderr，不影响切换。
+- `desktop/src/app.rs`
+  - `AppView` 持有 `theme_state/appearance_sub/appearance_window/prefs_path`；`Render::render` 首帧读取 `window.appearance()`，按窗口 ID 注册一次 `ctx.observe_window_appearance`（托盘重开产生新窗口时重新注册，替换旧订阅）。
+  - 外观回调：`apply_system_appearance` 只更新 `system_mode`/`theme` 并 `notify`。
+  - 偏好切换：`set_theme_preference` 更新并保存偏好；macOS 调 `cx.set_window_appearance(Some(Light/Dark))` 同步原生标题栏，切回 `System` 调 `None` 并立即读取 `cx.window_appearance()` 重算；Windows 仅更新内容主题。
+  - 窗口：默认 1280×800，最小 1100×720；保留系统原生标题栏（不做自绘标题栏）。
+
+## 2. GPUI 0.3.0 外观通知源码结论（Task 0 核实）
+
+| 项目 | 结论 | 源码依据 |
+| --- | --- | --- |
+| 公共 API | `Window::appearance()` 返回 `WindowAppearance::{Light,VibrantLight,Dark,VibrantDark}`；`Context::observe_window_appearance(window, cb)` 按实体/窗口注册观察者；`App::window_appearance()` 返回平台当前值；`App::set_window_appearance(Option<_>)` 仅 macOS 生效 | `gpui-0.3.0/src/window.rs`、`app/context.rs`、`app.rs` |
+| 初始通知 | `open_window` 首帧后才 `defer` 触发 `appearance_changed`；首帧不能依赖观察者，必须直接读 `window.appearance()`（本实现 `ensure_appearance_observer` 在首帧读取） | `gpui-0.3.0/src/app.rs` |
+| macOS | 内容视图 `viewDidChangeEffectiveAppearance` 监听 `NSWindow.effectiveAppearance`（Aqua/DarkAqua/Vibrant），系统外观或 `NSApplication.appearance` 变化都会触发；`set_window_appearance(Some)` 设置 `NSApplication.appearance` 并停止跟随系统，`None` 恢复跟随 | `gpui_platform_macos-0.3.0/src/window.rs`、`platform.rs` |
+| Windows | 窗口过程处理 `WM_SETTINGCHANGE`（`lParam=="ImmersiveColorSet"`），按 `UISettings::GetColorValue(Foreground)` 重算亮暗并同步原生标题栏 `DWMWA_USE_IMMERSIVE_DARK_MODE`；`set_window_appearance` 为空操作 | `gpui_platform_windows-0.3.0/src/events.rs`、`util.rs`、`window.rs` |
+| 平台限制 | Windows 强制非 System 偏好时原生标题栏仍随系统（GPUI 空操作）；无高对比度处理；`Vibrant*` 需归一 | 同上及 `gpui-0.3.0/src/platform.rs` |
+| 自动化验证 | `TestWindow::simulate_appearance_change` 方法本身为 `pub`，但 `TestAppContext::test_window()` 在 0.3.0 为 `pub(crate)`（外部集成测试无法取得 `TestWindow`）；因此 `desktop/tests/appearance_observer.rs` 验证观察者注册与首帧 `window.appearance()` 读取/主题映射，`ThemeState::apply_system_appearance` 单测覆盖所有外观变体，离屏验收使用 `simulate-appearance` / `theme` 测试钩子；`VisualTestAppContext` 不转发平台模拟 | `gpui-0.3.0/src/platform/test/window.rs`、`src/app/test_context.rs`、`desktop/tests/appearance_observer.rs` |
+
+## 3. 审批框事件处理（Athena 修正）
+
+- 主题切换只改 `ThemeState` 并重绘：审批对话框保持打开，`approval_id`、理由、倒计时（绝对 `expires_at` 派生）不重置；草稿与当前焦点保持不变。
+- **远程关闭会话或撤销 Key 导致审批取消**时：
+  - `approvals.updated`（`status != awaiting_user_approval`，例如 `canceled`）立即自动关闭匹配的审批框，并更新缓存审批状态；不会发送 `approvals.decide`。
+  - `session.updated`（`closed` / `revoked`）更新会话缓存记录（终态优先），清除列表/详情等待授权高亮与说明；`SessionsState::prune_dialog` 在会话列表/详情/审批列表刷新后同样自动关闭不可用审批框。
+  - 两套配色（Light/Dark）下均通过单测与离屏验收覆盖；不会自动批准或拒绝任何审批。
+- 仅用户显式点击“授权并继续”（`approval-approve`）或“拒绝恢复”（`approval-reject`）才发送一次 `approvals.decide`；过期后按钮替换为“关闭”（`approval-close-expired`），不可提交；X（`approval-cancel`）只关框不决定。
+
+## 4. 页面与数据（Task 3–6）
+
+- 壳层：208px 侧栏（品牌、本机工作区卡、四个导航项与待审批角标、ego-browser 连接卡、跟随系统/浅色/深色三态外观选择、版本）；右侧 66px 页头（面包屑/标题/页面操作）；全局横幅保留。
+- 概览：98px 服务英雄卡（状态、版本/pid/活跃子进程、MCP 地址复制、网络模式说明、暂停/恢复/刷新/Doctor/重启）、4 指标卡（活跃会话、待审批、今日调用+成功率、平均耗时+昨日环比；无数据显示 `—`）、活动会话列表（最多展示非终态会话，空态提示）、最近活动（`audit.query limit=5`）、待审批卡（倒计时 + “查看会话”/“审核授权”）、接入端统计。`audit.stats` 今日/昨日按本地日界查询（Unix：`libc::localtime_r` 的 `tm_gmtoff`；Windows：`GetTimeZoneInformation`；无新增第三方日期库依赖）；每 4 次 1.5s 状态轮询（约 6s）刷新，事件触发后台刷新且不覆盖用户操作提示。
+- API Key 与接入端 / 监听与权限：沿用原模型、校验、操作回调与全部 ElementId；仅改为方案 1 卡片布局与主题取色；缺数据时显示空态/占位。
+- 活动历史：统计卡、筛选条、游标分页、记录详情与截图预览、会话/待审批段。
+- 会话详情：独立子页面（返回保留选中会话、不请求）；标题+状态 pill、摘要条（已持续、调用次数=`audit.session.total`、Profile、脱敏说明；有待审批时显示琥珀倒计时摘要）、四个页签（活动时间线 / 工具调用 / 页面与快照 / 审计详情）及筛选计数、右栏会话信息（当前页面只显示 host+path 去 query）与页面预览（未加载截图时占位“仅临时预览 · 未持久化保存”）。
+- 授权确认框：620px 居中全局模态（遮罩、顶部 5px 琥珀渐变、图标、标题、理由框、5 项详情、蓝底快照提示、倒计时、`拒绝恢复` / `授权并继续`；过期态仅“关闭”）；挂载在根节点最后一层，任何页面/主题切换下保持打开。
+
+## 5. 验证与缺口
+
+- Linux 宿主可运行：`cargo test --manifest-path desktop/Cargo.toml`（主题令牌/对比度/偏好持久化/概览指标/日界/会话行/审批卡/详情页签/审批详情/事件自动关框/草稿保留/夹具解析等）；`cargo check --target x86_64-apple-darwin`（类型检查；本机无 Metal/AppKit，使用既有 0 字节 `stitched_shaders.metal` 占位仅做类型检查，不提交）。
+- 需要真机（Task 8 Intel Mac）：`desktop/tests/appearance_observer.rs`、离屏驱动 12 张亮暗截图与运行中切换验收脚本 `scripts/ui-theme-acceptance.py`、真实系统外观切换与原生标题栏、解锁桌面后的窗口/托盘交互；Windows 11 真机验证 `WM_SETTINGCHANGE` 与字体换行；Apple Silicon 同 Task 21。
+- 已知取舍：原生标题栏替代效果图自绘标题栏；不显示个人姓名/owner；不显示运行时长（改显示 pid/活跃子进程）；概览不显示每会话调用数；不提供“打开浏览器 Space/帮助与诊断/设置”等无 IPC 支撑入口；不使用“暂不处理”文字（改为“查看会话”）；Windows 强制非 System 时原生标题栏仍随系统。

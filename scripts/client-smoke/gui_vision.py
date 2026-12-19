@@ -6,8 +6,9 @@ SIPS = shutil.which("sips") or "/usr/bin/sips"
 def png_to_bmp(png_path, bmp_path):
     if os.path.exists(bmp_path):
         os.remove(bmp_path)
-    # Downscale 2360x1640 -> 590x410 (logical 1180x820 at /2) for fast pixel scanning.
-    r = subprocess.run([SIPS, "-z", "410", "590", "-s", "format", "bmp", png_path, "--out", bmp_path],
+    # Downscale the 1280x800@2x (2560x1600) window to 640x400 so one
+    # downscaled pixel is exactly 2 logical points (scale=2.0 in locate()).
+    r = subprocess.run([SIPS, "-z", "400", "640", "-s", "format", "bmp", png_path, "--out", bmp_path],
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     if r.returncode != 0 or not os.path.exists(bmp_path):
         raise RuntimeError("sips bmp conversion failed")
@@ -81,8 +82,8 @@ class Bmp:
         return out
 
 def locate(h, shot_png, bmp_path, rgb, tol=10, min_run=200, min_height=20, y0=0, y1=None, scale=2.0, pick="first"):
-    """Take screenshot via harness, locate solid-color components in downscaled 590x410 image.
-    y0/y1/min_run/min_height are in 590x410 pixels; returned x,y are logical window coordinates (1180x820)."""
+    """Take screenshot via harness, locate solid-color components in the downscaled 640x400 image.
+    y0/y1/min_run/min_height are in 640x400 pixels; returned x,y are logical window coordinates (1280x800)."""
     h.shot(shot_png)
     png_to_bmp(shot_png, bmp_path)
     b = Bmp(bmp_path)
@@ -91,7 +92,7 @@ def locate(h, shot_png, bmp_path, rgb, tol=10, min_run=200, min_height=20, y0=0,
         return None, None, comps, b
     comps.sort(key=lambda c: (c["y0"], c["x0"]))
     c = comps[-1] if pick == "last" else comps[0]
-    # 590x410 downscaled image -> 1180x820 logical points (factor 2).
+    # 640x400 downscaled image -> 1280x800 logical points (factor 2).
     lx = (c["x0"] + c["x1"]) / 2.0 * scale
     ly = (c["y0"] + c["y1"]) / 2.0 * scale
     return (lx, ly), c, comps, b

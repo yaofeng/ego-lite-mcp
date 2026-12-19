@@ -71,6 +71,7 @@ claude -p --output-format stream-json --verbose \
 2. 管理端显式批准：两种路径均实测——(a) 本地 IPC `approvals.decide approve`（与桌面确认框最终调用的同一 IPC）；(b) **GPUI History 页显式确认框**（离屏验收 harness 点击绿色“授权恢复（approve）”，非自动批准）→ 会话 `active` + `fresh_read_required=true`，审计 `session.resumed` 记录 `actor=local_user`、`approval_id`、`before=waiting_user`、`after=active`；
 3. 第二次调用：`snapshot` → `click(#start-btn)` → `extract(#count=2)` → `session_close` 成功，审计正常。
 - `stream-json` 初始化报告 18 个 `mcp__egolite__*` 工具、server connected；审计全部为 `protocol_version=2026-07-28, transport_mode=stateless`，`remote_addr` 为回环（HTTPS 代理时仍为回环）。
+- 注：上述 32/32 为方案 1 主题改版前的 UI 实测记录；改版后授权确认框为 620px 居中模态，主按钮改为 `approval_primary`（浅色 `#b45309` / 深色 `#d88a2d`）“授权并继续”，脚本与预期见 `docs/acceptance/desktop-theme.md`，Task 8 复测后回填新结果。
 
 ### 3.4 HTTPS 反向代理与自定义 CA（已实测）
 

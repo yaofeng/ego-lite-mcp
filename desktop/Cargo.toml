@@ -13,10 +13,22 @@ path = "src/lib.rs"
 name = "ego-lite-mcp-desktop"
 path = "src/main.rs"
 
+[[bin]]
+name = "acceptance"
+path = "src/bin/acceptance.rs"
+required-features = ["acceptance"]
+
+[features]
+acceptance = ["dep:image", "gpui/test-support", "gpui_platform/test-support"]
+
 [dependencies]
 base64 = "0.23"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+image = { version = "0.25", optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 # GPUI ships a Linux backend too, but the M0/S1 prototype only builds the GUI
 # on macOS and Windows. Keeping these deps target-gated lets `cargo test`
@@ -32,3 +44,16 @@ async-channel = "2.5"
 gpui = { version = "=0.3.0", default-features = false, features = ["font-kit"] }
 gpui_platform = { version = "=0.3.0", features = ["font-kit"] }
 tray-icon = "=0.28.0"
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Time"] }
+
+# Test/acceptance builds only: GPUI test-support enables TestAppContext /
+# VisualTestAppContext (window appearance simulation and offscreen capture).
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+gpui = { version = "=0.3.0", default-features = false, features = ["font-kit", "test-support"] }
+gpui_platform = { version = "=0.3.0", features = ["runtime_shaders", "font-kit", "test-support"] }
+image = "0.25"
+
+[target.'cfg(target_os = "windows")'.dev-dependencies]
+gpui = { version = "=0.3.0", default-features = false, features = ["font-kit", "test-support"] }
+gpui_platform = { version = "=0.3.0", features = ["font-kit", "test-support"] }
+image = "0.25"

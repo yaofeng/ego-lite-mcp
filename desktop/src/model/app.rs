@@ -9,9 +9,9 @@ use serde_json::{Value, json};
 use crate::ipc::Event;
 use crate::sidecar::{SidecarError, SidecarState};
 
-use super::audit::{AuditState, PageApplyMode};
+use super::audit::{AuditRecord, AuditStats, AuditState, PageApplyMode};
 use super::keys::KeysState;
-use super::sessions::SessionsState;
+use super::sessions::{ApprovalDialogView, SessionsState};
 use super::settings::SettingsState;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,9 +33,18 @@ impl Workspace {
     pub fn label(&self) -> &'static str {
         match self {
             Workspace::Overview => "概览",
-            Workspace::Keys => "API Key",
-            Workspace::Settings => "监听与数据",
+            Workspace::Keys => "API Key 与接入端",
+            Workspace::Settings => "监听与权限",
             Workspace::History => "活动历史与会话",
+        }
+    }
+
+    pub fn id(&self) -> &'static str {
+        match self {
+            Workspace::Overview => "overview",
+            Workspace::Keys => "keys",
+            Workspace::Settings => "settings",
+            Workspace::History => "history",
         }
     }
 }
@@ -127,6 +136,9 @@ pub enum RequestKind {
     Status,
     Doctor,
     Pause,
+    OverviewTodayStats,
+    OverviewYesterdayStats,
+    OverviewRecent,
     KeysList,
     ProfilesList,
     KeyCreate,
@@ -333,6 +345,9 @@ pub struct OverviewState {
     pub summary_line: String,
     pub last_result: Option<String>,
     pub error: Option<String>,
+    pub today_stats: Option<AuditStats>,
+    pub yesterday_stats: Option<AuditStats>,
+    pub recent: Vec<AuditRecord>,
 }
 
 impl OverviewState {
@@ -362,6 +377,34 @@ impl OverviewState {
         self.doctor = Some(report.clone());
         self.error = None;
         Ok(report)
+    }
+
+    pub fn apply_today_stats(&mut self, value: &Value) -> Result<AuditStats, String> {
+        let stats = AuditStats::from_value(value)?;
+        self.today_stats = Some(stats.clone());
+        Ok(stats)
+    }
+
+    pub fn apply_yesterday_stats(&mut self, value: &Value) -> Result<AuditStats, String> {
+        let stats = AuditStats::from_value(value)?;
+        self.yesterday_stats = Some(stats.clone());
+        Ok(stats)
+    }
+
+    pub fn apply_recent(&mut self, value: &Value) -> Result<Vec<AuditRecord>, String> {
+        let arr = value
+            .get("items")
+            .and_then(Value::as_array)
+            .ok_or_else(|| "audit query response missing items".to_string())?;
+        let mut rows = Vec::with_capacity(arr.len());
+        for item in arr.iter().take(5) {
+            rows.push(
+                serde_json::from_value::<AuditRecord>(item.clone())
+                    .map_err(|e| format!("invalid recent audit row: {e}"))?,
+            );
+        }
+        self.recent = rows.clone();
+        Ok(rows)
     }
 
     pub fn set_error(&mut self, message: impl Into<String>) {
@@ -412,6 +455,14 @@ pub struct AppModel {
     /// Per-domain latest applied state sequence: older responses for the same
     /// domain are ignored so state never regresses on out-of-order replies.
     pub domain_seq: std::collections::BTreeMap<&'static str, u64>,
+    /// Number of status polls since (re)start; every 4th poll refreshes the
+    /// overview metrics/recent activity (~6s at 1.5s polling).
+    pub status_poll_count: u32,
+    /// Deterministic clock/UTC offset overrides used only by the UI fixture
+    /// (`desktop/testdata/ui_fixture.json`) so paired screenshots and countdown
+    /// states are identical regardless of wall-clock time or host timezone.
+    pub clock_unix_override: Option<i64>,
+    pub utc_offset_override: Option<i64>,
 }
 
 impl Default for AppModel {
@@ -442,7 +493,27 @@ impl AppModel {
             next_request_seq: 0,
             last_feedback_seq: 0,
             domain_seq: std::collections::BTreeMap::new(),
+            status_poll_count: 0,
+            clock_unix_override: None,
+            utc_offset_override: None,
         }
+    }
+
+    /// Current Unix seconds for countdown/expiry calculations (fixture clock
+    /// when set, real wall clock otherwise).
+    pub fn now_unix(&self) -> i64 {
+        self.clock_unix_override.unwrap_or_else(|| {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0)
+        })
+    }
+
+    /// Local UTC offset in seconds (fixture override when set).
+    pub fn utc_offset_seconds(&self) -> i64 {
+        self.utc_offset_override
+            .unwrap_or_else(|| super::overview::local_utc_offset_seconds(self.now_unix()))
     }
 
     pub fn select_workspace(&mut self, workspace: Workspace) {
@@ -496,6 +567,7 @@ impl AppModel {
         self.status_line = "正在启动新的 sidecar 进程…".into();
         self.sidecar_running = false;
         self.initial_loaded = false;
+        self.status_poll_count = 0;
     }
 
     pub fn note_sidecar_restart_submitted(&mut self) {
@@ -528,6 +600,7 @@ impl AppModel {
                         if let Err(err) = self.apply_status_value_quiet(&value) {
                             self.status_line = format!("状态解析失败: {err}");
                         }
+                        self.status_poll_count = self.status_poll_count.saturating_add(1);
                         if !self.initial_loaded {
                             self.initial_loaded = true;
                             return true;
@@ -640,6 +713,61 @@ impl AppModel {
     }
 
     // ---- request builders ---------------------------------------------------
+
+    pub fn overview_today_request(now_ms: i64) -> RequestSpec {
+        let offset = super::overview::local_utc_offset_seconds(now_ms / 1000);
+        let (from_ms, to_ms) = super::overview::local_day_bounds_ms(now_ms, offset);
+        RequestSpec {
+            method: "audit.stats",
+            origin: RequestOrigin::User,
+            seq: 0,
+            params: json!({"from_ms": from_ms, "to_ms": to_ms}),
+            kind: RequestKind::OverviewTodayStats,
+        }
+    }
+
+    pub fn overview_yesterday_request(now_ms: i64) -> RequestSpec {
+        let prev_ms = now_ms.saturating_sub(super::overview::DAY_MS);
+        let offset = super::overview::local_utc_offset_seconds(prev_ms / 1000);
+        let (from_ms, to_ms) = super::overview::local_day_bounds_ms(prev_ms, offset);
+        RequestSpec {
+            method: "audit.stats",
+            origin: RequestOrigin::User,
+            seq: 0,
+            params: json!({"from_ms": from_ms, "to_ms": to_ms}),
+            kind: RequestKind::OverviewYesterdayStats,
+        }
+    }
+
+    pub fn overview_recent_request() -> RequestSpec {
+        RequestSpec {
+            method: "audit.query",
+            origin: RequestOrigin::User,
+            seq: 0,
+            params: json!({"limit": 5}),
+            kind: RequestKind::OverviewRecent,
+        }
+    }
+
+    /// Background overview queries (today stats, yesterday comparison, recent
+    /// activity). Used by initial load, poll cadence and event refreshes.
+    pub fn overview_refresh_requests(now_ms: i64) -> Vec<RequestSpec> {
+        vec![
+            Self::overview_today_request(now_ms).background(),
+            Self::overview_yesterday_request(now_ms).background(),
+            Self::overview_recent_request().background(),
+        ]
+    }
+
+    /// Called from the 1.5s status loop; every 4th poll returns background
+    /// overview queries (~6s cadence).
+    pub fn overview_poll_requests(&mut self, now_ms: i64) -> Vec<RequestSpec> {
+        if self.status_poll_count > 0 && self.status_poll_count % 4 == 0 {
+            Self::overview_refresh_requests(now_ms)
+        } else {
+            Vec::new()
+        }
+    }
 
     pub fn status_request() -> RequestSpec {
         RequestSpec {
@@ -912,6 +1040,7 @@ impl AppModel {
         ];
         out.push(self.audit_query_request().background());
         out.push(self.audit_stats_request().background());
+        out.extend(Self::overview_refresh_requests(unix_now_ms()));
         out
     }
 
@@ -928,6 +1057,7 @@ impl AppModel {
     /// most recent user operation feedback.
     pub fn background_specs_for_event(&self, event: &Event) -> Vec<RequestSpec> {
         let mut specs = Vec::new();
+        let now_ms = unix_now_ms();
         let data = event.data.as_ref();
         let id = data
             .and_then(|d| d.get("id"))
@@ -962,7 +1092,123 @@ impl AppModel {
             specs.push(Self::status_request().background());
             specs.push(Self::settings_get_request().background());
         }
+        if matches!(
+            event.event.as_str(),
+            "session.updated" | "keys.updated" | "service.updated" | "settings.updated"
+        ) || event.event.starts_with("approval.")
+        {
+            specs.extend(Self::overview_refresh_requests(now_ms));
+        }
         specs
+    }
+
+    /// Open the session detail sub-page: sets `detail_open`, selects the
+    /// session and loads `sessions.get` + `audit.session`.
+    pub fn session_open_requests(&mut self, id: &str) -> Vec<RequestSpec> {
+        self.sessions.begin_detail(id);
+        vec![
+            Self::session_detail_request(id),
+            Self::session_audit_request(id).background(),
+        ]
+    }
+
+    pub fn close_session_detail(&mut self) {
+        self.sessions.close_detail();
+    }
+
+    pub fn set_detail_tab(&mut self, tab: super::sessions::SessionDetailTab) {
+        self.sessions.set_detail_tab(tab);
+    }
+
+    /// Title for the session detail page: session title, else
+    /// `<Key 名> 的浏览器会话`, else short id.
+    pub fn session_detail_title(&self) -> String {
+        let Some(session) = self.sessions.selected_session.as_ref().or_else(|| {
+            self.sessions
+                .selected_session_id
+                .as_deref()
+                .and_then(|id| self.sessions.sessions.iter().find(|s| s.id == id))
+        }) else {
+            return "会话详情".into();
+        };
+        let key_name = self
+            .keys
+            .keys
+            .iter()
+            .find(|k| k.id == session.key_id)
+            .map(|k| k.name.as_str());
+        super::overview::session_display_title(session, key_name)
+    }
+
+    /// Derive the approval dialog details from the open dialog + cached
+    /// sessions/keys; falls back to `—` when related records are missing.
+    pub fn approval_dialog_view(&self) -> Option<ApprovalDialogView> {
+        let dialog = self.sessions.dialog.as_ref()?;
+        let approval = self
+            .sessions
+            .approvals
+            .iter()
+            .find(|a| a.id == dialog.approval_id);
+        let key_id = approval.map(|a| a.key_id.as_str()).unwrap_or("");
+        let key = self.keys.keys.iter().find(|k| k.id == key_id);
+        let session = self
+            .sessions
+            .sessions
+            .iter()
+            .find(|s| s.id == dialog.session_id)
+            .or_else(|| {
+                self.sessions
+                    .selected_session
+                    .as_ref()
+                    .filter(|s| s.id == dialog.session_id)
+            });
+        let key_display = if let Some(k) = key {
+            if k.name.trim().is_empty() {
+                super::overview::short_token(&k.id)
+            } else {
+                format!("{} · {}", k.name, super::overview::short_token(&k.id))
+            }
+        } else if !key_id.is_empty() {
+            super::overview::short_token(key_id)
+        } else {
+            "—".to_string()
+        };
+        let profile = session
+            .map(|s| s.profile.as_str())
+            .filter(|p| !p.is_empty())
+            .or_else(|| key.map(|k| k.profile.as_str()).filter(|p| !p.is_empty()))
+            .unwrap_or("—")
+            .to_string();
+        let current_page = session
+            .map(|s| super::overview::url_host(&s.current_url))
+            .filter(|h| !h.is_empty())
+            .unwrap_or_else(|| "—".to_string());
+        let space_name = session
+            .map(|s| {
+                if !s.space_name.is_empty() {
+                    s.space_name.clone()
+                } else if !s.space_id.is_empty() {
+                    s.space_id.clone()
+                } else {
+                    "—".to_string()
+                }
+            })
+            .unwrap_or_else(|| "—".to_string());
+        Some(ApprovalDialogView {
+            approval_id: dialog.approval_id.clone(),
+            key_display,
+            session_id: if dialog.session_id.is_empty() {
+                "—".to_string()
+            } else {
+                dialog.session_id.clone()
+            },
+            profile,
+            current_page,
+            space_name,
+            reason: dialog.reason.clone(),
+            remaining_seconds: dialog.remaining_seconds,
+            expired: dialog.expired,
+        })
     }
 
     /// Record a local validation/error failure as the latest user feedback.
@@ -992,9 +1238,12 @@ impl AppModel {
         self.last_error = Some(message.clone());
         self.last_action = Some(format!("操作失败：{message}"));
         match kind {
-            RequestKind::Status | RequestKind::Doctor | RequestKind::Pause => {
-                self.overview.set_error(message)
-            }
+            RequestKind::Status
+            | RequestKind::Doctor
+            | RequestKind::Pause
+            | RequestKind::OverviewTodayStats
+            | RequestKind::OverviewYesterdayStats
+            | RequestKind::OverviewRecent => self.overview.set_error(message),
             RequestKind::KeysList
             | RequestKind::ProfilesList
             | RequestKind::KeyCreate
@@ -1057,6 +1306,18 @@ impl AppModel {
                 };
                 self.overview.last_result = Some(msg.into());
                 Ok(Some(msg.into()))
+            }
+            RequestKind::OverviewTodayStats => {
+                self.overview.apply_today_stats(value)?;
+                Ok(None)
+            }
+            RequestKind::OverviewYesterdayStats => {
+                self.overview.apply_yesterday_stats(value)?;
+                Ok(None)
+            }
+            RequestKind::OverviewRecent => {
+                self.overview.apply_recent(value)?;
+                Ok(None)
             }
             RequestKind::KeysList => {
                 self.keys.apply_list_result(value)?;
@@ -1206,6 +1467,9 @@ impl AppModel {
         match kind {
             RequestKind::Status | RequestKind::Pause => vec!["overview_status"],
             RequestKind::Doctor => vec!["overview_doctor"],
+            RequestKind::OverviewTodayStats => vec!["overview_today_stats"],
+            RequestKind::OverviewYesterdayStats => vec!["overview_yesterday_stats"],
+            RequestKind::OverviewRecent => vec!["overview_recent"],
             RequestKind::KeysList
             | RequestKind::KeyCreate
             | RequestKind::KeyRotate { .. }
@@ -1265,6 +1529,9 @@ impl AppModel {
                     "服务已恢复运行".into()
                 })
             }
+            RequestKind::OverviewTodayStats
+            | RequestKind::OverviewYesterdayStats
+            | RequestKind::OverviewRecent => None,
             RequestKind::KeysList => Some(format!(
                 "已加载 Key：{} 个",
                 value.get("keys").and_then(Value::as_array).map(|a| a.len()).unwrap_or(0)
@@ -1497,6 +1764,14 @@ impl AppModel {
             }
         }
     }
+}
+
+/// Current Unix time in milliseconds (for local day bounds / expiry math).
+pub fn unix_now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -1857,12 +2132,16 @@ mod tests {
             data: Some(json!({"id": "s1", "state": "closed"})),
         };
         let specs = model.background_specs_for_event(&ev);
-        assert_eq!(specs.len(), 4);
+        assert!(specs.len() >= 4);
         assert!(specs.iter().all(|s| s.origin == RequestOrigin::Background));
         assert_eq!(specs[0].method, "sessions.list");
         assert_eq!(specs[1].method, "approvals.list");
         assert_eq!(specs[2].method, "sessions.get");
         assert_eq!(specs[3].method, "audit.session");
+        // Task 4: session events also refresh overview stats/recent.
+        assert!(specs.iter().any(|s| s.kind == RequestKind::OverviewTodayStats));
+        assert!(specs.iter().any(|s| s.kind == RequestKind::OverviewYesterdayStats));
+        assert!(specs.iter().any(|s| s.kind == RequestKind::OverviewRecent));
 
         // Apply the background refresh responses: list/detail/pending approval
         // and the open dialog all sync to the remote close.
@@ -1902,16 +2181,18 @@ mod tests {
 
         let keys_ev = Event { v: IPC_VERSION, event: "keys.updated".into(), seq: 3, data: Some(json!({"id": "k1", "action": "update"})) };
         let ks = model.background_specs_for_event(&keys_ev);
-        assert_eq!(ks.len(), 1);
+        assert!(ks.len() >= 1);
         assert_eq!(ks[0].method, "keys.list");
-        assert_eq!(ks[0].origin, RequestOrigin::Background);
+        assert!(ks.iter().all(|s| s.origin == RequestOrigin::Background));
+        assert!(ks.iter().any(|s| s.kind == RequestKind::OverviewRecent));
 
         let settings_ev = Event { v: IPC_VERSION, event: "service.updated".into(), seq: 4, data: Some(json!({"paused": true})) };
         let ss = model.background_specs_for_event(&settings_ev);
-        assert_eq!(ss.len(), 2);
+        assert!(ss.len() >= 2);
         assert_eq!(ss[0].method, "system.status");
         assert_eq!(ss[1].method, "settings.get");
         assert!(ss.iter().all(|s| s.origin == RequestOrigin::Background));
+        assert!(ss.iter().any(|s| s.kind == RequestKind::OverviewTodayStats));
 
         // initial refresh requests are all background.
         let initial = model.initial_refresh_requests();
@@ -1952,6 +2233,122 @@ mod tests {
         let copied = model.keys.copy_secret_and_clear().expect("secret copy");
         assert_eq!(copied, "egomcp_late_rotate_secret");
         assert_eq!(model.keys.secret_display(), None);
+    }
+
+
+    #[test]
+    fn test_initial_refresh_and_event_specs_include_overview_queries() {
+        let mut model = AppModel::default();
+        let initial = model.initial_refresh_requests();
+        assert!(initial.iter().any(|s| s.kind == RequestKind::OverviewTodayStats));
+        assert!(initial.iter().any(|s| s.kind == RequestKind::OverviewYesterdayStats));
+        assert!(initial.iter().any(|s| s.kind == RequestKind::OverviewRecent));
+        assert!(initial
+            .iter()
+            .filter(|s| matches!(
+                s.kind,
+                RequestKind::OverviewTodayStats
+                    | RequestKind::OverviewYesterdayStats
+                    | RequestKind::OverviewRecent
+            ))
+            .all(|s| s.origin == RequestOrigin::Background));
+
+        // Overview request params carry local-day bounds (UTC+8).
+        let now = crate::model::parse_rfc3339_utc("2026-12-18T16:30:00Z").unwrap() * 1000;
+        let offset = super::super::overview::local_utc_offset_seconds(now / 1000);
+        let today = AppModel::overview_today_request(now);
+        assert_eq!(today.method, "audit.stats");
+        assert_eq!(today.kind, RequestKind::OverviewTodayStats);
+        let (from_ms, to_ms) = super::super::overview::local_day_bounds_ms(now, offset);
+        assert_eq!(today.params["from_ms"], json!(from_ms));
+        assert_eq!(today.params["to_ms"], json!(to_ms));
+        assert_eq!(to_ms - from_ms, super::super::overview::DAY_MS);
+        let yesterday = AppModel::overview_yesterday_request(now);
+        assert_eq!(yesterday.kind, RequestKind::OverviewYesterdayStats);
+        assert_eq!(yesterday.params["to_ms"].as_i64().unwrap(), from_ms);
+        let recent = AppModel::overview_recent_request();
+        assert_eq!(recent.method, "audit.query");
+        assert_eq!(recent.params["limit"], 5);
+
+        // Poll cadence: every 4th status poll triggers overview refresh.
+        let status = json!({"version": "0.1.0-internal.2", "pid": 1, "url": "http://127.0.0.1:38471/mcp"});
+        let mut polls = 0;
+        for _ in 0..8 {
+            model.apply_status_poll(SidecarState::Running, Ok(status.clone()));
+            let reqs = model.overview_poll_requests(now);
+            if !reqs.is_empty() {
+                polls += 1;
+                assert!(reqs.iter().any(|s| s.kind == RequestKind::OverviewRecent));
+                assert!(reqs.iter().all(|s| s.origin == RequestOrigin::Background));
+            }
+        }
+        assert_eq!(polls, 2, "polls 4 and 8 refresh overview");
+    }
+
+    #[test]
+    fn test_overview_background_refresh_does_not_overwrite_user_feedback() {
+        let mut model = AppModel::default();
+        // User action succeeds and sets feedback.
+        let user_spec = model.issue_request(AppModel::status_request());
+        model.apply_response(&user_spec, Ok(json!({"version": "0.1.0-internal.2", "pid": 1, "paused": false})));
+        let last_action = model.last_action.clone();
+        let last_error = model.last_error.clone();
+        assert!(last_action.is_some());
+
+        // Background overview stats/recent responses update state silently.
+        let today = model.issue_request(AppModel::overview_today_request(1_797_606_000_000).background());
+        let yday = model.issue_request(AppModel::overview_yesterday_request(1_797_606_000_000).background());
+        let recent = model.issue_request(AppModel::overview_recent_request().background());
+        model.apply_response(&today, Ok(json!({"total": 128, "by_status": {"success": 126}, "avg_duration_ms": 246.0})));
+        model.apply_response(&yday, Ok(json!({"total": 120, "by_status": {"success": 118}, "avg_duration_ms": 280.0})));
+        model.apply_response(&recent, Ok(json!({"items": [{"id": "r1", "tool": "navigate", "ts": 10}]})));
+        assert_eq!(model.last_action, last_action);
+        assert_eq!(model.last_error, last_error);
+        assert_eq!(model.overview.today_stats.as_ref().unwrap().total, 128);
+        assert_eq!(model.overview.yesterday_stats.as_ref().unwrap().total, 120);
+        assert_eq!(model.overview.recent.len(), 1);
+        let metrics = super::super::overview::metrics(&model);
+        assert_eq!(metrics.today_calls, 128);
+        assert_eq!(metrics.success_rate, Some(98.4));
+        assert_eq!(metrics.delta_pct, Some(-12));
+
+        // A background failure does not clobber user feedback either.
+        let bad = model.issue_request(AppModel::overview_recent_request().background());
+        model.apply_response(&bad, Err(SidecarError::Remote(crate::ipc::IpcError { code: "x".into(), message: "y".into() })));
+        assert_eq!(model.last_action, last_action);
+        assert_eq!(model.last_error, last_error);
+    }
+
+    #[test]
+    fn test_theme_switch_preserves_keys_wizard_and_settings_draft() {
+        use crate::theme::{SystemAppearance, ThemeMode, ThemePreference, ThemeState};
+        let mut model = AppModel::default();
+        model.keys.show_wizard = true;
+        model.keys.wizard.name = "draft-name".into();
+        model.keys.wizard.profile = "工作".into();
+        model.keys.wizard.allowed_domains = "example.com".into();
+        model.keys.wizard.advanced.file_upload = true;
+        model.keys.wizard.advanced_ack = true;
+        model.keys.one_time_secret = Some(crate::model::OneTimeSecret {
+            key_id: "k1".into(), key_name: "k".into(), title: "secret".into(), token: "egomcp_x".into(),
+        });
+        model.settings.form.listen_port = "40001".into();
+        model.settings.form.retention_days = "45".into();
+        model.settings.form.upload_roots = "/tmp/u".into();
+        model.settings.error = Some("端口冲突草稿错误".into());
+        let before = model.clone();
+        let mut theme = ThemeState::new(ThemePreference::System, SystemAppearance::Light);
+        assert_eq!(theme.mode(), ThemeMode::Light);
+        assert!(theme.apply_system_appearance(SystemAppearance::Dark));
+        assert_eq!(theme.mode(), ThemeMode::Dark);
+        assert_eq!(model, before);
+        assert!(theme.set_preference(ThemePreference::Light, SystemAppearance::Dark));
+        assert_eq!(theme.mode(), ThemeMode::Light);
+        assert_eq!(model, before);
+        assert_eq!(model.keys.wizard.name, "draft-name");
+        assert_eq!(model.settings.form.listen_port, "40001");
+        assert!(model.keys.one_time_secret.is_some());
+        assert_eq!(model.settings.error.as_deref(), Some("端口冲突草稿错误"));
     }
 
 }

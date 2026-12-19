@@ -132,6 +132,78 @@ pub struct ApprovalDialog {
     pub expired: bool,
 }
 
+/// Explicit user-confirmation dialog view-model fields derived from the
+/// current dialog + cached sessions/keys (no IPC on open).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovalDialogView {
+    pub approval_id: String,
+    pub key_display: String,
+    pub session_id: String,
+    pub profile: String,
+    pub current_page: String,
+    pub space_name: String,
+    pub reason: String,
+    pub remaining_seconds: i64,
+    pub expired: bool,
+}
+
+/// Session detail page tabs; `matches` filters loaded audit rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SessionDetailTab {
+    #[default]
+    Timeline,
+    Tools,
+    Pages,
+    Audit,
+}
+
+impl SessionDetailTab {
+    pub const ALL: [SessionDetailTab; 4] = [
+        SessionDetailTab::Timeline,
+        SessionDetailTab::Tools,
+        SessionDetailTab::Pages,
+        SessionDetailTab::Audit,
+    ];
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            SessionDetailTab::Timeline => "活动时间线",
+            SessionDetailTab::Tools => "工具调用",
+            SessionDetailTab::Pages => "页面与快照",
+            SessionDetailTab::Audit => "审计详情",
+        }
+    }
+
+    pub fn id(&self) -> &'static str {
+        match self {
+            SessionDetailTab::Timeline => "timeline",
+            SessionDetailTab::Tools => "tools",
+            SessionDetailTab::Pages => "pages",
+            SessionDetailTab::Audit => "audit",
+        }
+    }
+
+    pub fn matches(&self, row: &AuditRecord) -> bool {
+        match self {
+            SessionDetailTab::Timeline => true,
+            SessionDetailTab::Tools => row.mcp_method == "tools/call",
+            SessionDetailTab::Pages => matches!(
+                row.tool.as_str(),
+                "navigate"
+                    | "page_info"
+                    | "snapshot"
+                    | "tabs_list"
+                    | "tab_new"
+                    | "tab_select"
+                    | "tab_close"
+                    | "extract"
+                    | "screenshot"
+            ),
+            SessionDetailTab::Audit => true,
+        }
+    }
+}
+
 /// Parse a Go RFC3339 UTC timestamp (e.g. `2026-12-18T15:40:35Z`) to Unix
 /// seconds. Supports `Z` and `+00:00` offsets; fractional seconds ignored.
 pub fn parse_rfc3339_utc(text: &str) -> Option<i64> {
@@ -178,6 +250,9 @@ pub struct SessionsState {
     pub selected_session_id: Option<String>,
     pub selected_session: Option<SessionRecord>,
     pub audit_rows: Vec<AuditRecord>,
+    pub audit_total: Option<usize>,
+    pub detail_open: bool,
+    pub detail_tab: SessionDetailTab,
     pub dialog: Option<ApprovalDialog>,
     pub last_result: Option<String>,
     pub error: Option<String>,
@@ -191,6 +266,9 @@ impl Default for SessionsState {
             selected_session_id: None,
             selected_session: None,
             audit_rows: Vec::new(),
+            audit_total: None,
+            detail_open: false,
+            detail_tab: SessionDetailTab::Timeline,
             dialog: None,
             last_result: None,
             error: None,
@@ -240,6 +318,7 @@ impl SessionsState {
         }
         self.error = None;
         self.last_result = Some(format!("已加载会话：{} 个", self.sessions.len()));
+        self.prune_dialog();
         Ok(())
     }
 
@@ -256,11 +335,7 @@ impl SessionsState {
             );
         }
         self.approvals = approvals;
-        if let Some(dialog) = self.dialog.clone() {
-            if !self.approvals.iter().any(|a| a.id == dialog.approval_id && a.is_pending()) {
-                self.dialog = None;
-            }
-        }
+        self.prune_dialog();
         self.error = None;
         Ok(())
     }
@@ -276,6 +351,7 @@ impl SessionsState {
         self.upsert_session(session);
         self.error = None;
         self.last_result = Some("已加载会话详情".into());
+        self.prune_dialog();
         Ok(())
     }
 
@@ -292,6 +368,13 @@ impl SessionsState {
             );
         }
         self.audit_rows = rows;
+        self.audit_total = Some(
+            value
+                .get("total")
+                .and_then(Value::as_u64)
+                .map(|v| v as usize)
+                .unwrap_or(self.audit_rows.len()),
+        );
         self.error = None;
         Ok(())
     }
@@ -318,6 +401,7 @@ impl SessionsState {
             .map_err(|e| format!("invalid session: {e}"))?;
         let id = session.id.clone();
         self.upsert_session(session);
+        self.prune_dialog();
         self.error = None;
         self.last_result = Some(format!("已关闭会话 {id}"));
         Ok(())
@@ -420,11 +504,132 @@ impl SessionsState {
         Ok(())
     }
 
-    /// Sidecar events never decide an approval. They may update cached lists
-    /// only on a subsequent explicit refresh; this hook intentionally does not
-    /// create dialogs or send `approvals.decide`.
-    pub fn observe_event(&mut self, _event: &Event) -> bool {
-        false
+    /// Sidecar events never decide an approval and never open a dialog.
+    /// They do sync cached display state: terminal `session.updated` events
+    /// (remote close / key revoke) update the session record (clearing the
+    /// waiting hint) and close an open dialog for that session;
+    /// `approval.updated` with a non-pending status (e.g. `canceled` when a
+    /// session is closed or its Key revoked remotely) closes the matching
+    /// dialog immediately so it can never remain actionable.
+    pub fn observe_event(&mut self, event: &Event) -> bool {
+        let Some(data) = event.data.as_ref() else {
+            return false;
+        };
+        let mut changed = false;
+        match event.event.as_str() {
+            "session.updated" => {
+                let id = data.get("id").and_then(Value::as_str).unwrap_or("");
+                if id.is_empty() {
+                    return false;
+                }
+                let state = data.get("state").and_then(Value::as_str);
+                let ownership = data.get("ownership").and_then(Value::as_str);
+                let fresh = data.get("fresh_read_required").and_then(Value::as_bool);
+                let apply = |s: &mut SessionRecord, changed: &mut bool| {
+                    if let Some(st) = state {
+                        if s.state != st {
+                            s.state = st.to_string();
+                            *changed = true;
+                        }
+                    }
+                    if let Some(o) = ownership {
+                        if s.ownership != o {
+                            s.ownership = o.to_string();
+                            *changed = true;
+                        }
+                    }
+                    if let Some(f) = fresh {
+                        if s.fresh_read_required != f {
+                            s.fresh_read_required = f;
+                            *changed = true;
+                        }
+                    }
+                };
+                if let Some(s) = self.sessions.iter_mut().find(|s| s.id == id) {
+                    apply(s, &mut changed);
+                }
+                if let Some(s) = self.selected_session.as_mut().filter(|s| s.id == id) {
+                    apply(s, &mut changed);
+                }
+            }
+            "approval.updated" => {
+                let aid = data.get("id").and_then(Value::as_str).unwrap_or("");
+                let status = data.get("status").and_then(Value::as_str).unwrap_or("");
+                if !aid.is_empty() && !status.is_empty() {
+                    if let Some(a) = self.approvals.iter_mut().find(|a| a.id == aid) {
+                        if a.status != status {
+                            a.status = status.to_string();
+                            changed = true;
+                        }
+                    }
+                    if let Some(dialog) = self.dialog.as_ref() {
+                        if dialog.approval_id == aid && status != "awaiting_user_approval" {
+                            self.dialog = None;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            _ => return false,
+        }
+        let had_dialog = self.dialog.is_some();
+        self.prune_dialog();
+        if had_dialog && self.dialog.is_none() {
+            changed = true;
+        }
+        changed
+    }
+
+    /// Close the open dialog when its approval is no longer pending or the
+    /// associated session is known to be terminal / no longer waiting.
+    /// Background list refreshes call this after applying data.
+    pub fn prune_dialog(&mut self) {
+        let Some(dialog) = self.dialog.clone() else {
+            return;
+        };
+        if let Some(a) = self.approvals.iter().find(|a| a.id == dialog.approval_id) {
+            if !a.is_pending() {
+                self.dialog = None;
+                return;
+            }
+        }
+        let session = self
+            .sessions
+            .iter()
+            .find(|s| s.id == dialog.session_id)
+            .or_else(|| {
+                self.selected_session
+                    .as_ref()
+                    .filter(|s| s.id == dialog.session_id)
+            });
+        if let Some(s) = session {
+            if !s.is_waiting_user() {
+                self.dialog = None;
+            }
+        }
+    }
+
+    /// Open the session detail sub-page and load its detail + audit rows.
+    /// `detail_open` is reset only by `close_detail` (or selecting another
+    /// session), never by background refreshes.
+    pub fn begin_detail(&mut self, id: &str) {
+        let same = self.selected_session_id.as_deref() == Some(id);
+        self.selected_session_id = Some(id.to_string());
+        self.detail_open = true;
+        if !same {
+            self.detail_tab = SessionDetailTab::Timeline;
+            self.audit_rows.clear();
+            self.audit_total = None;
+        }
+    }
+
+    /// Return from the session detail sub-page; selection is preserved.
+    pub fn close_detail(&mut self) {
+        self.detail_open = false;
+    }
+
+    pub fn set_detail_tab(&mut self, tab: SessionDetailTab) {
+        self.detail_tab = tab;
     }
 
     pub fn pending_approvals(&self) -> Vec<&ApprovalRecord> {
@@ -635,6 +840,256 @@ mod tests {
         let detail = state.selected_session.as_ref().unwrap();
         assert_eq!(detail.waiting_detail_notice(), Some(WAITING_DETAIL_NOTICE));
         assert_eq!(detail.waiting_indicator(), Some(WAITING_HIGHLIGHT_LABEL));
+    }
+
+
+    #[test]
+    fn test_audit_session_total_parsed() {
+        let mut state = SessionsState::new();
+        state
+            .apply_audit_page(&json!({
+                "items": [{"id": "r1", "tool": "navigate"}],
+                "total": 12
+            }))
+            .unwrap();
+        assert_eq!(state.audit_total, Some(12));
+        // Missing total falls back to the number of returned rows.
+        state
+            .apply_audit_page(&json!({"items": [{"id": "r1"}, {"id": "r2"}]}))
+            .unwrap();
+        assert_eq!(state.audit_total, Some(2));
+    }
+
+    #[test]
+    fn test_session_detail_tabs_filter_rows() {
+        let rows: Vec<AuditRecord> = vec![
+            serde_json::from_value(json!({"id": "r1", "mcp_method": "tools/call", "tool": "navigate"})).unwrap(),
+            serde_json::from_value(json!({"id": "r2", "mcp_method": "tools/call", "tool": "snapshot"})).unwrap(),
+            serde_json::from_value(json!({"id": "r3", "mcp_method": "tools/call", "tool": "fill"})).unwrap(),
+            serde_json::from_value(json!({"id": "r4", "mcp_method": "ipc", "tool": "session.resumed"})).unwrap(),
+        ];
+        let count = |tab: SessionDetailTab| rows.iter().filter(|r| tab.matches(r)).count();
+        assert_eq!(count(SessionDetailTab::Timeline), 4);
+        assert_eq!(count(SessionDetailTab::Tools), 3);
+        assert_eq!(count(SessionDetailTab::Pages), 2);
+        assert_eq!(count(SessionDetailTab::Audit), 4);
+        assert_eq!(SessionDetailTab::default(), SessionDetailTab::Timeline);
+        assert_eq!(SessionDetailTab::ALL.len(), 4);
+        assert_eq!(SessionDetailTab::Pages.id(), "pages");
+
+        let mut state = SessionsState::new();
+        state
+            .apply_sessions_list(&json!({"sessions": [{"id": "s1", "state": "active"}]}))
+            .unwrap();
+        state.begin_detail("s1");
+        assert!(state.detail_open);
+        assert_eq!(state.detail_tab, SessionDetailTab::Timeline);
+        state.set_detail_tab(SessionDetailTab::Tools);
+        assert_eq!(state.detail_tab, SessionDetailTab::Tools);
+    }
+
+    #[test]
+    fn test_session_detail_back_keeps_selection() {
+        let mut state = SessionsState::new();
+        state
+            .apply_sessions_list(&json!({"sessions": [{"id": "s1", "state": "active"}]}))
+            .unwrap();
+        state.begin_detail("s1");
+        state
+            .apply_session_detail(&json!({"session": {"id": "s1", "state": "active"}}))
+            .unwrap();
+        assert!(state.detail_open);
+        state.close_detail();
+        assert!(!state.detail_open);
+        assert_eq!(state.selected_session_id.as_deref(), Some("s1"));
+        assert_eq!(state.selected_session.as_ref().unwrap().id, "s1");
+        // Reopening the same session keeps the current tab and selection.
+        state.set_detail_tab(SessionDetailTab::Pages);
+        state.begin_detail("s1");
+        assert_eq!(state.detail_tab, SessionDetailTab::Pages);
+        assert_eq!(state.selected_session_id.as_deref(), Some("s1"));
+    }
+
+    #[test]
+    fn test_approval_dialog_view_details_and_fallbacks() {
+        use crate::model::{AppModel, RequestKind};
+        let mut model = AppModel::default();
+        model.apply_result(
+            RequestKind::KeysList,
+            Ok(json!({"keys": [{"id": "key_7f3a91c2e4b89c2e", "name": "Claude Code", "profile": "工作"}]})),
+        );
+        model.apply_result(
+            RequestKind::SessionsList,
+            Ok(json!({"sessions": [{
+                "id": "sess_8043670578c7c15", "key_id": "key_7f3a91c2e4b89c2e",
+                "profile": "工作", "space_name": "egomcp-sess_8043670578c7c15",
+                "current_url": "https://intranet.example.com/q4/report?token=x",
+                "state": "waiting_user", "ownership": "agentDelegatedToUser"
+            }]})),
+        );
+        model.apply_result(
+            RequestKind::ApprovalsList,
+            Ok(json!({"approvals": [{
+                "id": "appr_1", "session_id": "sess_8043670578c7c15",
+                "key_id": "key_7f3a91c2e4b89c2e", "reason": "登录已完成",
+                "status": "awaiting_user_approval", "expires_at": "2026-12-18T15:02:00Z"
+            }]})),
+        );
+        let now = parse_rfc3339_utc("2026-12-18T15:00:22Z").unwrap();
+        model.sessions.open_approval_dialog("appr_1", now).unwrap();
+        let v = model.approval_dialog_view().expect("view");
+        assert_eq!(v.approval_id, "appr_1");
+        assert_eq!(v.key_display, "Claude Code · key_···9c2e");
+        assert_eq!(v.session_id, "sess_8043670578c7c15");
+        assert_eq!(v.profile, "工作");
+        assert_eq!(v.current_page, "intranet.example.com");
+        assert_eq!(v.space_name, "egomcp-sess_8043670578c7c15");
+        assert_eq!(v.reason, "登录已完成");
+        assert_eq!(v.remaining_seconds, 98);
+        assert!(!v.expired);
+        // Missing Key/session fallbacks.
+        let mut m2 = AppModel::default();
+        m2.apply_result(
+            RequestKind::ApprovalsList,
+            Ok(json!({"approvals": [{"id": "a2", "session_id": "s_missing", "key_id": "key_deadbeef12345678", "status": "awaiting_user_approval", "expires_at": "2026-12-18T15:02:00Z"}]})),
+        );
+        m2.sessions.open_approval_dialog("a2", now).unwrap();
+        let v2 = m2.approval_dialog_view().expect("view2");
+        assert_eq!(v2.key_display, "key_···5678");
+        assert_eq!(v2.profile, "—");
+        assert_eq!(v2.current_page, "—");
+        assert_eq!(v2.space_name, "—");
+        // No dialog -> None.
+        assert!(AppModel::default().approval_dialog_view().is_none());
+    }
+
+    #[test]
+    fn test_approval_dialog_never_auto_decides_and_expiry_blocks() {
+        use crate::model::{AppModel, RequestKind};
+        use crate::theme::{SystemAppearance, ThemePreference, ThemeState};
+        let mut model = AppModel::default();
+        model.apply_result(
+            RequestKind::SessionsList,
+            Ok(json!({"sessions": [{"id": "s1", "state": "waiting_user", "ownership": "agentDelegatedToUser"}]})),
+        );
+        model.apply_result(
+            RequestKind::ApprovalsList,
+            Ok(json!({"approvals": [approval_json("appr_1")]})),
+        );
+        let now = parse_rfc3339_utc("2026-12-18T15:01:00Z").unwrap();
+        model.sessions.open_approval_dialog("appr_1", now).unwrap();
+        // Non-cancellation events never decide or close the dialog.
+        for ev in [
+            Event { v: IPC_VERSION, event: "approval.requested".into(), seq: 1, data: Some(json!({"id": "appr_1"})) },
+            Event { v: IPC_VERSION, event: "approval.decided".into(), seq: 2, data: Some(json!({"id": "appr_1", "status": "approved"})) },
+        ] {
+            model.push_event(&ev);
+        }
+        assert!(model.sessions.dialog.is_some());
+        assert_eq!(model.sessions.approvals[0].status, "awaiting_user_approval");
+        assert_eq!(model.next_request_seq, 0, "no decision request from events");
+        // Switching theme light<->dark keeps the dialog and countdown.
+        let mut theme = ThemeState::new(ThemePreference::Light, SystemAppearance::Light);
+        let before = model.clone();
+        theme.set_preference(ThemePreference::Dark, SystemAppearance::Light);
+        theme.apply_system_appearance(SystemAppearance::Dark);
+        assert_eq!(model, before);
+        assert_eq!(model.sessions.dialog.as_ref().unwrap().remaining_seconds, 60);
+        // Expiry disables submission under both themes.
+        model.sessions.tick_approval(now + 120);
+        assert!(model.sessions.dialog.as_ref().unwrap().expired);
+        for theme_mode in [ThemePreference::Light, ThemePreference::Dark] {
+            theme.set_preference(theme_mode, SystemAppearance::Light);
+            assert!(model.approval_decision_request(true).is_err());
+            assert!(model.approval_decision_request(false).is_err());
+            assert_eq!(model.next_request_seq, 0);
+        }
+        assert_eq!(model.sessions.approvals[0].status, "awaiting_user_approval");
+    }
+
+    #[test]
+    fn test_remote_close_and_key_revoke_cancel_dialog_and_clear_waiting() {
+        use crate::model::{AppModel, RequestKind};
+        use crate::theme::{SystemAppearance, ThemePreference, ThemeState};
+        for pref in [ThemePreference::Light, ThemePreference::Dark] {
+            let mut theme = ThemeState::new(pref, SystemAppearance::Light);
+            if pref == ThemePreference::Dark {
+                theme.apply_system_appearance(SystemAppearance::Dark);
+            }
+            // --- Remote close: approval.updated(canceled) + session.updated(closed).
+            let mut model = AppModel::default();
+            model.apply_result(
+                RequestKind::SessionsList,
+                Ok(json!({"sessions": [
+                    {"id": "s1", "state": "waiting_user", "ownership": "agentDelegatedToUser"},
+                    {"id": "s2", "state": "active", "ownership": "agent"}
+                ]})),
+            );
+            model.apply_result(
+                RequestKind::ApprovalsList,
+                Ok(json!({"approvals": [approval_json("appr_1")]})),
+            );
+            let now = parse_rfc3339_utc("2026-12-18T15:01:00Z").unwrap();
+            model.sessions.open_approval_dialog("appr_1", now).unwrap();
+            assert!(model.sessions.dialog.is_some());
+            let before_seq = model.next_request_seq;
+            let ev1 = Event { v: IPC_VERSION, event: "approval.updated".into(), seq: 1,
+                data: Some(json!({"id": "appr_1", "session_id": "s1", "status": "canceled"})) };
+            model.push_event(&ev1);
+            // Dialog closes immediately on cancel, even before session.updated.
+            assert!(model.sessions.dialog.is_none(), "dialog must auto-close on cancel ({pref:?})");
+            assert!(model.sessions.pending_approvals().is_empty());
+            let ev2 = Event { v: IPC_VERSION, event: "session.updated".into(), seq: 2,
+                data: Some(json!({"id": "s1", "state": "closed", "ownership": "agentDelegatedToUser", "fresh_read_required": false})) };
+            model.push_event(&ev2);
+            let s1 = model.sessions.sessions.iter().find(|s| s.id == "s1").unwrap();
+            assert_eq!(s1.state, "closed");
+            assert!(!s1.is_waiting_user());
+            assert_eq!(s1.waiting_indicator(), None);
+            assert_eq!(s1.waiting_detail_notice(), None);
+            assert_eq!(model.next_request_seq, before_seq, "events never send approvals.decide");
+            assert_eq!(model.sessions.approvals[0].status, "canceled");
+
+            // --- Key revoke: approval canceled + session revoked for waiting session.
+            let mut m2 = AppModel::default();
+            m2.apply_result(
+                RequestKind::SessionsList,
+                Ok(json!({"sessions": [{"id": "s3", "state": "waiting_user", "ownership": "agentDelegatedToUser"}]})),
+            );
+            m2.apply_result(
+                RequestKind::ApprovalsList,
+                Ok(json!({"approvals": [{"id": "appr_3", "session_id": "s3", "key_id": "k1", "reason": "r", "status": "awaiting_user_approval", "expires_at": "2026-12-18T15:02:00Z"}]})),
+            );
+            m2.sessions.open_approval_dialog("appr_3", now).unwrap();
+            m2.push_event(&Event { v: IPC_VERSION, event: "approval.updated".into(), seq: 1,
+                data: Some(json!({"id": "appr_3", "session_id": "s3", "status": "canceled"})) });
+            assert!(m2.sessions.dialog.is_none());
+            m2.push_event(&Event { v: IPC_VERSION, event: "session.updated".into(), seq: 2,
+                data: Some(json!({"id": "s3", "state": "revoked", "ownership": "agentDelegatedToUser"})) });
+            let s3 = m2.sessions.sessions.iter().find(|s| s.id == "s3").unwrap();
+            assert_eq!(s3.state, "revoked");
+            assert!(!s3.is_waiting_user());
+            assert_eq!(s3.waiting_indicator(), None);
+            assert!(m2.sessions.pending_approvals().is_empty());
+
+            // --- Background refresh path (no events): list/approvals prune dialog.
+            let mut m3 = AppModel::default();
+            m3.apply_result(
+                RequestKind::SessionsList,
+                Ok(json!({"sessions": [{"id": "s4", "state": "waiting_user", "ownership": "agentDelegatedToUser"}]})),
+            );
+            m3.apply_result(
+                RequestKind::ApprovalsList,
+                Ok(json!({"approvals": [{"id": "appr_4", "session_id": "s4", "status": "awaiting_user_approval", "expires_at": "2026-12-18T15:02:00Z"}]})),
+            );
+            m3.sessions.open_approval_dialog("appr_4", now).unwrap();
+            m3.apply_result(
+                RequestKind::SessionsList,
+                Ok(json!({"sessions": [{"id": "s4", "state": "closed", "ownership": "agentDelegatedToUser"}]})),
+            );
+            assert!(m3.sessions.dialog.is_none(), "closed session prunes dialog");
+            assert_eq!(m3.sessions.sessions[0].waiting_indicator(), None);
+        }
     }
 
 }

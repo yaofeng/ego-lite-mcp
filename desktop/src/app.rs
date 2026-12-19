@@ -16,14 +16,15 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use gpui::{
     App, Bounds, ClipboardItem, Context, Entity, FocusHandle, Global, KeyDownEvent, QuitMode,
-    Render, TitlebarOptions, Window, WindowBounds, WindowHandle, WindowOptions, div, prelude::*,
-    px, rgb, size,
+    Render, Subscription, TitlebarOptions, Window, WindowAppearance, WindowBounds, WindowHandle,
+    WindowId, WindowOptions, div, prelude::*, px, rgb, size,
 };
 use gpui_platform::application;
 use serde_json::json;
@@ -36,9 +37,10 @@ use crate::ipc::Event;
 use crate::model::{AdvancedCap, AppModel, RequestSpec, TextFieldId, Workspace};
 use crate::sidecar::{Sidecar, SidecarConfig, SidecarError, SidecarState};
 use crate::sidecar_slot::SidecarSlot;
-use crate::theme;
+use crate::theme::{self, SystemAppearance, Theme, ThemeMode, ThemePreference, ThemeState};
 use crate::tray_protocol::{MENU_ID_QUIT, MENU_ID_SHOW, TrayCommand, parse_menu_id};
 use crate::ui_model::WindowLifecycle;
+use crate::ui_prefs::{self, UiPrefs};
 use crate::views;
 
 const STATUS_REFRESH_INTERVAL: Duration = Duration::from_millis(1500);
@@ -106,10 +108,32 @@ pub(crate) struct AppView {
     pub(crate) slot: Arc<SidecarSlot>,
     pub(crate) focused_field: Option<TextFieldId>,
     field_focus: HashMap<TextFieldId, FocusHandle>,
+    theme_state: ThemeState,
+    appearance_sub: Option<Subscription>,
+    appearance_window: Option<WindowId>,
+    prefs_path: PathBuf,
+}
+
+fn map_gpui_appearance(appearance: WindowAppearance) -> SystemAppearance {
+    match appearance {
+        WindowAppearance::Light => SystemAppearance::Light,
+        WindowAppearance::VibrantLight => SystemAppearance::VibrantLight,
+        WindowAppearance::Dark => SystemAppearance::Dark,
+        WindowAppearance::VibrantDark => SystemAppearance::VibrantDark,
+    }
+}
+
+fn appearance_for_mode(mode: ThemeMode) -> SystemAppearance {
+    match mode {
+        ThemeMode::Light => SystemAppearance::Light,
+        ThemeMode::Dark => SystemAppearance::Dark,
+    }
 }
 
 impl AppView {
-    fn new(cx: &mut Context<Self>, model: SharedAppModel, slot: Arc<SidecarSlot>) -> Self {
+    pub(crate) fn new(cx: &mut Context<Self>, model: SharedAppModel, slot: Arc<SidecarSlot>) -> Self {
+        let prefs_path = ui_prefs::default_path();
+        let prefs = UiPrefs::load(&prefs_path);
         let mut field_focus = HashMap::new();
         for id in TEXT_FIELDS {
             field_focus.insert(id, cx.focus_handle());
@@ -119,6 +143,111 @@ impl AppView {
             slot,
             focused_field: None,
             field_focus,
+            theme_state: ThemeState::new(prefs.theme, SystemAppearance::Light),
+            appearance_sub: None,
+            appearance_window: None,
+            prefs_path,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn theme(&self) -> &Theme {
+        &self.theme_state.theme
+    }
+
+    pub(crate) fn theme_preference(&self) -> ThemePreference {
+        self.theme_state.preference
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn theme_mode(&self) -> ThemeMode {
+        self.theme_state.mode()
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn system_mode(&self) -> ThemeMode {
+        self.theme_state.system_mode
+    }
+
+    /// System appearance callback path: updates only theme fields and never
+    /// touches `AppModel` (drafts/filters/selections/dialog/countdown stay).
+    pub(crate) fn apply_system_appearance(
+        &mut self,
+        appearance: SystemAppearance,
+        cx: &mut Context<Self>,
+    ) {
+        if self.theme_state.apply_system_appearance(appearance) {
+            cx.notify();
+        }
+    }
+
+    /// Test/acceptance hook mirroring the platform appearance observer.
+    #[allow(dead_code)]
+    pub(crate) fn simulate_system_appearance(
+        &mut self,
+        appearance: SystemAppearance,
+        cx: &mut Context<Self>,
+    ) {
+        self.apply_system_appearance(appearance, cx);
+    }
+
+    /// Change the persisted preference (跟随系统 / 浅色 / 深色). Forced themes
+    /// on macOS also sync the native titlebar via `set_window_appearance`;
+    /// Windows only updates content colors (GPUI's Windows override is a
+    /// no-op, documented in docs/desktop-theme.md).
+    pub(crate) fn set_theme_preference(
+        &mut self,
+        cx: &mut Context<Self>,
+        preference: ThemePreference,
+    ) {
+        // macOS: sync the native titlebar first. Clearing the override
+        // (System) must happen before reading the platform appearance back.
+        #[cfg(target_os = "macos")]
+        let forced_appearance = match preference {
+            ThemePreference::System => None,
+            ThemePreference::Light => Some(WindowAppearance::Light),
+            ThemePreference::Dark => Some(WindowAppearance::Dark),
+        };
+        #[cfg(target_os = "macos")]
+        cx.set_window_appearance(forced_appearance);
+
+        let appearance = if preference == ThemePreference::System {
+            map_gpui_appearance(cx.window_appearance())
+        } else {
+            // While a forced preference is active the platform value may
+            // report the forced appearance; keep the tracked system mode.
+            appearance_for_mode(self.theme_state.system_mode)
+        };
+        let changed = self.theme_state.set_preference(preference, appearance);
+        let prefs = UiPrefs { theme: preference };
+        if let Err(err) = prefs.save(&self.prefs_path) {
+            eprintln!("ego-lite-mcp-desktop: save UI preference failed: {err}");
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
+    fn ensure_appearance_observer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let window_id = window.window_handle().window_id();
+        if self.appearance_window == Some(window_id) {
+            return;
+        }
+        self.appearance_window = Some(window_id);
+        let appearance = map_gpui_appearance(window.appearance());
+        self.theme_state.apply_system_appearance(appearance);
+        self.appearance_sub = Some(cx.observe_window_appearance(window, |view, window, cx| {
+            let appearance = map_gpui_appearance(window.appearance());
+            view.apply_system_appearance(appearance, cx);
+        }));
+        #[cfg(target_os = "macos")]
+        {
+            let forced = match self.theme_state.preference {
+                ThemePreference::System => None,
+                ThemePreference::Light => Some(WindowAppearance::Light),
+                ThemePreference::Dark => Some(WindowAppearance::Dark),
+            };
+            cx.set_window_appearance(forced);
         }
     }
 
@@ -445,14 +574,55 @@ impl AppView {
         );
     }
 
+    #[allow(dead_code)]
     pub(crate) fn session_open(&mut self, cx: &mut Context<Self>, id: &str) {
-        self.send_specs(
-            cx,
-            vec![
-                AppModel::session_detail_request(id),
-                AppModel::session_audit_request(id).background(),
-            ],
-        );
+        self.open_session(cx, id);
+    }
+
+    /// Open the session detail sub-page (from overview, history or approval
+    /// list): switches to the History workspace and loads detail + audit rows.
+    pub(crate) fn open_session(&mut self, cx: &mut Context<Self>, id: &str) {
+        let specs = {
+            let mut m = self.model.borrow_mut();
+            m.select_workspace(Workspace::History);
+            m.session_open_requests(id)
+        };
+        self.send_specs(cx, specs);
+        cx.notify();
+    }
+
+    pub(crate) fn close_session_detail(&mut self, cx: &mut Context<Self>) {
+        self.model.borrow_mut().close_session_detail();
+        cx.notify();
+    }
+
+    pub(crate) fn set_detail_tab(
+        &mut self,
+        cx: &mut Context<Self>,
+        tab: crate::model::SessionDetailTab,
+    ) {
+        self.model.borrow_mut().set_detail_tab(tab);
+        cx.notify();
+    }
+
+    pub(crate) fn refresh_session_detail(&mut self, cx: &mut Context<Self>) {
+        let id = self.model.borrow().sessions.selected_session_id.clone();
+        if let Some(id) = id {
+            let specs = self.model.borrow_mut().session_open_requests(&id);
+            self.send_specs(cx, specs);
+            cx.notify();
+        }
+    }
+
+    /// Jump to the history workspace with a specific audit row selected.
+    pub(crate) fn view_history_audit(&mut self, cx: &mut Context<Self>, id: &str) {
+        {
+            let mut m = self.model.borrow_mut();
+            m.select_workspace(Workspace::History);
+            m.sessions.close_detail();
+            m.audit.select(id);
+        }
+        cx.notify();
     }
 
     pub(crate) fn session_cancel(&mut self, cx: &mut Context<Self>, id: &str) {
@@ -489,7 +659,7 @@ impl AppView {
 
     // ---- sidecar lifecycle --------------------------------------------------
 
-    fn attach_events(&self, cx: &mut Context<Self>, sidecar: Arc<Sidecar>) {
+    pub(crate) fn attach_events(&self, cx: &mut Context<Self>, sidecar: Arc<Sidecar>) {
         let Some(event_rx) = sidecar.take_events() else {
             return;
         };
@@ -550,127 +720,68 @@ impl AppView {
 }
 
 impl Render for AppView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.ensure_appearance_observer(window, cx);
         let model = self.snapshot();
-        let mut root = div()
-            .id("app-root")
-            .size_full()
-            .flex()
-            .flex_col()
-            .bg(rgb(theme::BG))
-            .text_color(rgb(theme::TEXT))
-            .text_sm();
-
+        let theme = self.theme_state.theme.clone();
         let stopped = !model.sidecar_running && model.sidecar_line.contains("已停止");
-        root = root.child(
-            div()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .p_3()
-                .bg(rgb(theme::SURFACE))
-                .border_1()
-                .border_color(rgb(theme::BORDER))
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .text_xl()
-                                .font_weight(gpui::FontWeight::BOLD)
-                                .child("EgoLite MCP 管理端"),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .gap_2()
-                                .child(
-                                    views::secondary_button("hdr-copy-url", "复制 URL").on_click(
-                                        cx.listener(|view, _, _, cx| view.copy_url(cx)),
-                                    ),
-                                )
-                                .child(
-                                    views::button("hdr-refresh", "全部刷新").on_click(
-                                        cx.listener(|view, _, _, cx| view.refresh_all(cx)),
-                                    ),
-                                )
-                                .when(stopped, |el| {
-                                    el.child(
-                                        views::secondary_button("hdr-restart", "重新启动服务")
-                                            .on_click(cx.listener(|view, _, _, cx| {
-                                                view.restart_sidecar(cx)
-                                            })),
-                                    )
-                                }),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap_3()
-                        .child(
-                            div()
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .child(model.sidecar_line.clone()),
-                        )
-                        .child(
-                            div()
-                                .text_color(rgb(theme::MUTED))
-                                .child(model.status_line.clone()),
-                        )
-                        .child(
-                            div()
-                                .text_color(rgb(theme::MUTED))
-                                .child(model.tray_line.clone()),
-                        ),
-                ),
-        );
 
-        let mut tabs = div().flex().flex_row().gap_2().px_3().pt_2();
-        for ws in Workspace::ALL {
-            let selected = model.workspace == ws;
-            tabs = tabs.child(views::selectable_chip(
-                views::named_id("workspace", ws.label()),
-                ws.label(),
-                selected,
-                cx.listener(move |view, _, _, cx| view.select_workspace(cx, ws)),
-            ));
-        }
-        root = root.child(tabs);
-
-        let mut banners = div().flex().flex_col().gap_2().px_3().pt_2();
+        let mut banners = div().flex().flex_col().gap(px(8.0)).px(px(22.0)).pt(px(10.0));
         if let Some(action) = &model.last_action {
             if model.last_error.is_some() {
-                banners = banners.child(views::error_box(&format!("执行结果：{action}")));
+                banners = banners.child(views::error_box(&format!("执行结果：{action}"), &theme));
             } else {
-                banners = banners.child(views::ok_box(&format!("执行结果：{action}")));
+                banners = banners.child(views::ok_box(&format!("执行结果：{action}"), &theme));
             }
         } else if let Some(err) = &model.last_error {
-            banners = banners.child(views::error_box(err));
+            banners = banners.child(views::error_box(err, &theme));
         }
         if let Some(notice) = &model.clipboard_notice {
-            banners = banners.child(views::info_box(notice));
+            banners = banners.child(views::info_box(notice, &theme));
         }
-        if model.sessions.dialog.is_some() {
-            banners = banners.child(views::approval::render_dialog(self, &model, cx));
-        }
-        root = root.child(banners);
 
-        root = root.child(
-            div()
-                .id("workspace-scroll")
-                .flex_1()
-                .overflow_y_scroll()
-                .p_3()
-                .child(views::render_workspace(self, &model, cx)),
-        );
-        root
+        let content_area = div()
+            .flex_1()
+            .min_w(px(0.0))
+            .h_full()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .child(views::shell::page_header(self, &model, &theme, cx))
+            .child(banners)
+            .child(
+                div()
+                    .id("workspace-scroll")
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .overflow_y_scroll()
+                    .px(px(22.0))
+                    .py(px(18.0))
+                    .child(views::render_workspace(self, &model, &theme, cx)),
+            );
+
+        let modal = if model.sessions.dialog.is_some() {
+            Some(
+                views::approval::render_dialog(self, &model, &theme, cx).into_any_element(),
+            )
+        } else {
+            None
+        };
+
+        div()
+            .id("app-root")
+            .relative()
+            .size_full()
+            .flex()
+            .flex_row()
+            .bg(rgb(theme.bg))
+            .text_color(rgb(theme.text))
+            .font_family(theme::ui_font_family())
+            .text_size(px(12.0))
+            .child(views::shell::sidebar(self, &model, &theme, cx))
+            .child(content_area)
+            .when_some(modal, |el, modal| el.child(modal))
+            .when(stopped, |el| el)
     }
 }
 
@@ -779,7 +890,7 @@ fn unix_now() -> i64 {
         .unwrap_or(0)
 }
 
-fn build_tray(command_tx: async_channel::Sender<TrayCommand>) -> Result<TrayIcon, String> {
+pub(crate) fn build_tray(command_tx: async_channel::Sender<TrayCommand>) -> Result<TrayIcon, String> {
     let handler = Arc::new(move |event: MenuEvent| {
         if let Some(command) = parse_menu_id(&event.id.0) {
             let _ = command_tx.try_send(command);
@@ -831,7 +942,7 @@ fn build_tray_icon() -> Result<tray_icon::Icon, String> {
     tray_icon::Icon::from_rgba(rgba, SIZE, SIZE).map_err(|e| format!("icon: {e:?}"))
 }
 
-fn wire_status_loop(
+pub(crate) fn wire_status_loop(
     cx: &mut App,
     slot: Arc<SidecarSlot>,
     model: SharedAppModel,
@@ -853,6 +964,7 @@ fn wire_status_loop(
             };
             let state_after = sidecar.state();
             let now = unix_now();
+            let now_ms = now.saturating_mul(1000);
             async_cx.update(|cx| {
                 let _ = view.update(cx, |view, cx| {
                     let specs = {
@@ -862,7 +974,8 @@ fn wire_status_loop(
                         if need_initial {
                             Some(m.initial_refresh_requests())
                         } else {
-                            None
+                            let poll = m.overview_poll_requests(now_ms);
+                            if poll.is_empty() { None } else { Some(poll) }
                         }
                     };
                     if let Some(specs) = specs {
@@ -896,10 +1009,11 @@ fn show_window(cx: &mut App) {
 
     let view = cx.global::<AppState>().view.clone();
     cx.global_mut::<WindowRegistry>().lifecycle.on_window_opened();
-    let bounds = Bounds::centered(None, size(px(1180.0), px(820.0)), cx);
+    let bounds = Bounds::centered(None, size(px(1280.0), px(800.0)), cx);
     let opening = cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_min_size: Some(size(px(1100.0), px(720.0))),
             titlebar: Some(TitlebarOptions {
                 title: Some("EgoLite MCP".into()),
                 ..Default::default()

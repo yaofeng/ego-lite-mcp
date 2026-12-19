@@ -7,11 +7,11 @@ Real components:
   - real ego-browser 0.6.5.30 (only own egomcp-sess_* Spaces + loopback pages)
   - real Claude Code CLI in isolated CLAUDE_CONFIG_DIR, no ANTHROPIC_API_KEY override
   - OpenSSL throwaway test CA + loopback TLS reverse proxy (https://localhost:<port>/mcp)
-  - offscreen GPUI acceptance harness (real desktop UI) for explicit green approve click
+  - offscreen GPUI acceptance harness (real desktop UI) for explicit amber approval button click
 
 Flow: Part 1 Claude Code via HTTPS: session_create -> navigate -> snapshot -> click ->
 wait_for -> fill -> submit click -> extract -> screenshot -> handoff -> blocked navigate
--> resume_request. Then GPUI History approval dialog, explicit approve click (not IPC),
+-> resume_request. Then GPUI History approval modal (620px centered), explicit "授权并继续" click (not IPC),
 verify state/audit session.resumed actor=local_user. Then Part 2 Claude Code via HTTPS:
 fresh snapshot -> click -> extract -> session_close. Also quick negative auth/proxy checks.
 """
@@ -83,7 +83,13 @@ EGO_BROWSER = first_executable(ARGS.ego_browser, shutil.which("ego-browser"), "~
 CLAUDE_BIN = first_executable(ARGS.claude_bin, shutil.which("claude"), "~/.local/bin/claude")
 EXPECTED = {"version": ARGS.expect_version, "commit": ARGS.expect_commit, "arch": ARGS.expect_arch}
 HARNESS_BIN = Path(os.path.expanduser(ARGS.harness_bin)) if ARGS.harness_bin else None
-GUI_TOOLS = Path(os.path.expanduser(ARGS.gui_tools)) if ARGS.gui_tools else None
+if ARGS.gui_tools:
+    GUI_TOOLS = Path(os.path.expanduser(ARGS.gui_tools))
+elif (HERE / "g2lib.py").is_file():
+    # Portable copy bundled with scripts/client-smoke.
+    GUI_TOOLS = HERE
+else:
+    GUI_TOOLS = None
 g2lib = None
 if GUI_TOOLS is not None and (GUI_TOOLS / "g2lib.py").is_file():
     sys.path.insert(0, str(GUI_TOOLS))
@@ -104,7 +110,9 @@ AUDIT_PATH = OUT / "results" / "audit_claude.json"
 LOG_PATH = OUT / "logs" / "claude_https_gpui.log"
 TTL = 45
 ACCENT = 0x2563eb
-SUCCESS = 0x16a34a
+# Scheme-1 approval primary button colors (light / dark tokens).
+APPROVAL_PRIMARY_LIGHT = 0xb45309
+APPROVAL_PRIMARY_DARK = 0xd88a2d
 
 RESULTS = {
     "suite": "t23_claude_https_gpui",
@@ -193,13 +201,24 @@ def pending_ids(st):
 
 def scroll_top(h):
     for _ in range(5):
-        h.scroll(590, 500, 2000)
+        h.scroll(740, 420, 2000)
+    h.pump(120, 0)
+
+
+def scroll_down_page(h):
+    h.scroll(740, 420, -320)
     h.pump(120, 0)
 
 
 def open_history(h):
-    h.click(323, 111)
-    h.pump(150, 0)
+    # Prefer the driver's workspace navigation command; fall back to clicking
+    # the 208px sidebar nav item (活动历史与会话).
+    try:
+        h.cmd("nav history")
+        h.pump(150, 0)
+    except Exception:
+        h.click(104, 300)
+        h.pump(150, 0)
     ok, ms, st = wait_state(h, lambda s: s.get("workspace") == "History", 2.0)
     return ok, st
 
@@ -210,32 +229,72 @@ def locate(h, rgb, name, **kw):
     return gui_vision.locate(h, png, bmp, rgb, **kw)
 
 
+def approval_primary_colors(state):
+    mode = ((state or {}).get("theme") or {}).get("mode", "light")
+    if mode == "dark":
+        return [APPROVAL_PRIMARY_DARK, APPROVAL_PRIMARY_LIGHT]
+    return [APPROVAL_PRIMARY_LIGHT, APPROVAL_PRIMARY_DARK]
+
+
+def find_approval_button(h, state, name, predicate):
+    """Scan the 640x400 downscaled 2x screenshot for a solid approval-primary
+    button component matching `predicate` (coords in downscaled pixels).
+    Returns (logical_xy, comp, all_components) or (None, None, comps)."""
+    png = str(GUI_BASE / "scan" / (name + ".png"))
+    bmp = str(GUI_BASE / "scan" / (name + ".bmp"))
+    h.shot(png)
+    gui_vision.png_to_bmp(png, bmp)
+    b = gui_vision.Bmp(bmp)
+    all_comps = []
+    for color in approval_primary_colors(state):
+        comps = b.components(color, tol=14, min_run=12, min_height=5)
+        all_comps.extend(comps)
+        for c in sorted(comps, key=lambda x: (x["y0"], x["x0"])):
+            if predicate(c):
+                lx = (c["x0"] + c["x1"]) / 2.0 * 2.0
+                ly = (c["y0"] + c["y1"]) / 2.0 * 2.0
+                return (lx, ly), c, all_comps
+    return None, None, all_comps
+
+
 def open_pending_dialog(h, aid):
-    ok, _ = open_history(h)
+    ok, st = open_history(h)
     if not ok:
-        raise RuntimeError("History tab not active")
+        raise RuntimeError("History workspace not active")
     scroll_top(h)
     trace = []
-    for step in range(10):
-        xy, c, comps, b = locate(h, ACCENT, "open_%d" % step, tol=12, min_run=300, min_height=8, scale=2.0)
+    for step in range(14):
+        st = h.state()
+        xy, c, comps = find_approval_button(
+            h, st, "open_%d" % step,
+            lambda c: 22 <= c["w"] <= 180 and 7 <= c["h"] <= 44,
+        )
         trace.append({"step": step, "xy": xy, "comp": c, "count": len(comps)})
         if xy:
             h.click(xy[0], xy[1])
-            h.pump(120, 0)
+            h.pump(140, 0)
             ok, ms, st = wait_state(h, lambda s: (s["sessions"].get("dialog") or {}).get("approval_id") == aid, 2.5)
             if ok:
                 return True, st, trace
-        h.scroll(590, 500, -250)
-        h.pump(120, 0)
+        scroll_down_page(h)
     return False, h.state(), trace
 
 
-def click_dialog_color(h, rgb, tag, y_limit=230):
-    scroll_top(h)
-    xy, c, comps, b = locate(h, rgb, "dlg_" + tag, tol=10, min_run=25, min_height=3, y0=0, y1=y_limit, scale=2.0, pick="first")
-    info = {"xy": xy, "comp": c, "comps": comps[:6]}
+def click_dialog_approve(h, state):
+    """Click the modal's "授权并继续" button (approval_primary light/dark)."""
+    xy, c, comps = find_approval_button(
+        h, state, "dlg_approve",
+        lambda c: c["x0"] >= 330 and c["y0"] >= 200 and 22 <= c["w"] <= 160 and 8 <= c["h"] <= 40,
+    )
     if not xy:
-        raise RuntimeError("dialog color button not found: %s %s" % (tag, info))
+        # Wider fallback: rightmost approval-primary component in the lower half.
+        cands = [c for c in comps if c["x0"] >= 250 and c["y0"] >= 150 and c["w"] <= 200 and c["h"] <= 48]
+        if cands:
+            c = sorted(cands, key=lambda x: (x["x1"], x["y0"]))[-1]
+            xy = ((c["x0"] + c["x1"]) / 2.0 * 2.0, (c["y0"] + c["y1"]) / 2.0 * 2.0)
+    info = {"xy": xy, "comp": c, "comps": comps[:8]}
+    if not xy:
+        raise RuntimeError("approval modal approve button not found: %s" % info)
     h.click(xy[0], xy[1])
     h.pump(100, 0)
     return info
@@ -635,7 +694,7 @@ def main():
               bool(caddr) and all(a.startswith("127.0.0.1:") or a.startswith("[::1]:") for a in caddr),
               {"remote_addrs": caddr})
 
-        # GPUI explicit approval: pending -> History dialog -> green approve button
+        # GPUI explicit approval: pending -> History modal -> amber "授权并继续" button
         ok, ms, st = wait_state(h, lambda s: aid in pending_ids(s) and sess(s, sid) is not None and
                                 sess(s, sid).get("state") == "waiting_user", timeout=8.0)
         RESULTS["claude"]["gui_pending"] = {
@@ -649,12 +708,14 @@ def main():
         h.shot(str(SHOTS / "t23-gui-02-approval-pending.png"))
         ok_dlg, st, trace = open_pending_dialog(h, aid)
         dlg = st["sessions"].get("dialog") or {}
-        RESULTS["claude"]["gui_dialog"] = {"ok": ok_dlg, "dialog": scrub(dlg), "steps": scrub(trace)}
+        RESULTS["claude"]["gui_dialog"] = {"ok": ok_dlg, "dialog": scrub(dlg), "steps": scrub(trace),
+                                           "theme": scrub(st.get("theme"))}
         check("gui.approval_dialog_open_explicit",
               ok_dlg and dlg.get("approval_id") == aid and dlg.get("expired") is False and
+              dlg.get("can_submit") is True and
               0 < dlg.get("remaining_seconds", 0) <= TTL, RESULTS["claude"]["gui_dialog"])
         h.shot(str(SHOTS / "t23-gui-03-approval-dialog.png"))
-        info = click_dialog_color(h, SUCCESS, "approve")
+        info = click_dialog_approve(h, st)
         ok_apr, ms_apr, st = wait_state(h, lambda s: (s["sessions"].get("dialog") is None and
                                       (appr(s, aid) or {}).get("status") == "approved" and
                                       (sess(s, sid) or {}).get("state") == "active" and

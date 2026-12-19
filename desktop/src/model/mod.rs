@@ -2,7 +2,9 @@
 
 pub mod app;
 pub mod audit;
+pub mod fixture;
 pub mod keys;
+pub mod overview;
 pub mod sessions;
 pub mod settings;
 
@@ -18,9 +20,15 @@ pub use keys::{
     ADVANCED_CAPS, AdvancedCap, AdvancedCapInfo, AdvancedCaps, KeyEditState, KeyRecord, KeyWizard,
     KeysState, OneTimeSecret, ProfileInfo,
 };
+pub use overview::{
+    ApprovalCardView, ClientCount, OverviewMetrics, SessionRowView, StatusTone,
+    approval_cards, client_counts, compute_metrics_from_stats, format_local_hms,
+    local_day_bounds_ms, local_utc_offset_seconds, metrics as overview_metrics,
+    recent_rows, session_display_title, session_rows, short_token, url_host,
+};
 pub use sessions::{
-    ApprovalDialog, ApprovalRecord, SessionRecord, SessionsState, WAITING_DETAIL_NOTICE,
-    WAITING_HIGHLIGHT_LABEL, parse_rfc3339_utc,
+    ApprovalDialog, ApprovalDialogView, ApprovalRecord, SessionDetailTab, SessionRecord,
+    SessionsState, WAITING_DETAIL_NOTICE, WAITING_HIGHLIGHT_LABEL, parse_rfc3339_utc,
 };
 pub use settings::{
     NETWORK_MODES, NetworkRisk, RiskLevel, Settings, SettingsForm, SettingsState,

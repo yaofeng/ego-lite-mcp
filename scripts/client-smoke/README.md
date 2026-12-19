@@ -10,7 +10,8 @@
 | `common.py` | `t23_common.py` | 临时 sidecar IPC、MCP 客户端、回环测试页、OpenSSL 临时 CA/证书、TLS 回环反向代理、脱敏 |
 | `codex_appserver.py` | `t23_codex_appserver.py` | Codex 自带 app-server：真实 `codex mcp add`、`mcpServerStatus/list`、`mcpServer/tool/call` 全流程；客户端直连与模型驱动分开记录 |
 | `claude_https_gpui.py` | `t23_claude_https_gpui.py` | Claude Code 经回环 HTTPS 反向代理全流程 + 离屏 GPUI 显式审批恢复 + 负面鉴权/代理检查 |
-| `gui_vision.py` | `gui_vision.py` | 离屏 GPUI 2x 截图像素扫描（定位审批对话框按钮，macOS `sips`） |
+| `gui_vision.py` | `gui_vision.py` | 离屏 GPUI 2x 截图像素扫描（1280×800@2x → 640×400，定位审批模态按钮，macOS `sips`） |
+| `g2lib.py` | T25 附件 `gui-tools/g2lib.py` | 便携离屏驱动 JSONL 客户端（去掉硬编码工作区路径） |
 
 ## 前置条件
 
@@ -18,9 +19,10 @@
 2. 本机真实 `ego-browser`（默认在 `PATH` 查找，再尝试 `~/.local/bin/ego-browser`；可用 `--ego-browser` / `EGO_BROWSER` 覆盖）。
 3. Claude Code CLI：默认在 `PATH` 查找，再尝试 `~/.local/bin/claude`；可用 `--claude-bin` / `CLAUDE_BIN` 覆盖。脚本使用隔离 `CLAUDE_CONFIG_DIR`，不修改用户 `~/.claude.json`，不设置 `ANTHROPIC_API_KEY`。
 4. Codex 自带二进制：默认在 `PATH` 查找，再尝试 `~/.codex/plugins/.plugin-appserver/codex`；可用 `--codex-bin` / `CODEX_BIN` 覆盖。脚本使用隔离 `CODEX_HOME`，不读取用户 OpenAI 登录态。
-5. `claude_https_gpui.py` 的 GPUI 显式审批段需要离屏 GPUI 验收 harness（与 G2 验收相同的外部构建产物）：
-   - `--harness-bin` / `CLIENT_SMOKE_HARNESS_BIN`：harness 可执行文件路径；
-   - `--gui-tools` / `CLIENT_SMOKE_GUI_TOOLS`：包含 `g2lib.py` 的目录。
+5. `claude_https_gpui.py` 的 GPUI 显式审批段需要离屏 GPUI 验收驱动（源码已在本仓库，见 `scripts/offscreen-driver/README.md`）：
+   - 构建：`cargo build --manifest-path desktop/Cargo.toml --bin acceptance --features acceptance --offline`；
+   - `--harness-bin` / `CLIENT_SMOKE_HARNESS_BIN`：`desktop/target/debug/acceptance`；
+   - `--gui-tools` / `CLIENT_SMOKE_GUI_TOOLS`：包含 `g2lib.py` 的目录（默认使用本目录 `scripts/client-smoke`，已内置便携 `g2lib.py`）。
    缺少 harness 时脚本在预检阶段以退出码 2 停止，并提示所需参数；不会静默改用 IPC 自动批准。
 6. 系统工具：`python3`、`openssl`、`curl`、macOS `sips`（仅 GPUI 截图扫描使用）。
 
@@ -55,7 +57,7 @@ python3 scripts/client-smoke/claude_https_gpui.py \
 - **Claude Code + HTTPS 回环代理 + GPUI 显式审批（32 项）**
   - 配置：`claude mcp add --scope user --transport http egolite https://localhost:<port>/mcp --header "Authorization: Bearer <redacted>"`，写入隔离 `CLAUDE_CONFIG_DIR/.claude.json`。
   - CA 信任：不注入测试 CA 时 `claude mcp list` 失败（`UNABLE_TO_VERIFY_LEAF_SIGNATURE`）；设置 `NODE_EXTRA_CA_CERTS=<临时 CA 证书>` 后 `✔ Connected`。
-  - 完整流程：两次 `claude -p --output-format stream-json --verbose` 调用间，由离屏 GPUI 验收 harness 在 History 页打开显式确认框并点击绿色“授权恢复（approve）”，而非 IPC 自动批准；核对 `session.resumed` 审计 `actor=local_user` + `approval_id` 与 `fresh_read_required=true`。
+  - 完整流程：两次 `claude -p --output-format stream-json --verbose` 调用间，由离屏 GPUI 验收驱动在 History 页打开 620px 居中授权模态框并点击 `approval_primary`（浅色 `#b45309` / 深色 `#d88a2d`）“授权并继续”，而非 IPC 自动批准；核对 `session.resumed` 审计 `actor=local_user` + `approval_id` 与 `fresh_read_required=true`。`gui_vision.py` 按 1280×800@2x → 640×400 缩放定位。
   - 审计：`protocol_version=2026-07-28`、`transport_mode=stateless`、`remote_addr` 回环；负面覆盖错误 Key 401、禁用 Key 403、坏 Host/Origin 403、暂停 403/恢复 200、服务停止后直连拒绝/代理 502。
 - 所有结果 JSON 在落盘前经 `common.sanitize_obj` 脱敏：`egomcp_*` token、`Authorization` 头、用户主目录（`/Users/*`、`/home/*`、`C:\Users\*`）、邮箱、`.local` 主机名、临时/输出/仓库路径均替换为占位符；结果中不写原始 token。
 

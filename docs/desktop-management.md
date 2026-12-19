@@ -148,3 +148,8 @@ EGOMCP_EGO_BROWSER_PATH="$PWD/bin/fakeego" \
   - Rust `test_terminal_states_override_stale_ownership_for_waiting_display`：覆盖 `closed`/`revoked` + `agentDelegatedToUser` 清除 indicator/notice、保留 ownership；`waiting_user`（含不同 ownership）仍显示高亮与说明；`waiting_user_sessions()` 列表过滤一致；详情路径同样生效。
   - Go `TestLifecycleEventsEmittedAndPendingApprovalCanceledOnClose` 增补断言：MCP 关闭、IPC 关闭与 Key 撤销后 `ownership` 保持 `agentDelegatedToUser`，同时发出 `state=closed/revoked` 事件并取消待审批。
   - 真实 sidecar 集成测试远程 MCP `session_close` 段断言：列表与详情 `state=closed` 且 `ownership=agentDelegatedToUser` 保留、`is_waiting_user()==false`、列表高亮与详情说明清除、`waiting_user_sessions()` 为空。
+
+
+## 界面改版（方案 1 + 亮暗主题）
+
+桌面端已按定稿方案 1 改版：208px 侧栏 + 66px 页头 + 概览/API Key 与接入端/监听与权限/活动历史与会话四工作区、会话详情子页、620px 居中授权模态框；支持“跟随系统 / 浅色 / 深色”三态并持久化到 `desktop-ui.json`（默认跟随系统）。语义主题令牌、对比度门槛、外观观察者、审批框事件处理（主题切换保留草稿/焦点/倒计时；远程关闭会话或撤销 Key 取消审批时自动关框并清除等待提示）与验收工具见 `docs/desktop-theme.md` 与 `docs/acceptance/desktop-theme.md`。
