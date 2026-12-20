@@ -151,7 +151,7 @@ pub(crate) fn render(
     cx: &mut Context<AppView>,
     window_width: f32,
 ) -> impl IntoElement {
-    let narrow = window_width < 900.0;
+    let narrow = window_width < 925.0;
     let now_unix = model.now_unix();
     let offset = model.utc_offset_seconds();
     let metrics = ov::metrics(model);

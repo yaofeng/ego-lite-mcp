@@ -190,6 +190,6 @@ EGOMCP_EGO_BROWSER_PATH="$PWD/bin/fakeego" \
 
 ## PPY-44 回归复测修复（R-01 / R-02 / N-01）
 
-- **R-01**：概览页在窗口宽度 <900px 时指标卡改为 2×2 布局；`>900px` 保持单行 4 卡。卡片内数值与辅助文案受 `min_w(0) + truncate` 约束，文案不再溢出卡片边框，720/760/800px 下全部卡片位于窗口内。`run_overview_responsive_layouts` 补充 720/720×720/760/800/900 × normal/stress 的验收断言（卡片、数值、辅助文案均在卡片/窗口内，窄窗 2×2、宽窗单行）。
+- **R-01/R-03**：概览页在窗口宽度 <925px 时指标卡改为 2×2 布局；`≥925px` 保持单行 4 卡（900–924px 临界宽度也使用 2×2，避免第 4 张卡辅助文案被截断）。卡片内数值与辅助文案受 `min_w(0) + truncate` 约束，文案不再溢出卡片边框，720/760/800px 下全部卡片位于窗口内。`run_overview_responsive_layouts` 补充 720/720×720/760/800/899/900/924/925 × normal/stress 的验收断言（卡片、数值、辅助文案均在卡片/窗口内，窄窗 2×2、宽窗单行）。
 - **R-02**：活动历史请求记录行时间戳恢复自然宽度 + `whitespace_nowrap`（单行不折行）；工具名列宽自适应（1280 宽屏最大 220px、窄窗 160px，长工具名如 `resume_request` 在桌面端完整显示）。
 - **N-01**：审批模态框 `approval-reject`、`approval-cancel`（及 `approval-close-expired`）均注册 `control_bounds`，补充验收断言。

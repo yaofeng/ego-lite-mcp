@@ -2106,17 +2106,23 @@ class Runner:
 
 
     def run_overview_responsive_layouts(self, fixture, stress):
-        """R-01: overview metric cards must wrap to 2x2 below 900px and keep
-        values/helpers inside their card borders at 720-800px."""
+        """R-01/R-03: overview metric cards wrap to 2x2 below 925px and stay
+        single-row at >=925px, keeping values/helpers inside card borders."""
         cases = [
             (720, 800, fixture, "normal"),
             (720, 720, fixture, "normal"),
             (760, 800, fixture, "normal"),
             (800, 800, fixture, "normal"),
+            (899, 800, fixture, "normal"),
             (900, 800, fixture, "normal"),
+            (924, 800, fixture, "normal"),
+            (925, 800, fixture, "normal"),
             (720, 800, stress, "stress"),
             (760, 800, stress, "stress"),
             (800, 800, stress, "stress"),
+            (900, 800, stress, "stress"),
+            (924, 800, stress, "stress"),
+            (925, 800, stress, "stress"),
         ]
         keys = ["sessions", "approvals", "calls", "avg"]
         for W, H, fx, kind in cases:
@@ -2154,7 +2160,7 @@ class Runner:
                                    and box["y1"] <= c["y1"] + 0.5,
                                    {"bounds": box, "card": c})
                 if all(cards.get(k) for k in keys):
-                    if W < 900:
+                    if W < 925:
                         self.check(prefix + ".cards_wrap_2x2",
                                    abs(cards["sessions"]["y0"] - cards["approvals"]["y0"]) <= 0.5
                                    and abs(cards["calls"]["y0"] - cards["avg"]["y0"]) <= 0.5
