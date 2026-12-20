@@ -19,13 +19,16 @@ path = "src/bin/acceptance.rs"
 required-features = ["acceptance"]
 
 [features]
-acceptance = ["dep:image", "gpui/test-support", "gpui_platform/test-support"]
+acceptance = ["gpui/test-support", "gpui_platform/test-support"]
 
 [dependencies]
 base64 = "0.23"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-image = { version = "0.25", optional = true }
+
+[build-dependencies]
+# Embed the Windows executable icon resource from packaging/icons/EgoLiteMCP.ico.
+embed-resource = "=3.0.12"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
@@ -38,6 +41,7 @@ async-channel = "2.5"
 gpui = { version = "=0.3.0", default-features = false, features = ["font-kit"] }
 gpui_platform = { version = "=0.3.0", features = ["runtime_shaders", "font-kit"] }
 tray-icon = "=0.28.0"
+image = { version = "0.25", default-features = false, features = ["png"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 async-channel = "2.5"
@@ -45,6 +49,7 @@ gpui = { version = "=0.3.0", default-features = false, features = ["font-kit"] }
 gpui_platform = { version = "=0.3.0", features = ["font-kit"] }
 tray-icon = "=0.28.0"
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Time"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
 
 # Test/acceptance builds only: GPUI test-support enables TestAppContext /
 # VisualTestAppContext (window appearance simulation and offscreen capture).

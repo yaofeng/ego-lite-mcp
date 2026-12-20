@@ -74,6 +74,7 @@ cp "$WORK/EgoLiteMCP" "$APP/Contents/MacOS/EgoLiteMCP"
 cp "$WORK/egomcp" "$APP/Contents/Resources/egomcp"
 cp "$WORK/egosmoke" "$APP/Contents/Resources/egosmoke"
 cp packaging/macos/Info.plist "$APP/Contents/Info.plist"
+cp packaging/icons/EgoLiteMCP.icns "$APP/Contents/Resources/EgoLiteMCP.icns"
 # README text follows the package version (internal default or tag-derived).
 sed "s/0\.1\.0-internal\.2/${VERSION}/g" packaging/macos/README.txt > "$APP/Contents/Resources/README.txt"
 cat > "$APP/Contents/Resources/build-info.txt" <<INFO

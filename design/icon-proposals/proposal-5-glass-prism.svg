@@ -1,0 +1,105 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" role="img" aria-label="EgoLite MCP icon proposal 5: Glass Prism">
+  <title>EgoLite MCP — 方案 5 Glass Prism（玻璃透镜·流式光束）</title>
+  <desc>Ego-Lite glass lenses on obsidian; a light stream enters and refracts into remote streams.</desc>
+  <defs>
+    <linearGradient id="bg5" x1="76" y1="76" x2="948" y2="948" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#161f36"/>
+      <stop offset="0.48" stop-color="#0a0f1c"/>
+      <stop offset="1" stop-color="#0c1730"/>
+    </linearGradient>
+    <radialGradient id="glow5" cx="460" cy="470" r="500" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#2563eb" stop-opacity="0.4"/>
+      <stop offset="0.55" stop-color="#1e40af" stop-opacity="0.14"/>
+      <stop offset="1" stop-color="#1e40af" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="glassFill" x1="292" y1="377" x2="732" y2="647" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#6f95dc"/>
+      <stop offset="0.36" stop-color="#2a447c"/>
+      <stop offset="0.7" stop-color="#0e1730"/>
+      <stop offset="1" stop-color="#050810"/>
+    </linearGradient>
+    <linearGradient id="rim5" x1="292" y1="380" x2="732" y2="650" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#e0f2fe"/>
+      <stop offset="0.28" stop-color="#7dd3fc"/>
+      <stop offset="0.52" stop-color="#818cf8"/>
+      <stop offset="0.74" stop-color="#f0abfc"/>
+      <stop offset="1" stop-color="#38bdf8"/>
+    </linearGradient>
+    <linearGradient id="sheen5" x1="292" y1="377" x2="732" y2="647" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0.5"/>
+      <stop offset="0.45" stop-color="#bfdbfe" stop-opacity="0.1"/>
+      <stop offset="1" stop-color="#f0abfc" stop-opacity="0.34"/>
+    </linearGradient>
+    <linearGradient id="beamIn5" x1="110" y1="512" x2="340" y2="512" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#7dd3fc" stop-opacity="0"/>
+      <stop offset="0.35" stop-color="#7dd3fc" stop-opacity="0.85"/>
+      <stop offset="1" stop-color="#ffffff"/>
+    </linearGradient>
+    <linearGradient id="ray5a" x1="690" y1="512" x2="912" y2="512" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="0.5" stop-color="#67e8f9"/>
+      <stop offset="1" stop-color="#22d3ee"/>
+    </linearGradient>
+    <linearGradient id="ray5b" x1="690" y1="512" x2="900" y2="442" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="0.5" stop-color="#93c5fd"/>
+      <stop offset="1" stop-color="#3b82f6"/>
+    </linearGradient>
+    <linearGradient id="ray5c" x1="690" y1="512" x2="900" y2="582" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="0.5" stop-color="#c4b5fd"/>
+      <stop offset="1" stop-color="#a855f7"/>
+    </linearGradient>
+    <filter id="glow5f" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="16" result="b"/>
+      <feMerge>
+        <feMergeNode in="b"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+    <filter id="blurSoft5" x="-40%" y="-40%" width="180%" height="180%">
+      <feGaussianBlur stdDeviation="20"/>
+    </filter>
+    <clipPath id="markClip5">
+      <path d="M10.0834 3C11.418 3 12.5 5.20414 12.5 7.92309C12.5 10.642 11.418 12.8462 10.0834 12.8462C9.36914 12.8462 8.72734 12.215 8.28492 11.2116C7.41534 12.215 6.15378 12.8462 4.74999 12.8462C2.12664 12.8461 0 10.642 0 7.92309C0 5.20415 2.12664 3 4.74999 3C6.15378 3 7.41534 3.63115 8.28492 4.63459C8.72734 3.63116 9.36914 3 10.0834 3ZM14.75 3C15.4404 3 16 5.20414 16 7.92309C16 10.642 15.4404 12.8462 14.75 12.8462C14.0596 12.8461 13.5 10.642 13.5 7.92309C13.5 5.20415 14.0596 3.00001 14.75 3ZM8.28498 4.63459C7.90062 5.50635 7.66674 6.65908 7.66674 7.92309C7.66674 9.18709 7.90062 10.3398 8.28498 11.2116C9.04043 10.3398 9.50004 9.18708 9.50005 7.92309C9.50005 6.65909 9.04043 5.50635 8.28498 4.63459Z"/>
+    </clipPath>
+    <clipPath id="tile5">
+      <rect x="76" y="76" width="872" height="872" rx="204"/>
+    </clipPath>
+  </defs>
+  <g clip-path="url(#tile5)">
+    <rect x="76" y="76" width="872" height="872" fill="url(#bg5)"/>
+    <rect x="76" y="76" width="872" height="872" fill="url(#glow5)"/>
+    <!-- Stream prism beams (behind glass) -->
+    <g fill="none" stroke-linecap="round" filter="url(#glow5f)">
+      <path d="M120 512 H350" stroke="url(#beamIn5)" stroke-width="20"/>
+      <path d="M690 512 H908" stroke="url(#ray5a)" stroke-width="22"/>
+      <path d="M690 512 L900 442" stroke="url(#ray5b)" stroke-width="20"/>
+      <path d="M690 512 L900 582" stroke="url(#ray5c)" stroke-width="20"/>
+    </g>
+    <g fill="#ffffff">
+      <circle cx="178" cy="512" r="8" opacity="0.9"/>
+      <circle cx="232" cy="512" r="5" opacity="0.7"/>
+      <circle cx="868" cy="512" r="8" opacity="0.95"/>
+      <circle cx="872" cy="438" r="6" opacity="0.8"/>
+      <circle cx="872" cy="586" r="6" opacity="0.8"/>
+    </g>
+    <!-- Glass lens mark -->
+    <g transform="translate(292.00 294.12) scale(27.5)">
+      <!-- outer glow -->
+      <path fill="#38bdf8" opacity="0.35" filter="url(#blurSoft5)" d="M10.0834 3C11.418 3 12.5 5.20414 12.5 7.92309C12.5 10.642 11.418 12.8462 10.0834 12.8462C9.36914 12.8462 8.72734 12.215 8.28492 11.2116C7.41534 12.215 6.15378 12.8462 4.74999 12.8462C2.12664 12.8461 0 10.642 0 7.92309C0 5.20415 2.12664 3 4.74999 3C6.15378 3 7.41534 3.63115 8.28492 4.63459C8.72734 3.63116 9.36914 3 10.0834 3ZM14.75 3C15.4404 3 16 5.20414 16 7.92309C16 10.642 15.4404 12.8462 14.75 12.8462C14.0596 12.8461 13.5 10.642 13.5 7.92309C13.5 5.20415 14.0596 3.00001 14.75 3ZM8.28498 4.63459C7.90062 5.50635 7.66674 6.65908 7.66674 7.92309C7.66674 9.18709 7.90062 10.3398 8.28498 11.2116C9.04043 10.3398 9.50004 9.18708 9.50005 7.92309C9.50005 6.65909 9.04043 5.50635 8.28498 4.63459Z"/>
+      <!-- glass fill -->
+      <path fill="url(#glassFill)" d="M10.0834 3C11.418 3 12.5 5.20414 12.5 7.92309C12.5 10.642 11.418 12.8462 10.0834 12.8462C9.36914 12.8462 8.72734 12.215 8.28492 11.2116C7.41534 12.215 6.15378 12.8462 4.74999 12.8462C2.12664 12.8461 0 10.642 0 7.92309C0 5.20415 2.12664 3 4.74999 3C6.15378 3 7.41534 3.63115 8.28492 4.63459C8.72734 3.63116 9.36914 3 10.0834 3ZM14.75 3C15.4404 3 16 5.20414 16 7.92309C16 10.642 15.4404 12.8462 14.75 12.8462C14.0596 12.8461 13.5 10.642 13.5 7.92309C13.5 5.20415 14.0596 3.00001 14.75 3ZM8.28498 4.63459C7.90062 5.50635 7.66674 6.65908 7.66674 7.92309C7.66674 9.18709 7.90062 10.3398 8.28498 11.2116C9.04043 10.3398 9.50004 9.18708 9.50005 7.92309C9.50005 6.65909 9.04043 5.50635 8.28498 4.63459Z"/>
+      <!-- inner sheen and specular highlight -->
+      <g clip-path="url(#markClip5)">
+        <rect x="0" y="0" width="16" height="16" fill="url(#sheen5)" opacity="0.68"/>
+        <ellipse cx="4.6" cy="5.3" rx="3.1" ry="1.35" fill="#ffffff" opacity="0.68" transform="rotate(-24 4.6 5.3)"/>
+        <ellipse cx="14.7" cy="6.6" rx="0.55" ry="1.7" fill="#ffffff" opacity="0.78" transform="rotate(8 14.7 6.6)"/>
+      </g>
+      <!-- iridescent rim -->
+      <path fill="none" stroke="url(#rim5)" stroke-width="0.5" stroke-linejoin="round" stroke-linecap="round" d="M10.0834 3C11.418 3 12.5 5.20414 12.5 7.92309C12.5 10.642 11.418 12.8462 10.0834 12.8462C9.36914 12.8462 8.72734 12.215 8.28492 11.2116C7.41534 12.215 6.15378 12.8462 4.74999 12.8462C2.12664 12.8461 0 10.642 0 7.92309C0 5.20415 2.12664 3 4.74999 3C6.15378 3 7.41534 3.63115 8.28492 4.63459C8.72734 3.63116 9.36914 3 10.0834 3ZM14.75 3C15.4404 3 16 5.20414 16 7.92309C16 10.642 15.4404 12.8462 14.75 12.8462C14.0596 12.8461 13.5 10.642 13.5 7.92309C13.5 5.20415 14.0596 3.00001 14.75 3ZM8.28498 4.63459C7.90062 5.50635 7.66674 6.65908 7.66674 7.92309C7.66674 9.18709 7.90062 10.3398 8.28498 11.2116C9.04043 10.3398 9.50004 9.18708 9.50005 7.92309C9.50005 6.65909 9.04043 5.50635 8.28498 4.63459Z"/>
+    </g>
+    <rect x="76" y="76" width="872" height="872" rx="204" fill="none" stroke="#ffffff" stroke-opacity="0.14" stroke-width="6"/>
+  </g>
+</svg>

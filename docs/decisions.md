@@ -113,3 +113,10 @@ Athena 要求在当前 M0 测试夹具中加入两类场景，并据此约束 Ta
 - 真实 ego-lite 新建 Space 初始标签为 `chrome://newtab/`：现有标签检查精确跳过该占位页（及既有 `about:blank`/空 URL），不跳过其余标签；显式导航到任何内部/非 http(s) 地址仍被 `ValidateURL` 拒绝且不触达运行时。
 - `wait_for` 超时/错误返回路径也执行动作后域名复核：等待期间越域延迟跳转时当次以 `domain_not_allowed` 阻断并记录脱敏拒绝审计（不泄露原始错误中的页面文本）；同域超时保留原 `upstream_error`。
 - 新增 `TestDomainInitialChromeNewTabAndFirstNavigation`、`TestDomainWaitForTimeoutPaths`、`TestDomainWaitForTimeoutAudit`；版本保持 `0.1.0-internal.2`，提交新 SHA 供 Intel Mac 重新构建复验。
+
+
+## 应用图标与侧栏/托盘品牌标识（2026-12-20）
+
+- **选型**：采用用户确认的「方案 2 · Remote Window（调整版）」——浏览器窗口放大到整个图标（圆角轮廓即窗口），Ego-Lite 白色三镜片标识复用官方路径几何，右下远程圆环位于窗口内部右下角；源文件 `design/app-icon.svg`（macOS 透明留白）与 `design/app-icon-fullbleed.svg`（UI/Windows 裁切）。
+- **打包**：`packaging/icons/EgoLiteMCP.icns`（多尺寸 PNG chunks）经 `packaging/macos/Info.plist` 的 `CFBundleIconFile=EgoLiteMCP` 与 `scripts/build-macos.sh` 进入 `.app/Contents/Resources`；`packaging/icons/EgoLiteMCP.ico`（16–256 九帧）由 `desktop/build.rs` 通过 `embed-resource` 在 Windows 目标编译资源并链接进 `EgoLiteMCP.exe`。`scripts/smoke-sidecar.sh`、`scripts/verify-platform.sh` 与 `scripts/test-package-scripts.sh` 增加图标静态校验。
+- **界面**：`desktop/src/brand.rs` 内嵌 `desktop/assets/app-icon-128.png`（侧栏 32px、全彩 `gpui::img(RenderImage)`，不依赖 AssetSource，离屏验收同样可见）与 `tray-icon-32.png`（托盘 `tray_icon::Icon::from_rgba`），替换 `shell.rs` 旧渐变大写 `E` 方块与 `app.rs` 手绘托盘圆标。

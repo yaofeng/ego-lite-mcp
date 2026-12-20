@@ -5,6 +5,7 @@
 //! unit-tested on any host, while the GPUI window and tray integration only
 //! compile on macOS and Windows.
 
+pub mod brand;
 pub mod build_info;
 pub mod instance;
 pub mod ipc;

@@ -1,0 +1,72 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" role="img" aria-label="EgoLite MCP icon proposal 4: Orbit Reach">
+  <title>EgoLite MCP — 方案 4 Orbit Reach（轨道接入）</title>
+  <desc>The white Ego-Lite mark encircled by a remote satellite orbit with a glowing node.</desc>
+  <defs>
+    <linearGradient id="bg4" x1="76" y1="76" x2="948" y2="948" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#173578"/>
+      <stop offset="0.5" stop-color="#0d1d47"/>
+      <stop offset="1" stop-color="#080f27"/>
+    </linearGradient>
+    <radialGradient id="glow4" cx="512" cy="512" r="470" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#3b82f6" stop-opacity="0.44"/>
+      <stop offset="0.6" stop-color="#3b82f6" stop-opacity="0.12"/>
+      <stop offset="1" stop-color="#3b82f6" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="orbit4" x1="210" y1="700" x2="820" y2="330" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#38bdf8" stop-opacity="0.15"/>
+      <stop offset="0.42" stop-color="#7dd3fc" stop-opacity="0.82"/>
+      <stop offset="1" stop-color="#ffffff"/>
+    </linearGradient>
+    <linearGradient id="lens4" x1="312" y1="389" x2="712" y2="635" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="0.6" stop-color="#f1f7ff"/>
+      <stop offset="1" stop-color="#c9deff"/>
+    </linearGradient>
+    <radialGradient id="node4" cx="676" cy="286" r="52" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="1" stop-color="#7dd3fc"/>
+    </radialGradient>
+    <filter id="blur4" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="14"/>
+    </filter>
+    <filter id="nodeGlow4" x="-120%" y="-120%" width="340%" height="340%">
+      <feGaussianBlur stdDeviation="20" result="b"/>
+      <feMerge>
+        <feMergeNode in="b"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+    <clipPath id="tile4">
+      <rect x="76" y="76" width="872" height="872" rx="204"/>
+    </clipPath>
+  </defs>
+  <g clip-path="url(#tile4)">
+    <rect x="76" y="76" width="872" height="872" fill="url(#bg4)"/>
+    <rect x="76" y="76" width="872" height="872" fill="url(#glow4)"/>
+    <!-- Faint star dots -->
+    <g fill="#bae6fd">
+      <circle cx="236" cy="240" r="6" opacity="0.55"/>
+      <circle cx="812" cy="512" r="5" opacity="0.45"/>
+      <circle cx="760" cy="820" r="7" opacity="0.38"/>
+      <circle cx="188" cy="600" r="5" opacity="0.32"/>
+      <circle cx="520" cy="160" r="4" opacity="0.5"/>
+    </g>
+    <!-- Remote orbit ring -->
+    <ellipse cx="512" cy="512" rx="336" ry="178" transform="rotate(-24 512 512)" fill="none" stroke="#38bdf8" stroke-width="34" opacity="0.3" filter="url(#blur4)"/>
+    <ellipse cx="512" cy="512" rx="336" ry="178" transform="rotate(-24 512 512)" fill="none" stroke="url(#orbit4)" stroke-width="26"/>
+    <!-- Ego-Lite mark -->
+    <g transform="translate(312.00 313.92) scale(25)">
+      <path fill="url(#lens4)" d="M10.0834 3C11.418 3 12.5 5.20414 12.5 7.92309C12.5 10.642 11.418 12.8462 10.0834 12.8462C9.36914 12.8462 8.72734 12.215 8.28492 11.2116C7.41534 12.215 6.15378 12.8462 4.74999 12.8462C2.12664 12.8461 0 10.642 0 7.92309C0 5.20415 2.12664 3 4.74999 3C6.15378 3 7.41534 3.63115 8.28492 4.63459C8.72734 3.63116 9.36914 3 10.0834 3ZM14.75 3C15.4404 3 16 5.20414 16 7.92309C16 10.642 15.4404 12.8462 14.75 12.8462C14.0596 12.8461 13.5 10.642 13.5 7.92309C13.5 5.20415 14.0596 3.00001 14.75 3ZM8.28498 4.63459C7.90062 5.50635 7.66674 6.65908 7.66674 7.92309C7.66674 9.18709 7.90062 10.3398 8.28498 11.2116C9.04043 10.3398 9.50004 9.18708 9.50005 7.92309C9.50005 6.65909 9.04043 5.50635 8.28498 4.63459Z"/>
+    </g>
+    <!-- Remote satellite node on the orbit -->
+    <g filter="url(#nodeGlow4)">
+      <circle cx="692" cy="302" r="56" fill="#38bdf8" opacity="0.22"/>
+      <circle cx="692" cy="302" r="40" fill="url(#node4)"/>
+      <circle cx="692" cy="302" r="21" fill="#2563eb"/>
+    </g>
+    <!-- Secondary node -->
+    <circle cx="282" cy="712" r="17" fill="#7dd3fc" opacity="0.95"/>
+    <rect x="76" y="76" width="872" height="872" rx="204" fill="none" stroke="#ffffff" stroke-opacity="0.14" stroke-width="6"/>
+  </g>
+</svg>

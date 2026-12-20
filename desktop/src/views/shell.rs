@@ -1,8 +1,7 @@
 //! Scheme-1 shell: 208px sidebar + 66px page header + content chrome.
 
 use gpui::{
-    AnyElement, Context, FontWeight, IntoElement, div, linear_gradient, linear_color_stop,
-    prelude::*, px, rgb,
+    AnyElement, Context, FontWeight, IntoElement, div, img, prelude::*, px, rgb,
 };
 
 use super::{button, faint, named_id, secondary_button, status_pill};
@@ -150,7 +149,7 @@ pub(crate) fn sidebar(
         );
     }
 
-    // Brand.
+    // Brand: the confirmed Remote Window icon (full-color embedded PNG).
     sidebar = sidebar.child(
         div()
             .flex()
@@ -159,21 +158,14 @@ pub(crate) fn sidebar(
             .gap(px(10.0))
             .child(
                 div()
-                    .w(px(32.0))
-                    .h(px(32.0))
-                    .rounded(px(9.0))
-                    .bg(linear_gradient(
-                        135.0,
-                        linear_color_stop(rgb(theme.brand_from), 0.0),
-                        linear_color_stop(rgb(theme.brand_to), 1.0),
-                    ))
-                    .text_color(rgb(theme.primary_text))
-                    .font_weight(FontWeight::BOLD)
-                    .text_size(px(14.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child("E"),
+                    .w(px(crate::brand::SIDEBAR_ICON_PX))
+                    .h(px(crate::brand::SIDEBAR_ICON_PX))
+                    .flex_none()
+                    .child(
+                        img(crate::brand::sidebar_icon_image())
+                            .w(px(crate::brand::SIDEBAR_ICON_PX))
+                            .h(px(crate::brand::SIDEBAR_ICON_PX)),
+                    ),
             )
             .child(
                 div()
