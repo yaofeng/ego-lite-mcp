@@ -222,24 +222,120 @@ func extractFakeData(args json.RawMessage) json.RawMessage {
 	return nil
 }
 
-// fakeProfilesData returns the runtime profile list; FAKEEGO_PROFILES
-// (comma-separated names) or FAKEEGO_PROFILES_JSON can override it for tests.
-func fakeProfilesData() json.RawMessage {
-	if raw := strings.TrimSpace(os.Getenv("FAKEEGO_PROFILES_JSON")); raw != "" && json.Valid([]byte(raw)) {
-		return json.RawMessage(raw)
+type fakeCreatedProfile struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+}
+
+func loadCreatedProfiles() []fakeCreatedProfile {
+	path := strings.TrimSpace(os.Getenv("FAKEGO_PROFILES_STATE"))
+	if path == "" {
+		return nil
 	}
-	names := []string{"Default"}
-	if override := strings.TrimSpace(os.Getenv("FAKEEGO_PROFILES")); override != "" {
-		names = nil
-		for _, n := range strings.Split(override, ",") {
-			if n = strings.TrimSpace(n); n != "" {
-				names = append(names, n)
-			}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil
+	}
+	var list []fakeCreatedProfile
+	if err := json.Unmarshal(data, &list); err != nil {
+		return nil
+	}
+	return list
+}
+
+func saveCreatedProfiles(list []fakeCreatedProfile) {
+	path := strings.TrimSpace(os.Getenv("FAKEGO_PROFILES_STATE"))
+	if path == "" {
+		return
+	}
+	data, err := json.Marshal(list)
+	if err != nil {
+		return
+	}
+	_ = os.MkdirAll(filepath.Dir(path), 0o700)
+	_ = os.WriteFile(path, data, 0o600)
+}
+
+func appendCreatedProfile(profile fakeCreatedProfile) {
+	list := loadCreatedProfiles()
+	for i := range list {
+		if list[i].ID == profile.ID {
+			list[i] = profile
+			saveCreatedProfiles(list)
+			return
 		}
 	}
-	profiles := make([]map[string]any, 0, len(names))
-	for i, n := range names {
-		profiles = append(profiles, map[string]any{"id": n, "name": n, "isDefault": i == 0})
+	list = append(list, profile)
+	saveCreatedProfiles(list)
+}
+
+// fakeCreateProfile emulates ego.createProfile(name) returning {id,name} and
+// persists created profiles for subsequent lists in FAKEGO_PROFILES_STATE.
+func fakeCreateProfile(rawArgs json.RawMessage) (json.RawMessage, *resultError) {
+	var args struct {
+		Name string `json:"name"`
+	}
+	_ = json.Unmarshal(rawArgs, &args)
+	name := strings.TrimSpace(args.Name)
+	if name == "" {
+		return nil, &resultError{Code: "invalid_params", Message: "profile name is required"}
+	}
+	id := strings.TrimSpace(os.Getenv("FAKEGO_PROFILE_CREATED_ID"))
+	if id == "" {
+		id = name
+	}
+	appendCreatedProfile(fakeCreatedProfile{ID: id, Name: name})
+	b, _ := json.Marshal(map[string]any{"id": id, "name": name})
+	return b, nil
+}
+
+// fakeProfilesData returns the runtime profile list; FAKEGO_PROFILES
+// (comma-separated names) or FAKEGO_PROFILES_JSON can override it for tests.
+// Profiles created through profile_create are merged from FAKEGO_PROFILES_STATE.
+func fakeProfilesData() json.RawMessage {
+	var profiles []map[string]any
+	if raw := strings.TrimSpace(os.Getenv("FAKEGO_PROFILES_JSON")); raw != "" && json.Valid([]byte(raw)) {
+		var wrapped struct {
+			Profiles []map[string]any `json:"profiles"`
+		}
+		if err := json.Unmarshal([]byte(raw), &wrapped); err == nil && wrapped.Profiles != nil {
+			profiles = wrapped.Profiles
+		} else {
+			var arr []map[string]any
+			if err := json.Unmarshal([]byte(raw), &arr); err == nil && arr != nil {
+				profiles = arr
+			}
+		}
+		if profiles == nil {
+			return json.RawMessage(raw)
+		}
+	} else {
+		names := []string{"Default"}
+		if override := strings.TrimSpace(os.Getenv("FAKEGO_PROFILES")); override != "" {
+			names = nil
+			for _, n := range strings.Split(override, ",") {
+				if n = strings.TrimSpace(n); n != "" {
+					names = append(names, n)
+				}
+			}
+		}
+		profiles = make([]map[string]any, 0, len(names))
+		for i, n := range names {
+			profiles = append(profiles, map[string]any{"id": n, "name": n, "isDefault": i == 0})
+		}
+	}
+	seen := make(map[string]bool, len(profiles))
+	for _, p := range profiles {
+		if id, ok := p["id"].(string); ok {
+			seen[id] = true
+		}
+	}
+	for _, created := range loadCreatedProfiles() {
+		if created.ID == "" || seen[created.ID] {
+			continue
+		}
+		profiles = append(profiles, map[string]any{"id": created.ID, "name": created.Name, "isDefault": false})
+		seen[created.ID] = true
 	}
 	b, _ := json.Marshal(map[string]any{"profiles": profiles})
 	return b
@@ -343,6 +439,21 @@ func main() {
 		}
 		if data == nil && sc.Op == "profiles" {
 			data = fakeProfilesData()
+		}
+		if data == nil && sc.Op == "profile_create" {
+			if strings.TrimSpace(os.Getenv("FAKEGO_PROFILE_CREATE_UNSUPPORTED")) == "1" {
+				emitResult(sc.Marker, resultEnvelope{
+					OK: false, Op: sc.Op, Args: sc.Args,
+					Error: &resultError{Code: "profile_create_unsupported", Message: "createProfile is not supported by this ego-lite runtime"},
+				})
+				break
+			}
+			created, rerr := fakeCreateProfile(sc.Args)
+			if rerr != nil {
+				emitResult(sc.Marker, resultEnvelope{OK: false, Op: sc.Op, Args: sc.Args, Error: rerr})
+				break
+			}
+			data = created
 		}
 		if data == nil && sc.Op == "screenshot" {
 			data = json.RawMessage(`{"data_base64":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="}`)

@@ -803,3 +803,63 @@ func TestGeneratedScriptsMultiTabSwitchReadWriteAndTargetClose(t *testing.T) {
 		}
 	})
 }
+
+func TestProfileCreateOpAgainstSanitizedRuntimeSamples(t *testing.T) {
+	h := newHarnessEnv(t, "")
+	ctx := context.Background()
+
+	if _, opErr := h.adapter.RunOp(ctx, "profile_create", map[string]any{"name": "   "}, 15*time.Second, nil); opErr == nil || opErr.Code != "invalid_params" {
+		t.Fatalf("profile_create empty name = %v, want invalid_params", opErr)
+	}
+
+	res, opErr := h.adapter.RunOp(ctx, "profile_create", map[string]any{"name": "QA Profile"}, 15*time.Second, nil)
+	if opErr != nil {
+		t.Fatalf("profile_create: %v", opErr)
+	}
+	created, err := session.ParseCreatedProfile(res.Data)
+	if err != nil {
+		t.Fatalf("ParseCreatedProfile: %v (%s)", err, res.Data)
+	}
+	if created.Name != "QA Profile" {
+		t.Errorf("created name = %q, want QA Profile", created.Name)
+	}
+	if created.ID == "" || created.ID == created.Name {
+		t.Errorf("created id = %q, want runtime-generated id distinct from name", created.ID)
+	}
+	log := h.readLog(t)
+	cc := lastByAPI(t, log, "createProfile")
+	if cc["name"] != "QA Profile" {
+		t.Errorf("createProfile call = %+v, want name QA Profile", cc)
+	}
+
+	listRes, opErr := h.adapter.RunOp(ctx, "profiles", map[string]any{}, 15*time.Second, nil)
+	if opErr != nil {
+		t.Fatalf("profiles after create: %v", opErr)
+	}
+	profiles, err := session.ParseProfiles(listRes.Data)
+	if err != nil {
+		t.Fatalf("ParseProfiles: %v (%s)", err, listRes.Data)
+	}
+	found := false
+	for _, p := range profiles {
+		if p.ID == created.ID && p.Name == "QA Profile" && !p.IsDefault {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("profiles after create = %+v, missing created %+v", profiles, created)
+	}
+
+	// Old runtime without createProfile reports a dedicated unsupported code.
+	t.Setenv("HARNESS_NO_CREATE_PROFILE", "1")
+	if _, opErr := h.adapter.RunOp(ctx, "profile_create", map[string]any{"name": "Old Runtime"}, 15*time.Second, nil); opErr == nil || opErr.Code != "profile_create_unsupported" {
+		t.Errorf("missing createProfile err = %v, want profile_create_unsupported", opErr)
+	}
+
+	// A createProfile result without an id is a protocol error.
+	t.Setenv("HARNESS_NO_CREATE_PROFILE", "0")
+	t.Setenv("HARNESS_CREATE_PROFILE_EMPTY_ID", "1")
+	if _, opErr := h.adapter.RunOp(ctx, "profile_create", map[string]any{"name": "No Id"}, 15*time.Second, nil); opErr == nil || opErr.Code != "upstream_protocol_error" {
+		t.Errorf("empty createProfile id err = %v, want upstream_protocol_error", opErr)
+	}
+}

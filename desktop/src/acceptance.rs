@@ -126,15 +126,46 @@ fn model_json(m: &AppModel) -> Value {
             "show_wizard": m.keys.show_wizard,
             "wizard": {
                 "name": m.keys.wizard.name, "profile": m.keys.wizard.profile,
+                "profile_id": m.keys.wizard.profile_id,
                 "allowed_domains": m.keys.wizard.allowed_domains,
                 "advanced": m.keys.wizard.advanced, "advanced_ack": m.keys.wizard.advanced_ack,
             },
             "selected_id": m.keys.selected_id,
             "edit": {
                 "key_id": m.keys.edit.key_id, "profile": m.keys.edit.profile,
+                "profile_id": m.keys.edit.profile_id,
                 "allowed_domains": m.keys.edit.allowed_domains,
                 "advanced": m.keys.edit.advanced, "advanced_ack": m.keys.edit.advanced_ack,
             },
+            "profile_load": m.keys.profile_load.id(),
+            "profile_load_error": m.keys.profile_load.error(),
+            "profile_dropdown": m.keys.profile_dropdown.as_ref().map(|d| json!({
+                "field": d.field.key(),
+                "active_index": d.active_index,
+                "hint": d.hint,
+                "options": m.keys.dropdown_profile_options(d.field).iter().map(|o| json!({
+                    "id": o.profile.id, "name": o.profile.name,
+                    "is_default": o.profile.is_default,
+                    "duplicate_name": o.duplicate_name,
+                    "display_label": o.display_label,
+                })).collect::<Vec<_>>(),
+            })),
+            "profile_dialog": m.keys.profile_dialog.as_ref().map(|d| json!({
+                "field": d.field.key(),
+                "input": d.input,
+                "state": d.state.id(),
+                "error": d.state.error(),
+                "action": {"kind": d.action.kind(), "key_id": d.action.key_id()},
+                "confirm_message": d.confirm_message(),
+                "failed_message": d.failed_message(),
+            })),
+            "pending_submit": m.keys.pending_submit.as_ref().map(|a| json!({
+                "kind": a.kind(), "key_id": a.key_id(),
+            })),
+            "profile_created_flow": m.keys.profile_created_flow.as_ref().map(|f| json!({
+                "action": {"kind": f.action.kind(), "key_id": f.action.key_id()},
+                "profile_id": f.profile_id, "profile_name": f.profile_name,
+            })),
             "one_time_secret": m.keys.one_time_secret.as_ref().map(|s| json!({
                 "key_id": s.key_id, "key_name": s.key_name, "title": s.title, "token": s.token,
             })),
@@ -255,6 +286,18 @@ fn build_spec(v: &Value) -> Result<RequestSpec, String> {
         }
         "keys_list" => ("keys.list", RequestKind::KeysList, json!({})),
         "profiles_list" => ("profiles.list", RequestKind::ProfilesList, json!({})),
+        "profiles_create" => {
+            let name = default_params
+                .get("name")
+                .and_then(|x| x.as_str())
+                .unwrap_or("New Profile")
+                .to_string();
+            (
+                "profiles.create",
+                RequestKind::ProfileCreate { name: name.clone() },
+                json!({"name": name}),
+            )
+        }
         "key_revoke" => ("keys.revoke", RequestKind::KeyRevoke { id: id_arg.clone() }, json!({"id": id_arg})),
         "settings_get" => ("settings.get", RequestKind::SettingsGet, json!({})),
         "settings_update" => ("settings.update", RequestKind::SettingsUpdate, json!({})),
@@ -685,11 +728,17 @@ pub fn run_cli() {
                 });
                 match (fixture_data.is_some(), spec, response) {
                     (true, Some(spec), Some(response)) => {
-                        {
+                        let queued = {
                             let mut m = model.borrow_mut();
                             m.apply_response(&spec, Ok(response));
-                        }
-                        let _ = window.update(&mut cx, |_view, _window, cx| cx.notify());
+                            m.take_queued_requests()
+                        };
+                        let _ = window.update(&mut cx, |view, _window, cx| {
+                            if !queued.is_empty() {
+                                view.send_specs(cx, queued);
+                            }
+                            cx.notify();
+                        });
                         cx.run_until_parked();
                         let m = model.borrow();
                         ok(id, json!({

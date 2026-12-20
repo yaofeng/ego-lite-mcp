@@ -85,6 +85,59 @@ func ParseProfiles(data json.RawMessage) ([]Profile, error) {
 	return profiles, nil
 }
 
+// CreatedProfile is the runtime profile returned by createProfile(name).
+type CreatedProfile struct {
+	ID   string
+	Name string
+}
+
+// ParseCreatedProfile parses the runtime "profile_create" op payload.
+// Accepted shapes:
+//
+//	{"id":"profile-1","name":"Display"}
+//	{"profile":{"id":"profile-1","name":"Display"}}
+//
+// ID is required; an empty Name falls back to ID.
+func ParseCreatedProfile(data json.RawMessage) (CreatedProfile, error) {
+	if len(strings.TrimSpace(string(data))) == 0 {
+		return CreatedProfile{}, errors.New("empty profile payload")
+	}
+	var wrapped struct {
+		ID      *string         `json:"id"`
+		Name    *string         `json:"name"`
+		Profile json.RawMessage `json:"profile"`
+	}
+	if err := json.Unmarshal(data, &wrapped); err != nil {
+		return CreatedProfile{}, errors.New("profile payload must be a JSON object")
+	}
+	idRaw, nameRaw := wrapped.ID, wrapped.Name
+	if idRaw == nil && len(strings.TrimSpace(string(wrapped.Profile))) > 0 {
+		var inner struct {
+			ID   *string `json:"id"`
+			Name *string `json:"name"`
+		}
+		if err := json.Unmarshal(wrapped.Profile, &inner); err != nil {
+			return CreatedProfile{}, errors.New("created profile payload has invalid profile object")
+		}
+		idRaw, nameRaw = inner.ID, inner.Name
+	}
+	id := ""
+	if idRaw != nil {
+		id = strings.TrimSpace(*idRaw)
+	}
+	name := ""
+	if nameRaw != nil {
+		name = strings.TrimSpace(*nameRaw)
+	}
+	if id == "" {
+		return CreatedProfile{}, errors.New("created profile payload missing id")
+	}
+	if name == "" {
+		name = id
+	}
+	return CreatedProfile{ID: id, Name: name}, nil
+}
+
 // ParseProfileNames returns the profile IDs (compatibility helper).
 func ParseProfileNames(data json.RawMessage) ([]string, error) {
 	profiles, err := ParseProfiles(data)
