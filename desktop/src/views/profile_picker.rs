@@ -119,7 +119,7 @@ pub(crate) fn field(
                             .child(muted(PROFILE_EMPTY_TEXT, theme)),
                     );
                 } else {
-                    let options = keys.filtered_profile_options(field);
+                    let options = keys.dropdown_profile_options(field);
                     if options.is_empty() {
                         panel = panel.child(
                             div()
@@ -210,6 +210,7 @@ pub(crate) fn render_dialog(
         return div().into_any_element();
     };
     let state = dialog.state.clone();
+    let busy = matches!(state, ProfileCreateDialogState::Creating);
     let title = match state {
         ProfileCreateDialogState::Confirm | ProfileCreateDialogState::Creating => {
             PROFILE_DIALOG_TITLE_CREATE
@@ -275,7 +276,8 @@ pub(crate) fn render_dialog(
             .items_center()
             .justify_center()
             .cursor_pointer()
-            .on_click(cx.listener(|view, _, _, cx| view.profile_dialog_cancel(cx)))
+            .opacity(if busy { 0.6 } else { 1.0 })
+            .on_click(cx.listener(|view, _, window, cx| view.profile_dialog_cancel(window, cx)))
             .child("×"),
     );
     let footer_left: AnyElement = match &state {
@@ -285,14 +287,15 @@ pub(crate) fn render_dialog(
             .record_control(
                 "profile-dialog-cancel",
                 secondary_button(named_id("profile-dialog", "cancel"), "取消", theme)
-                    .on_click(cx.listener(|view, _, _, cx| view.profile_dialog_cancel(cx))),
+                    .opacity(if busy { 0.6 } else { 1.0 })
+                    .on_click(cx.listener(|view, _, window, cx| view.profile_dialog_cancel(window, cx))),
             )
             .into_any_element(),
         ProfileCreateDialogState::Unsupported => view
             .record_control(
                 "profile-dialog-close",
                 secondary_button("profile-dialog-close", "关闭", theme)
-                    .on_click(cx.listener(|view, _, _, cx| view.profile_dialog_cancel(cx))),
+                    .on_click(cx.listener(|view, _, window, cx| view.profile_dialog_cancel(window, cx))),
             )
             .into_any_element(),
     };
@@ -301,7 +304,7 @@ pub(crate) fn render_dialog(
             .record_control(
                 "profile-dialog-confirm",
                 approval_primary_button("profile-dialog-confirm", "新建并继续", theme)
-                    .on_click(cx.listener(|view, _, _, cx| view.profile_dialog_primary(cx))),
+                    .on_click(cx.listener(|view, _, window, cx| view.profile_dialog_primary(window, cx))),
             )
             .into_any_element(),
         ProfileCreateDialogState::Creating => div()
@@ -320,14 +323,14 @@ pub(crate) fn render_dialog(
             .record_control(
                 "profile-dialog-retry",
                 approval_primary_button("profile-dialog-retry", "重试创建", theme)
-                    .on_click(cx.listener(|view, _, _, cx| view.profile_dialog_primary(cx))),
+                    .on_click(cx.listener(|view, _, window, cx| view.profile_dialog_primary(window, cx))),
             )
             .into_any_element(),
         ProfileCreateDialogState::Unsupported => view
             .record_control(
                 "profile-dialog-refresh",
                 approval_primary_button("profile-dialog-refresh", "刷新 Profile 列表", theme)
-                    .on_click(cx.listener(|view, _, _, cx| view.profile_dialog_primary(cx))),
+                    .on_click(cx.listener(|view, _, window, cx| view.profile_dialog_primary(window, cx))),
             )
             .into_any_element(),
     };
@@ -405,6 +408,7 @@ pub(crate) fn render_dialog(
         .items_center()
         .justify_center()
         .bg(overlay(theme))
+        .occlude()
         .child(modal)
         .into_any_element()
 }

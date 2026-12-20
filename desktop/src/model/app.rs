@@ -932,6 +932,9 @@ impl AppModel {
     /// User clicked 创建 Key. Resolves the Profile binding to a runtime ID,
     /// waits for a loading/failed list, or opens the new-Profile confirmation.
     pub fn submit_key_create(&mut self) {
+        if self.keys.profile_dialog.is_some() {
+            return;
+        }
         if let Err(err) = self.keys.wizard.validate() {
             self.record_local_failure(Workspace::Keys, err);
             return;
@@ -942,6 +945,9 @@ impl AppModel {
     /// User clicked 保存权限. Same Profile resolution/confirmation flow as
     /// create; the continuation updates the currently selected key.
     pub fn submit_key_update(&mut self) {
+        if self.keys.profile_dialog.is_some() {
+            return;
+        }
         if let Err(err) = self.keys.validate_update_base() {
             self.record_local_failure(Workspace::Keys, err);
             return;
@@ -953,7 +959,25 @@ impl AppModel {
         );
     }
 
+    fn continue_key_update(&mut self, key_id: &str) {
+        if self.keys.selected_id.as_deref() != Some(key_id)
+            || self.keys.edit.key_id.as_deref() != Some(key_id)
+        {
+            self.keys.pending_submit = None;
+            return;
+        }
+        self.submit_key_update();
+    }
+
     fn resolve_profile_submit(&mut self, field: ProfileField, action: KeySubmitAction) {
+        if let KeySubmitAction::UpdateKey { key_id } = &action {
+            if self.keys.selected_id.as_deref() != Some(key_id.as_str())
+                || self.keys.edit.key_id.as_deref() != Some(key_id.as_str())
+            {
+                self.keys.pending_submit = None;
+                return;
+            }
+        }
         let input = self.keys.profile_text(field).trim().to_string();
         if input.is_empty() {
             self.record_local_failure(Workspace::Keys, "invalid_profile: Profile 不能为空".to_string());
@@ -1036,6 +1060,7 @@ impl AppModel {
                     field,
                     active_index: None,
                     hint: None,
+                    ignore_filter: true,
                 });
                 self.keys.profile_load = ProfileLoadState::Loading;
                 self.queued_requests.push(Self::profiles_request().user());
@@ -1624,7 +1649,9 @@ impl AppModel {
                 if let Some(action) = self.keys.pending_submit.take() {
                     match action {
                         KeySubmitAction::CreateKey => self.submit_key_create(),
-                        KeySubmitAction::UpdateKey { .. } => self.submit_key_update(),
+                        KeySubmitAction::UpdateKey { key_id } => {
+                            self.continue_key_update(&key_id)
+                        }
                     }
                 }
                 Ok(Some(format!(
@@ -1635,21 +1662,33 @@ impl AppModel {
             RequestKind::ProfileCreate { .. } => {
                 let flow: ProfileCreatedFlow = self.keys.apply_profile_create_result(value)?;
                 let msg = format!("已创建 Profile：{}", flow.profile_name);
-                self.keys.last_result = Some(msg.clone());
                 // Refresh the live list and continue the interrupted Key
                 // create/save with the returned runtime Profile ID.
                 self.queued_requests.push(Self::profiles_request().background());
                 let built = match &flow.action {
                     KeySubmitAction::CreateKey => self.key_create_request(),
-                    KeySubmitAction::UpdateKey { .. } => self.key_update_request(),
+                    KeySubmitAction::UpdateKey { key_id } => {
+                        if self.keys.selected_id.as_deref() == Some(key_id.as_str())
+                            && self.keys.edit.key_id.as_deref() == Some(key_id.as_str())
+                        {
+                            self.key_update_request()
+                        } else {
+                            Err("selected key changed".to_string())
+                        }
+                    }
                 };
                 match built {
-                    Ok(spec) => self.queued_requests.push(spec.user()),
+                    Ok(spec) => {
+                        self.keys.last_result = Some(msg.clone());
+                        self.queued_requests.push(spec.user());
+                        Ok(Some(msg))
+                    }
                     Err(_) => {
+                        self.keys.last_result = None;
                         self.keys.set_error(PROFILE_CREATED_KEY_FAILED_TEXT);
+                        Err(PROFILE_CREATED_KEY_FAILED_TEXT.to_string())
                     }
                 }
-                Ok(Some(msg))
             }
             RequestKind::KeyCreate => {
                 self.keys.apply_create_result(value)?;
@@ -1803,7 +1842,8 @@ impl AppModel {
             | RequestKind::KeySetDisabled { .. }
             | RequestKind::KeyUpdate
             | RequestKind::KeyRevoke { .. } => vec!["keys"],
-            RequestKind::ProfilesList | RequestKind::ProfileCreate { .. } => vec!["keys_profiles"],
+            RequestKind::ProfilesList => vec!["keys_profiles"],
+            RequestKind::ProfileCreate { .. } => vec!["profile_create"],
             RequestKind::SettingsGet | RequestKind::SettingsUpdate => vec!["settings"],
             RequestKind::AuditQuery
             | RequestKind::AuditNextPage
@@ -2092,9 +2132,6 @@ impl AppModel {
                 }
             }
             Err(err) => {
-                if matches!(kind, RequestKind::ProfilesList) {
-                    self.keys.set_profile_load_failed(err.to_string());
-                }
                 if matches!(kind, RequestKind::ProfileCreate { .. }) {
                     let (unsupported, reason) = match &err {
                         SidecarError::Remote(e) => {
@@ -2112,38 +2149,49 @@ impl AppModel {
                         _ => (false, err.to_string()),
                     };
                     self.keys.fail_profile_create(unsupported, reason);
-                } else if feedback_allowed {
-                    let mut handled = false;
-                    let action = match &kind {
-                        RequestKind::KeyCreate => Some(KeySubmitAction::CreateKey),
-                        RequestKind::KeyUpdate => self
-                            .keys
-                            .edit
-                            .key_id
-                            .clone()
-                            .map(|key_id| KeySubmitAction::UpdateKey { key_id }),
-                        _ => None,
-                    };
-                    if let Some(action) = action {
-                        if let Some(message) = self.keys.note_key_failure(&action) {
-                            self.last_error = Some(message.clone());
-                            self.last_action = Some(format!("操作失败：{message}"));
-                            self.last_action_is_error = true;
-                            self.keys.set_error(message);
-                            handled = true;
-                        }
-                    }
-                    if !handled {
-                        self.fail(&kind, err.to_string());
-                    }
-                    if seq > 0 {
-                        self.last_feedback_seq = seq;
-                    }
                 } else {
-                    self.restore_feedback(before);
+                    let is_profiles_list = matches!(kind, RequestKind::ProfilesList);
+                    if is_profiles_list && !stale_state {
+                        self.keys.set_profile_load_failed(err.to_string());
+                    }
+                    if feedback_allowed && !stale_state {
+                        let mut handled = false;
+                        let action = match &kind {
+                            RequestKind::KeyCreate => Some(KeySubmitAction::CreateKey),
+                            RequestKind::KeyUpdate => self
+                                .keys
+                                .edit
+                                .key_id
+                                .clone()
+                                .map(|key_id| KeySubmitAction::UpdateKey { key_id }),
+                            _ => None,
+                        };
+                        if let Some(action) = action {
+                            if let Some(message) = self.keys.note_key_failure(&action) {
+                                self.last_error = Some(message.clone());
+                                self.last_action = Some(format!("操作失败：{message}"));
+                                self.last_action_is_error = true;
+                                self.keys.set_error(message);
+                                handled = true;
+                            }
+                        }
+                        if !handled {
+                            self.fail(&kind, err.to_string());
+                        }
+                        if seq > 0 {
+                            self.last_feedback_seq = seq;
+                        }
+                    } else {
+                        self.restore_feedback(before);
+                    }
                 }
                 if seq > 0 {
                     for d in domains {
+                        // Failed profile-list loads must not block an older
+                        // in-flight success from recovering the list state.
+                        if matches!(kind, RequestKind::ProfilesList) && d == "keys_profiles" {
+                            continue;
+                        }
                         let entry = self.domain_seq.entry(d).or_insert(0);
                         if *entry < seq {
                             *entry = seq;
@@ -3253,6 +3301,207 @@ mod tests {
         model.on_field_focused(TextFieldId::KeyName);
         assert!(model.keys.profile_dropdown.is_none());
         assert_eq!(model.keys.wizard.profile, "Same");
+    }
+
+    #[test]
+    fn test_stale_profiles_responses_do_not_regress_state() {
+        use crate::model::keys::{KeySubmitAction, ProfileLoadState};
+        // Newer success followed by older failure stays Loaded.
+        let mut model = AppModel::default();
+        let older = model.issue_request(AppModel::profiles_request().background());
+        let newer = model.issue_request(AppModel::profiles_request().background());
+        model.apply_response(&newer, Ok(profile_list_value()));
+        assert_eq!(model.keys.profile_load, ProfileLoadState::Loaded);
+        model.apply_response(&older, Err(remote_error("upstream_unavailable", "down")));
+        assert_eq!(model.keys.profile_load, ProfileLoadState::Loaded);
+        assert_eq!(model.keys.error, None);
+
+        // Newer failure followed by older success recovers and resumes pending submit.
+        let mut recovered = AppModel::default();
+        recovered.keys.wizard.name = "k".into();
+        recovered.keys.wizard.profile = "Work".into();
+        recovered.submit_key_create();
+        let first_spec = recovered.take_queued_requests().into_iter().next().unwrap();
+        let older = recovered.issue_request(first_spec);
+        let newer = recovered.issue_request(AppModel::profiles_request().background());
+        recovered.apply_response(&newer, Err(remote_error("upstream_unavailable", "down")));
+        assert!(matches!(recovered.keys.profile_load, ProfileLoadState::Failed(_)));
+        assert_eq!(recovered.keys.pending_submit, Some(KeySubmitAction::CreateKey));
+        recovered.apply_response(&older, Ok(profile_list_value()));
+        assert_eq!(recovered.keys.profile_load, ProfileLoadState::Loaded);
+        let q = recovered.take_queued_requests();
+        assert_eq!(q.len(), 1);
+        assert_eq!(q[0].method, "keys.create");
+        assert_eq!(q[0].params["profile"], "Work");
+
+        // A newer profiles.list success while profiles.create is in flight must
+        // not make the create response stale or drop its continuation.
+        let mut race = AppModel::default();
+        seed_profiles(&mut race);
+        race.keys.wizard.name = "k".into();
+        race.keys.wizard.profile = "NewOne".into();
+        race.submit_key_create();
+        let create_spec = race.start_profile_create().expect("create spec");
+        let create_issued = race.issue_request(create_spec);
+        let refresh = race.issue_request(AppModel::profiles_request().background());
+        race.apply_response(&refresh, Ok(profile_list_value()));
+        race.apply_response(&create_issued, Ok(json!({"id": "p-new", "name": "NewOne"})));
+        assert!(race.keys.profile_dialog.is_none(), "create response must still close dialog");
+        assert!(race.keys.profiles.iter().any(|p| p.id == "p-new"));
+        let q = race.take_queued_requests();
+        assert!(q.iter().any(|s| s.method == "keys.create" && s.params["profile"] == "p-new"));
+    }
+
+    #[test]
+    fn test_keys_refresh_after_profile_created_key_failure_preserves_edit_selection() {
+        use crate::model::keys::{KeySubmitAction, PROFILE_CREATED_KEY_FAILED_TEXT};
+        let mut model = AppModel::default();
+        seed_profiles(&mut model);
+        model.apply_result(
+            RequestKind::KeysList,
+            Ok(json!({"keys": [ok_key_json("k1", "one", "Default")]})),
+        );
+        model.keys.select("k1");
+        model.keys.edit.profile = "NewOne".into();
+        model.submit_key_update();
+        let create_spec = model.start_profile_create().expect("create spec");
+        let issued = model.issue_request(create_spec);
+        model.apply_response(&issued, Ok(json!({"id": "p-new", "name": "NewOne"})));
+        let q = model.take_queued_requests();
+        let update_spec = q.into_iter().find(|s| s.method == "keys.update").unwrap();
+        assert_eq!(update_spec.params["profile"], "p-new");
+        // The queued profiles.list refresh arrives with the new profile.
+        let refresh_spec = model.issue_request(AppModel::profiles_request().background());
+        model.apply_response(
+            &refresh_spec,
+            Ok(json!({"profiles": [
+                {"id": "Default", "name": "Desk User", "is_default": true},
+                {"id": "Work", "name": "Work", "is_default": false},
+                {"id": "p-new", "name": "NewOne", "is_default": false}
+            ]})),
+        );
+        let issued_update = model.issue_request(update_spec);
+        model.apply_response(&issued_update, Err(remote_error("store_unavailable", "disk full")));
+        assert_eq!(model.keys.error.as_deref(), Some(PROFILE_CREATED_KEY_FAILED_TEXT));
+        assert_eq!(model.keys.edit.profile, "NewOne");
+        assert_eq!(model.keys.edit.profile_id.as_deref(), Some("p-new"));
+        assert_eq!(
+            model.keys.profile_created_flow.as_ref().map(|f| f.action.clone()),
+            Some(KeySubmitAction::UpdateKey { key_id: "k1".into() })
+        );
+
+        // A later keys.list refresh must not reset the edit form to the old key profile.
+        let list_spec = model.issue_request(AppModel::keys_list_request().background());
+        model.apply_response(
+            &list_spec,
+            Ok(json!({"keys": [ok_key_json("k1", "one", "Default")]})),
+        );
+        assert_eq!(model.keys.edit.profile, "NewOne");
+        assert_eq!(model.keys.edit.profile_id.as_deref(), Some("p-new"));
+        assert_eq!(model.keys.error.as_deref(), Some(PROFILE_CREATED_KEY_FAILED_TEXT));
+        assert!(model.keys.profile_created_flow.is_some());
+    }
+
+    #[test]
+    fn test_profile_create_continuation_failure_and_modal_mutation_guards() {
+        use crate::model::keys::{ProfileCreateDialogState, PROFILE_CREATED_KEY_FAILED_TEXT};
+        let mut model = AppModel::default();
+        seed_profiles(&mut model);
+        model.apply_result(
+            RequestKind::KeysList,
+            Ok(json!({"keys": [ok_key_json("k1", "one", "Default"), ok_key_json("k2", "two", "Work")]})),
+        );
+        model.keys.select("k1");
+        model.keys.edit.profile = "NewOne".into();
+        model.submit_key_update();
+        assert!(model.keys.profile_dialog.is_some());
+        // While the dialog is open, selection and new submit clicks are ignored.
+        model.keys.select("k2");
+        assert_eq!(model.keys.edit.key_id.as_deref(), Some("k1"));
+        let dialog_before = model.keys.profile_dialog.clone();
+        model.submit_key_create();
+        assert_eq!(model.keys.profile_dialog, dialog_before);
+        assert!(model.take_queued_requests().is_empty());
+
+        // If the Key form is invalid when profiles.create returns, the Profile
+        // is still created/persisted but feedback reports Key save failure.
+        let spec = model.start_profile_create().expect("spec");
+        model.keys.keys.clear();
+        let issued = model.issue_request(spec);
+        model.apply_response(&issued, Ok(json!({"id": "p-new", "name": "NewOne"})));
+        assert_eq!(model.keys.profile_dialog, None);
+        assert_eq!(model.keys.error.as_deref(), Some(PROFILE_CREATED_KEY_FAILED_TEXT));
+        assert!(model.last_action_is_error);
+        assert!(model.keys.profiles.iter().any(|p| p.id == "p-new"));
+        let _ = ProfileCreateDialogState::Creating;
+    }
+
+    #[test]
+    fn test_pending_update_aborts_if_selection_changed() {
+        use crate::model::keys::{ProfileLoadState, KeySubmitAction};
+        let mut model = AppModel::default();
+        model.apply_result(
+            RequestKind::KeysList,
+            Ok(json!({"keys": [ok_key_json("k1", "one", "Default"), ok_key_json("k2", "two", "Work")]})),
+        );
+        model.keys.select("k1");
+        model.keys.profile_load = ProfileLoadState::Loading;
+        model.keys.edit.profile = "Work".into();
+        model.submit_key_update();
+        assert_eq!(
+            model.keys.pending_submit,
+            Some(KeySubmitAction::UpdateKey { key_id: "k1".into() })
+        );
+        model.keys.select("k2");
+        let spec = model.issue_request(AppModel::profiles_request());
+        model.apply_response(&spec, Ok(profile_list_value()));
+        let q = model.take_queued_requests();
+        assert!(!q.iter().any(|s| matches!(s.kind, RequestKind::KeyUpdate)), "stale target key must not be updated: {q:?}");
+        assert!(model.keys.pending_submit.is_none());
+    }
+
+    #[test]
+    fn test_flow_cleared_when_profile_selection_changes() {
+        use crate::model::keys::ProfileField;
+        let mut model = AppModel::default();
+        seed_profiles(&mut model);
+        model.keys.wizard.name = "k".into();
+        model.keys.wizard.profile = "NewOne".into();
+        model.submit_key_create();
+        let spec = model.start_profile_create().unwrap();
+        let issued = model.issue_request(spec);
+        model.apply_response(&issued, Ok(json!({"id": "p-new", "name": "NewOne"})));
+        assert!(model.keys.profile_created_flow.is_some());
+        model.keys.wizard.profile = "Work".into();
+        model.keys.on_profile_text_changed(ProfileField::Create);
+        assert!(model.keys.profile_created_flow.is_none());
+
+        let mut hidden = AppModel::default();
+        seed_profiles(&mut hidden);
+        hidden.keys.wizard.name = "k".into();
+        hidden.keys.wizard.profile = "NewOne".into();
+        hidden.submit_key_create();
+        let spec = hidden.start_profile_create().unwrap();
+        let issued = hidden.issue_request(spec);
+        hidden.apply_response(&issued, Ok(json!({"id": "p-new", "name": "NewOne"})));
+        assert!(hidden.keys.profile_created_flow.is_some());
+        hidden.keys.on_wizard_hidden();
+        assert!(hidden.keys.profile_created_flow.is_none());
+    }
+
+    #[test]
+    fn test_profile_load_error_clears_after_successful_retry() {
+        use crate::model::keys::ProfileLoadState;
+        let mut model = AppModel::default();
+        model.keys.set_profile_load_failed("down");
+        model.keys.set_error("Profile 列表加载失败");
+        model.retry_profiles_load();
+        let q = model.take_queued_requests();
+        assert_eq!(q.len(), 1);
+        let issued = model.issue_request(q.into_iter().next().unwrap());
+        model.apply_response(&issued, Ok(profile_list_value()));
+        assert_eq!(model.keys.profile_load, ProfileLoadState::Loaded);
+        assert_eq!(model.keys.error, None);
     }
 
     #[test]

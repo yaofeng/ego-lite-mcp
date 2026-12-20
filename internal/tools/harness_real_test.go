@@ -855,4 +855,11 @@ func TestProfileCreateOpAgainstSanitizedRuntimeSamples(t *testing.T) {
 	if _, opErr := h.adapter.RunOp(ctx, "profile_create", map[string]any{"name": "Old Runtime"}, 15*time.Second, nil); opErr == nil || opErr.Code != "profile_create_unsupported" {
 		t.Errorf("missing createProfile err = %v, want profile_create_unsupported", opErr)
 	}
+
+	// A createProfile result without an id is a protocol error.
+	t.Setenv("HARNESS_NO_CREATE_PROFILE", "0")
+	t.Setenv("HARNESS_CREATE_PROFILE_EMPTY_ID", "1")
+	if _, opErr := h.adapter.RunOp(ctx, "profile_create", map[string]any{"name": "No Id"}, 15*time.Second, nil); opErr == nil || opErr.Code != "upstream_protocol_error" {
+		t.Errorf("empty createProfile id err = %v, want upstream_protocol_error", opErr)
+	}
 }

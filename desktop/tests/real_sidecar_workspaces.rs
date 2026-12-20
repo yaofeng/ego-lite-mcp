@@ -205,7 +205,8 @@ fn start_sidecar() -> Result<TestSidecar, String> {
         .env(
             "FAKEGO_PROFILES_STATE",
             data_dir.join("fakeego-profiles.json").to_string_lossy().to_string(),
-        );
+        )
+        .env("FAKEGO_PROFILE_CREATED_ID", "profile-created-9");
     let sidecar = Arc::new(Sidecar::spawn(config).map_err(|e| format!("spawn egomcp: {e}"))?);
     let events = sidecar
         .take_events()
@@ -343,6 +344,7 @@ fn four_workspaces_drive_real_go_sidecar() {
     let created = run_spec(&sidecar, &mut model, AppModel::profile_create_request("QA Profile"))
         .expect("profiles.create");
     let created_id = created["id"].as_str().expect("created profile id").to_string();
+    assert_eq!(created_id, "profile-created-9", "runtime-returned ID is preserved, not the name");
     assert_eq!(created["name"], "QA Profile");
     run_spec(&sidecar, &mut model, AppModel::profiles_request()).expect("profiles.list refresh");
     assert!(model.keys.profiles.iter().any(|p| p.id == created_id));

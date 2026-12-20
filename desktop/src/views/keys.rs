@@ -213,7 +213,7 @@ pub(crate) fn render(
                 .gap(px(8.0))
                 .child(
                     button("keys-create-submit", "创建 Key", theme)
-                        .on_click(cx.listener(|view, _, _, cx| view.create_key(cx))),
+                        .on_click(cx.listener(|view, _, window, cx| view.create_key(window, cx))),
                 )
                 .child(
                     secondary_button("keys-create-cancel", "取消", theme)
@@ -474,7 +474,7 @@ pub(crate) fn render(
             view.record_control(
                 "key-save-edit",
                 button("key-save-edit", "保存权限", theme)
-                    .on_click(cx.listener(|view, _, _, cx| view.save_key_edit(cx))),
+                    .on_click(cx.listener(|view, _, window, cx| view.save_key_edit(window, cx))),
             ),
         );
         content = content.child(

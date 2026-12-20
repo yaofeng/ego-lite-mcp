@@ -123,6 +123,8 @@ pub(crate) struct AppView {
     pub(crate) model: SharedAppModel,
     pub(crate) slot: Arc<SidecarSlot>,
     pub(crate) focused_field: Option<TextFieldId>,
+    root_focus: FocusHandle,
+    profile_dialog_return_focus: Option<TextFieldId>,
     field_focus: HashMap<TextFieldId, FocusHandle>,
     theme_state: ThemeState,
     appearance_sub: Option<Subscription>,
@@ -173,6 +175,8 @@ impl AppView {
             model,
             slot,
             focused_field: None,
+            root_focus: cx.focus_handle(),
+            profile_dialog_return_focus: None,
             field_focus,
             theme_state: ThemeState::new(prefs.theme, SystemAppearance::Light),
             appearance_sub: None,
@@ -472,12 +476,13 @@ impl AppView {
         &mut self,
         id: TextFieldId,
         event: &KeyDownEvent,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let key = event.keystroke.key.as_str();
         if self.model.borrow().keys.profile_dialog.is_some() {
             if key == "escape" {
-                self.profile_dialog_cancel(cx);
+                self.profile_dialog_cancel(window, cx);
             }
             return;
         }
@@ -507,12 +512,36 @@ impl AppView {
     pub(crate) fn on_global_key(
         &mut self,
         event: &KeyDownEvent,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if event.keystroke.key.as_str() == "escape"
-            && self.model.borrow_mut().handle_escape()
-        {
-            cx.notify();
+        if event.keystroke.key.as_str() == "escape" {
+            let had_dialog = self.model.borrow().keys.profile_dialog.is_some();
+            if self.model.borrow_mut().handle_escape() {
+                if had_dialog {
+                    self.restore_profile_dialog_focus(window, cx);
+                }
+                cx.notify();
+            }
+        }
+    }
+
+    fn focus_profile_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.profile_dialog_return_focus.is_none() {
+            self.profile_dialog_return_focus = self.focused_field.take();
+        }
+        let handle = self.root_focus.clone();
+        window.focus(&handle, cx);
+    }
+
+    fn restore_profile_dialog_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.model.borrow().keys.profile_dialog.is_some() {
+            return;
+        }
+        if let Some(field) = self.profile_dialog_return_focus.take() {
+            self.focused_field = Some(field);
+            let handle = self.field_focus(field);
+            window.focus(&handle, cx);
         }
     }
 
@@ -658,6 +687,9 @@ impl AppView {
         if !specs.is_empty() {
             self.send_specs(cx, specs);
         }
+        if self.model.borrow().keys.profile_dialog.is_none() {
+            self.profile_dialog_return_focus = None;
+        }
         cx.notify();
     }
 
@@ -739,8 +771,11 @@ impl AppView {
         cx.notify();
     }
 
-    pub(crate) fn create_key(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn create_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.model.borrow_mut().submit_key_create();
+        if self.model.borrow().keys.profile_dialog.is_some() {
+            self.focus_profile_dialog(window, cx);
+        }
         self.flush_model_requests(cx);
     }
 
@@ -771,8 +806,11 @@ impl AppView {
         self.send_spec(cx, AppModel::key_revoke_request(id));
     }
 
-    pub(crate) fn save_key_edit(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn save_key_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.model.borrow_mut().submit_key_update();
+        if self.model.borrow().keys.profile_dialog.is_some() {
+            self.focus_profile_dialog(window, cx);
+        }
         self.flush_model_requests(cx);
     }
 
@@ -814,15 +852,21 @@ impl AppView {
         self.flush_model_requests(cx);
     }
 
-    pub(crate) fn profile_dialog_cancel(&mut self, cx: &mut Context<Self>) {
-        self.model.borrow_mut().cancel_profile_create();
+    pub(crate) fn profile_dialog_cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let closed = self.model.borrow_mut().cancel_profile_create();
+        if closed {
+            self.restore_profile_dialog_focus(window, cx);
+        }
         cx.notify();
     }
 
-    pub(crate) fn profile_dialog_primary(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn profile_dialog_primary(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let spec = self.model.borrow_mut().profile_dialog_primary();
         if let Some(spec) = spec {
             self.send_spec(cx, spec);
+        }
+        if self.model.borrow().keys.profile_dialog.is_none() {
+            self.restore_profile_dialog_focus(window, cx);
         }
         self.flush_model_requests(cx);
     }
@@ -1193,6 +1237,7 @@ impl Render for AppView {
             None
         };
 
+        let root_focus = self.root_focus.clone();
         div()
             .id("app-root")
             .relative()
@@ -1203,8 +1248,9 @@ impl Render for AppView {
             .text_color(rgb(theme.text))
             .font_family(theme::ui_font_family())
             .text_size(px(12.0))
-            .on_key_down(cx.listener(|view, event: &KeyDownEvent, _window, cx| {
-                view.on_global_key(event, cx);
+            .track_focus(&root_focus)
+            .on_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
+                view.on_global_key(event, window, cx);
             }))
             .child(views::shell::sidebar(self, &model, &theme, cx))
             .child(content_area)

@@ -386,6 +386,9 @@ if (process.env.HARNESS_NO_CREATE_PROFILE !== '1') {
       e.code = 'invalid_params';
       throw e;
     }
+    if (process.env.HARNESS_CREATE_PROFILE_EMPTY_ID === '1') {
+      return { id: '', name: trimmed };
+    }
     const id = 'profile-' + (state.nextProfileId++);
     const prof = { id, name: trimmed, isDefault: false };
     state.profiles.push(prof);

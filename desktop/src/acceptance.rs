@@ -143,7 +143,7 @@ fn model_json(m: &AppModel) -> Value {
                 "field": d.field.key(),
                 "active_index": d.active_index,
                 "hint": d.hint,
-                "options": m.keys.filtered_profile_options(d.field).iter().map(|o| json!({
+                "options": m.keys.dropdown_profile_options(d.field).iter().map(|o| json!({
                     "id": o.profile.id, "name": o.profile.name,
                     "is_default": o.profile.is_default,
                     "duplicate_name": o.duplicate_name,
@@ -286,6 +286,18 @@ fn build_spec(v: &Value) -> Result<RequestSpec, String> {
         }
         "keys_list" => ("keys.list", RequestKind::KeysList, json!({})),
         "profiles_list" => ("profiles.list", RequestKind::ProfilesList, json!({})),
+        "profiles_create" => {
+            let name = default_params
+                .get("name")
+                .and_then(|x| x.as_str())
+                .unwrap_or("New Profile")
+                .to_string();
+            (
+                "profiles.create",
+                RequestKind::ProfileCreate { name: name.clone() },
+                json!({"name": name}),
+            )
+        }
         "key_revoke" => ("keys.revoke", RequestKind::KeyRevoke { id: id_arg.clone() }, json!({"id": id_arg})),
         "settings_get" => ("settings.get", RequestKind::SettingsGet, json!({})),
         "settings_update" => ("settings.update", RequestKind::SettingsUpdate, json!({})),

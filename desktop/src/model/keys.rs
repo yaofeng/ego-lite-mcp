@@ -308,6 +308,9 @@ pub struct ProfileDropdownState {
     pub field: ProfileField,
     pub active_index: Option<usize>,
     pub hint: Option<String>,
+    /// When the field already holds a selected display value, focusing shows
+    /// all existing profiles until the user edits the query.
+    pub ignore_filter: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -322,6 +325,7 @@ pub struct KeyWizard {
     pub name: String,
     pub profile: String,
     pub profile_id: Option<String>,
+    pub profile_touched: bool,
     pub scopes: Vec<String>,
     pub advanced: AdvancedCaps,
     pub advanced_ack: bool,
@@ -334,6 +338,7 @@ impl Default for KeyWizard {
             name: String::new(),
             profile: "Default".into(),
             profile_id: None,
+            profile_touched: false,
             scopes: standard_scopes(),
             advanced: AdvancedCaps::default(),
             advanced_ack: false,
@@ -465,6 +470,9 @@ impl KeysState {
     }
 
     pub fn select(&mut self, id: &str) {
+        if self.profile_dialog.is_some() {
+            return;
+        }
         if let Some(flow) = self.profile_created_flow.as_ref() {
             let same_key = matches!(&flow.action, KeySubmitAction::UpdateKey { key_id } if key_id == id);
             if !same_key {
@@ -500,13 +508,20 @@ impl KeysState {
         if let Some(sel) = self.selected_id.clone() {
             if self.keys.iter().any(|k| k.id == sel) {
                 let previous_edit = self.edit.clone();
-                self.select(&sel);
-                self.edit.advanced_ack = previous_edit.advanced_ack;
+                let keep_created_selection = self.profile_created_flow.as_ref().is_some_and(|flow| {
+                    matches!(&flow.action, KeySubmitAction::UpdateKey { key_id } if key_id == &sel)
+                }) && previous_edit.key_id.as_deref() == Some(sel.as_str());
+                if !keep_created_selection {
+                    self.select(&sel);
+                    self.edit.advanced_ack = previous_edit.advanced_ack;
+                }
             } else {
                 self.selected_id = None;
             }
         }
-        self.error = None;
+        if self.profile_created_flow.is_none() {
+            self.error = None;
+        }
         Ok(())
     }
 
@@ -541,6 +556,9 @@ impl KeysState {
         }
         self.profiles = profiles;
         self.profile_load = ProfileLoadState::Loaded;
+        // Successful list load/retry resolves any prior Profile load error.
+        // Background lifecycle feedback is restored separately by AppModel.
+        self.error = None;
         self.sync_profile_forms();
         Ok(())
     }
@@ -592,11 +610,15 @@ impl KeysState {
     }
 
     pub fn duplicate_name_for(&self, profile: &ProfileInfo) -> bool {
-        let name = profile.name.trim();
+        let name = profile.name.trim().to_lowercase();
         if name.is_empty() {
             return false;
         }
-        self.profiles.iter().filter(|p| p.name.trim() == name).count() > 1
+        self.profiles
+            .iter()
+            .filter(|p| p.name.trim().to_lowercase() == name)
+            .count()
+            > 1
     }
 
     pub fn display_label_for(&self, profile: &ProfileInfo) -> String {
@@ -648,7 +670,11 @@ impl KeysState {
     }
 
     pub fn profile_match(&self, field: ProfileField) -> ProfileMatch {
-        match_profile_in(&self.profiles, self.profile_text(field))
+        match_profile_in(
+            &self.profiles,
+            self.profile_text(field),
+            self.profile_selected_id(field),
+        )
     }
 
     pub fn profile_hint_for(&self, field: ProfileField) -> Option<String> {
@@ -658,16 +684,42 @@ impl KeysState {
         }
     }
 
+    fn current_profile_is_value(&self, field: ProfileField) -> bool {
+        let text = self.profile_text(field).trim();
+        if text.is_empty() {
+            return true;
+        }
+        let Some(id) = self.profile_selected_id(field) else {
+            return false;
+        };
+        let Some(p) = self.profiles.iter().find(|p| p.id == id) else {
+            return false;
+        };
+        text.eq_ignore_ascii_case(&self.display_label_for(p))
+            || text.eq_ignore_ascii_case(&p.id)
+    }
+
+    pub fn dropdown_profile_options(&self, field: ProfileField) -> Vec<ProfileOption> {
+        if matches!(self.profile_dropdown.as_ref(), Some(dd) if dd.field == field && dd.ignore_filter)
+        {
+            self.sorted_profiles()
+        } else {
+            self.filtered_profile_options(field)
+        }
+    }
+
     pub fn open_profile_dropdown(&mut self, field: ProfileField) -> bool {
         let need_load = matches!(self.profile_load, ProfileLoadState::Idle);
         if need_load {
             self.profile_load = ProfileLoadState::Loading;
         }
         let hint = self.profile_hint_for(field);
+        let ignore_filter = self.current_profile_is_value(field);
         self.profile_dropdown = Some(ProfileDropdownState {
             field,
             active_index: None,
             hint,
+            ignore_filter,
         });
         need_load
     }
@@ -675,10 +727,12 @@ impl KeysState {
     pub fn ensure_profile_dropdown(&mut self, field: ProfileField) {
         if !matches!(self.profile_dropdown.as_ref(), Some(d) if d.field == field) {
             let hint = self.profile_hint_for(field);
+            let ignore_filter = self.current_profile_is_value(field);
             self.profile_dropdown = Some(ProfileDropdownState {
                 field,
                 active_index: None,
                 hint,
+                ignore_filter,
             });
         }
     }
@@ -693,17 +747,39 @@ impl KeysState {
             if dd.field == field {
                 dd.hint = hint;
                 dd.active_index = None;
+                dd.ignore_filter = false;
             }
         }
     }
 
     pub fn on_profile_text_changed(&mut self, field: ProfileField) {
+        if field == ProfileField::Create {
+            self.wizard.profile_touched = true;
+        }
         let selected = match self.profile_match(field) {
             ProfileMatch::Resolved { id, .. } => Some(id),
             _ => None,
         };
-        self.set_profile_selected_only(field, selected);
+        self.set_profile_selected_only(field, selected.clone());
+        self.maybe_clear_profile_created_flow(field, selected.as_deref());
         self.refresh_profile_dropdown_hint(field);
+    }
+
+    fn maybe_clear_profile_created_flow(&mut self, field: ProfileField, selected_id: Option<&str>) {
+        let applies = match (&self.profile_created_flow, field) {
+            (Some(flow), ProfileField::Create) => matches!(flow.action, KeySubmitAction::CreateKey),
+            (Some(flow), ProfileField::Edit) => matches!(flow.action, KeySubmitAction::UpdateKey { .. }),
+            _ => false,
+        };
+        if applies {
+            let flow_id = self
+                .profile_created_flow
+                .as_ref()
+                .map(|f| f.profile_id.clone());
+            if flow_id.as_deref() != selected_id {
+                self.profile_created_flow = None;
+            }
+        }
     }
 
     pub fn adopt_profile_match(&mut self, field: ProfileField) -> bool {
@@ -723,6 +799,9 @@ impl KeysState {
         let prev_id = self.profile_selected_id(field).map(str::to_string);
         let prev_text = self.profile_text(field).to_string();
         self.set_profile_form(field, display.clone(), Some(profile.id.clone()));
+        if field == ProfileField::Create {
+            self.wizard.profile_touched = true;
+        }
         self.profile_dropdown = None;
         if let Some(flow) = self.profile_created_flow.as_ref() {
             if flow.profile_id != profile.id {
@@ -755,7 +834,7 @@ impl KeysState {
                 if !matches!(self.profile_load, ProfileLoadState::Loaded) {
                     return true;
                 }
-                let options = self.filtered_profile_options(field);
+                let options = self.dropdown_profile_options(field);
                 let next = if options.is_empty() {
                     None
                 } else if key == "down" {
@@ -780,7 +859,7 @@ impl KeysState {
                 if !matches!(self.profile_load, ProfileLoadState::Loaded) {
                     return true;
                 }
-                let options = self.filtered_profile_options(field);
+                let options = self.dropdown_profile_options(field);
                 if let Some(idx) = dd.active_index {
                     if let Some(opt) = options.get(idx) {
                         self.select_profile(field, &opt.profile.id);
@@ -788,9 +867,8 @@ impl KeysState {
                     }
                 }
                 match self.profile_match(field) {
-                    ProfileMatch::Resolved { id, display } => {
-                        self.set_profile_form(field, display, Some(id));
-                        self.profile_dropdown = None;
+                    ProfileMatch::Resolved { id, .. } => {
+                        let _ = self.select_profile(field, &id);
                     }
                     ProfileMatch::Ambiguous => {
                         if let Some(d) = self.profile_dropdown.as_mut() {
@@ -870,6 +948,9 @@ impl KeysState {
         };
         let display = self.display_label_for(&created_profile);
         self.set_profile_form(dialog.field, display, Some(id.clone()));
+        if dialog.field == ProfileField::Create {
+            self.wizard.profile_touched = true;
+        }
         self.profile_dialog = None;
         self.profile_dropdown = None;
         self.pending_submit = None;
@@ -892,7 +973,14 @@ impl KeysState {
             }
             _ => false,
         };
-        if matches {
+        if !matches {
+            return None;
+        }
+        let bound = match &flow.action {
+            KeySubmitAction::CreateKey => self.wizard.profile_id.as_deref(),
+            KeySubmitAction::UpdateKey { .. } => self.edit.profile_id.as_deref(),
+        };
+        if bound == Some(flow.profile_id.as_str()) {
             Some(PROFILE_CREATED_KEY_FAILED_TEXT.to_string())
         } else {
             None
@@ -910,17 +998,16 @@ impl KeysState {
         if matches!(self.profile_dropdown.as_ref(), Some(d) if d.field == ProfileField::Create) {
             self.profile_dropdown = None;
         }
+        if matches!(
+            self.profile_created_flow.as_ref(),
+            Some(flow) if matches!(flow.action, KeySubmitAction::CreateKey)
+        ) {
+            self.profile_created_flow = None;
+        }
     }
 
     fn sync_profile_forms(&mut self) {
-        let wizard_text = self.wizard.profile.trim().to_string();
-        if wizard_text.is_empty() || wizard_text == "Default" {
-            if let Some(dp) = self.profiles.iter().find(|p| p.is_default).cloned() {
-                let display = self.display_label_for(&dp);
-                self.wizard.profile = display;
-                self.wizard.profile_id = Some(dp.id);
-            }
-        }
+        self.sync_wizard_profile_default();
         self.normalize_profile_field(ProfileField::Create);
         self.normalize_profile_field(ProfileField::Edit);
         if let Some(dd) = self.profile_dropdown.as_ref() {
@@ -931,6 +1018,52 @@ impl KeysState {
                 d.active_index = None;
             }
         }
+    }
+
+    /// Prefill the runtime is_default profile for an untouched wizard field.
+    /// With no runtime default, an untouched legacy "Default" value is cleared
+    /// (unless a profile actually matches it) so an empty list validates as
+    /// empty input instead of silently creating a Profile named Default.
+    fn sync_wizard_profile_default(&mut self) {
+        if self.wizard.profile_touched {
+            return;
+        }
+        let text = self.wizard.profile.trim().to_string();
+        if let Some(dp) = self.profiles.iter().find(|p| p.is_default).cloned() {
+            let is_selected = self.wizard.profile_id.as_deref() == Some(dp.id.as_str());
+            if text.is_empty() || text == "Default" || is_selected {
+                let display = self.display_label_for(&dp);
+                self.wizard.profile = display;
+                self.wizard.profile_id = Some(dp.id);
+            }
+        } else if text == "Default"
+            && !self
+                .profiles
+                .iter()
+                .any(|p| p.id.eq_ignore_ascii_case("Default") || p.name.eq_ignore_ascii_case("Default"))
+        {
+            self.wizard.profile.clear();
+            self.wizard.profile_id = None;
+        }
+    }
+
+    fn apply_runtime_default_wizard(&mut self) {
+        if let Some(dp) = self.profiles.iter().find(|p| p.is_default).cloned() {
+            let display = self.display_label_for(&dp);
+            self.wizard.profile = display;
+            self.wizard.profile_id = Some(dp.id);
+        } else if self
+            .profiles
+            .iter()
+            .any(|p| p.id.eq_ignore_ascii_case("Default") || p.name.eq_ignore_ascii_case("Default"))
+        {
+            self.wizard.profile = "Default".into();
+            self.wizard.profile_id = None;
+        } else {
+            self.wizard.profile.clear();
+            self.wizard.profile_id = None;
+        }
+        self.wizard.profile_touched = false;
     }
 
     fn normalize_profile_field(&mut self, field: ProfileField) {
@@ -1028,11 +1161,7 @@ impl KeysState {
         self.profile_dialog = None;
         self.show_wizard = false;
         self.wizard = KeyWizard::default();
-        if let Some(dp) = self.profiles.iter().find(|p| p.is_default).cloned() {
-            let display = self.display_label_for(&dp);
-            self.wizard.profile = display;
-            self.wizard.profile_id = Some(dp.id);
-        }
+        self.apply_runtime_default_wizard();
         if let Some(id) = self.one_time_secret.as_ref().map(|s| s.key_id.clone()) {
             self.select(&id);
         }
@@ -1148,15 +1277,24 @@ impl KeysState {
     }
 }
 
-fn match_profile_in(profiles: &[ProfileInfo], text: &str) -> ProfileMatch {
+fn match_profile_in(
+    profiles: &[ProfileInfo],
+    text: &str,
+    selected_id: Option<&str>,
+) -> ProfileMatch {
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return ProfileMatch::Empty;
     }
     let lower = trimmed.to_lowercase();
     let duplicate = |p: &ProfileInfo| {
-        let name = p.name.trim();
-        !name.is_empty() && profiles.iter().filter(|o| o.name.trim() == name).count() > 1
+        let name = p.name.trim().to_lowercase();
+        !name.is_empty()
+            && profiles
+                .iter()
+                .filter(|o| o.name.trim().to_lowercase() == name)
+                .count()
+                > 1
     };
     let label = |p: &ProfileInfo| {
         let name = if p.name.trim().is_empty() {
@@ -1170,31 +1308,27 @@ fn match_profile_in(profiles: &[ProfileInfo], text: &str) -> ProfileMatch {
             name.to_string()
         }
     };
+    // An explicit row selection/ID wins over text collisions with other
+    // profiles' IDs or display labels.
+    if let Some(sel) = selected_id {
+        if let Some(p) = profiles.iter().find(|p| p.id == sel) {
+            let lab = label(p);
+            if lower == lab.to_lowercase() {
+                return ProfileMatch::Resolved {
+                    id: p.id.clone(),
+                    display: lab,
+                };
+            }
+        }
+    }
     let id_matches: Vec<&ProfileInfo> = profiles
         .iter()
         .filter(|p| p.id.to_lowercase() == lower)
         .collect();
-    if id_matches.len() == 1 {
-        let p = id_matches[0];
-        return ProfileMatch::Resolved {
-            id: p.id.clone(),
-            display: label(p),
-        };
-    }
-    if id_matches.len() > 1 {
-        return ProfileMatch::Ambiguous;
-    }
     let label_matches: Vec<&ProfileInfo> = profiles
         .iter()
         .filter(|p| label(p).to_lowercase() == lower)
         .collect();
-    if label_matches.len() == 1 {
-        let p = label_matches[0];
-        return ProfileMatch::Resolved {
-            id: p.id.clone(),
-            display: label(p),
-        };
-    }
     let name_matches: Vec<&ProfileInfo> = profiles
         .iter()
         .filter(|p| {
@@ -1206,16 +1340,27 @@ fn match_profile_in(profiles: &[ProfileInfo], text: &str) -> ProfileMatch {
             name.to_lowercase() == lower
         })
         .collect();
-    match name_matches.len() {
-        0 => ProfileMatch::NotFound,
-        1 => {
-            let p = name_matches[0];
-            ProfileMatch::Resolved {
-                id: p.id.clone(),
-                display: label(p),
-            }
+    if id_matches.len() > 1 || label_matches.len() > 1 || name_matches.len() > 1 {
+        return ProfileMatch::Ambiguous;
+    }
+    let mut candidate: Option<&ProfileInfo> = None;
+    for p in id_matches
+        .iter()
+        .chain(label_matches.iter())
+        .chain(name_matches.iter())
+    {
+        match candidate {
+            None => candidate = Some(p),
+            Some(existing) if existing.id == p.id => {}
+            Some(_) => return ProfileMatch::Ambiguous,
         }
-        _ => ProfileMatch::Ambiguous,
+    }
+    match candidate {
+        Some(p) => ProfileMatch::Resolved {
+            id: p.id.clone(),
+            display: label(p),
+        },
+        None => ProfileMatch::NotFound,
     }
 }
 
@@ -1473,6 +1618,127 @@ mod tests {
         state.wizard.profile = "New One".into();
         let err = state.build_create_params().expect_err("loaded empty list rejects unknown");
         assert!(err.contains("profile_not_found"), "err = {err}");
+    }
+
+    #[test]
+    fn test_profile_selected_id_wins_over_id_name_collisions() {
+        // A profile ID can collide with another profile's display name.
+        let mut state = KeysState::new();
+        state.apply_profiles_result(&json!({"profiles": [
+            {"id": "Default", "name": "工作", "is_default": true},
+            {"id": "p1", "name": "Default", "is_default": false}
+        ]})).unwrap();
+        assert_eq!(state.wizard.profile, "工作");
+        assert_eq!(state.wizard.profile_id.as_deref(), Some("Default"));
+        state.wizard.name = "k".into();
+        // Typing the bare colliding value without choosing a row is ambiguous.
+        state.wizard.profile = "Default".into();
+        assert_eq!(state.profile_match(ProfileField::Create), ProfileMatch::Ambiguous);
+        assert!(state.build_create_params().unwrap_err().contains("请选择带 ID 的 Profile"));
+        // Choosing the p1 row records the ID and resolves to p1, not ID "Default".
+        assert!(state.select_profile(ProfileField::Create, "p1"));
+        assert_eq!(state.wizard.profile, "Default");
+        assert_eq!(state.wizard.profile_id.as_deref(), Some("p1"));
+        assert_eq!(state.build_create_params().unwrap()["profile"], json!("p1"));
+
+        // Default-profile name colliding with another profile's ID keeps the default.
+        let mut state2 = KeysState::new();
+        state2.apply_profiles_result(&json!({"profiles": [
+            {"id": "p0", "name": "Work", "is_default": true},
+            {"id": "Work", "name": "Other", "is_default": false}
+        ]})).unwrap();
+        assert_eq!(state2.wizard.profile, "Work");
+        assert_eq!(state2.wizard.profile_id.as_deref(), Some("p0"));
+
+        // Duplicate name where one profile's ID equals the shared name stays ambiguous.
+        let mut state3 = KeysState::new();
+        state3.apply_profiles_result(&json!({"profiles": [
+            {"id": "Same", "name": "Same", "is_default": true},
+            {"id": "p2", "name": "Same", "is_default": false}
+        ]})).unwrap();
+        state3.wizard.name = "k".into();
+        state3.wizard.profile = "Same".into();
+        assert_eq!(state3.profile_match(ProfileField::Create), ProfileMatch::Ambiguous);
+        assert!(state3.select_profile(ProfileField::Create, "p2"));
+        assert_eq!(state3.wizard.profile, "Same (p2)");
+        assert_eq!(state3.build_create_params().unwrap()["profile"], json!("p2"));
+
+        // A profile whose name collides with another profile's duplicate label
+        // is disambiguated by selected_id; typing the label is ambiguous.
+        let mut state4 = KeysState::new();
+        state4.apply_profiles_result(&json!({"profiles": [
+            {"id": "p2", "name": "Same", "is_default": true},
+            {"id": "p3", "name": "Same", "is_default": false},
+            {"id": "px", "name": "Same (p2)", "is_default": false}
+        ]})).unwrap();
+        state4.wizard.name = "k".into();
+        assert_eq!(state4.wizard.profile, "Same (p2)");
+        assert_eq!(state4.wizard.profile_id.as_deref(), Some("p2"));
+        state4.select_profile(ProfileField::Create, "p2");
+        assert_eq!(state4.wizard.profile, "Same (p2)");
+        assert_eq!(state4.build_create_params().unwrap()["profile"], json!("p2"));
+        state4.wizard.profile = "Same (p2)".into();
+        state4.wizard.profile_id = None;
+        assert_eq!(state4.profile_match(ProfileField::Create), ProfileMatch::Ambiguous);
+    }
+
+    #[test]
+    fn test_profile_case_insensitive_duplicate_names() {
+        let mut state = KeysState::new();
+        state.apply_profiles_result(&json!({"profiles": [
+            {"id": "p1", "name": "Work", "is_default": true},
+            {"id": "p2", "name": "work", "is_default": false}
+        ]})).unwrap();
+        let sorted = state.sorted_profiles();
+        assert!(sorted.iter().all(|o| o.duplicate_name), "case-only duplicates get IDs");
+        assert_eq!(sorted[0].display_label, "Work (p1)");
+        assert_eq!(sorted[1].display_label, "work (p2)");
+        state.wizard.name = "k".into();
+        state.wizard.profile = "Work".into();
+        assert_eq!(state.profile_match(ProfileField::Create), ProfileMatch::Ambiguous);
+        state.select_profile(ProfileField::Create, "p1");
+        assert_eq!(state.wizard.profile, "Work (p1)");
+        assert_eq!(state.build_create_params().unwrap()["profile"], json!("p1"));
+    }
+
+    #[test]
+    fn test_profile_empty_list_clears_untouched_default_and_keeps_user_clear() {
+        let mut state = KeysState::new();
+        assert_eq!(state.wizard.profile, "Default");
+        state.apply_profiles_result(&json!({"profiles": []})).unwrap();
+        assert_eq!(state.wizard.profile, "", "empty runtime must not leave fake Default value");
+        state.wizard.name = "k".into();
+        assert!(state.build_create_params().unwrap_err().contains("Profile 不能为空"));
+
+        // A loaded list without a default flag but with a Default ID still resolves.
+        let mut with_default_id = KeysState::new();
+        with_default_id.apply_profiles_result(&json!({"profiles": [
+            {"id": "Default", "name": "Desk", "is_default": false}
+        ]})).unwrap();
+        assert_eq!(with_default_id.wizard.profile, "Desk");
+        assert_eq!(with_default_id.wizard.profile_id.as_deref(), Some("Default"));
+
+        // User-cleared input survives a later refresh.
+        let mut cleared = KeysState::new();
+        cleared.apply_profiles_result(&profiles_value()).unwrap();
+        cleared.wizard.profile.clear();
+        cleared.on_profile_text_changed(ProfileField::Create);
+        cleared.apply_profiles_result(&profiles_value()).unwrap();
+        assert_eq!(cleared.wizard.profile, "");
+    }
+
+    #[test]
+    fn test_profile_focus_prefilled_shows_all_then_editing_filters() {
+        let mut state = KeysState::new();
+        state.apply_profiles_result(&profiles_value()).unwrap();
+        // Default profile is prefilled as a selected value; focusing shows all.
+        assert!(!state.open_profile_dropdown(ProfileField::Create), "already loaded");
+        assert_eq!(state.dropdown_profile_options(ProfileField::Create).len(), 5);
+        state.wizard.profile = "alp".into();
+        state.on_profile_text_changed(ProfileField::Create);
+        let opts = state.dropdown_profile_options(ProfileField::Create);
+        assert_eq!(opts.len(), 1);
+        assert_eq!(opts[0].profile.id, "P1");
     }
 
     #[test]
