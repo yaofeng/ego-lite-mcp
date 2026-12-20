@@ -186,6 +186,33 @@ impl AuditFilterForm {
         self.decisions.clear();
     }
 
+    pub fn has_active_filters(&self) -> bool {
+        !self.tool.trim().is_empty()
+            || !self.key_id.trim().is_empty()
+            || !self.session_id.trim().is_empty()
+            || !self.statuses.is_empty()
+            || !self.decisions.is_empty()
+    }
+
+    pub fn select_all_statuses(&mut self) {
+        self.statuses = AUDIT_STATUS_VALUES.iter().map(|v| v.to_string()).collect();
+    }
+
+    pub fn clear_statuses(&mut self) {
+        self.statuses.clear();
+    }
+
+    pub fn select_all_decisions(&mut self) {
+        self.decisions = AUDIT_DECISION_VALUES
+            .iter()
+            .map(|v| v.to_string())
+            .collect();
+    }
+
+    pub fn clear_decisions(&mut self) {
+        self.decisions.clear();
+    }
+
     pub fn status_label(&self) -> String {
         if self.statuses.is_empty() {
             "全部状态".to_string()
@@ -196,10 +223,20 @@ impl AuditFilterForm {
 
     pub fn decision_label(&self) -> String {
         if self.decisions.is_empty() {
-            "全部".to_string()
+            "全部决策".to_string()
         } else {
             format!("决策 · {}", self.decisions.len())
         }
+    }
+}
+
+/// Toolbar match count label: cap the displayed total at 500+ while keeping
+/// the actual `page.total` intact in the model.
+pub fn audit_match_count_label(total: usize) -> String {
+    if total > 500 {
+        "500+".to_string()
+    } else {
+        total.to_string()
     }
 }
 
@@ -727,7 +764,7 @@ mod tests {
     fn filter_form_multi_select_toggle_labels_and_clear() {
         let mut form = AuditFilterForm::default();
         assert_eq!(form.status_label(), "全部状态");
-        assert_eq!(form.decision_label(), "全部");
+        assert_eq!(form.decision_label(), "全部决策");
         assert!(form.toggle_status("error"));
         assert!(form.toggle_status("success"));
         assert_eq!(form.statuses, vec!["success".to_string(), "error".to_string()]);
@@ -755,7 +792,32 @@ mod tests {
         assert!(form.statuses.is_empty() && form.decisions.is_empty());
         assert!(form.tool.is_empty() && form.key_id.is_empty() && form.session_id.is_empty());
         assert_eq!(form.status_label(), "全部状态");
-        assert_eq!(form.decision_label(), "全部");
+        assert_eq!(form.decision_label(), "全部决策");
+    }
+
+    #[test]
+    fn filter_form_select_all_and_clear_for_multi_select_dropdowns() {
+        let mut form = AuditFilterForm::default();
+        assert!(!form.has_active_filters());
+        form.select_all_statuses();
+        assert_eq!(form.statuses, AUDIT_STATUS_VALUES);
+        assert_eq!(form.status_label(), "状态 · 4");
+        form.select_all_decisions();
+        assert_eq!(form.decisions, AUDIT_DECISION_VALUES);
+        assert_eq!(form.decision_label(), "决策 · 2");
+        assert!(form.has_active_filters());
+        form.clear_statuses();
+        assert!(form.statuses.is_empty());
+        assert_eq!(form.status_label(), "全部状态");
+        assert!(form.has_active_filters());
+        form.clear_decisions();
+        assert!(form.decisions.is_empty());
+        assert_eq!(form.decision_label(), "全部决策");
+        assert!(!form.has_active_filters());
+        assert_eq!(audit_match_count_label(0), "0");
+        assert_eq!(audit_match_count_label(500), "500");
+        assert_eq!(audit_match_count_label(501), "500+");
+        assert_eq!(audit_match_count_label(9999), "500+");
     }
 
     #[test]

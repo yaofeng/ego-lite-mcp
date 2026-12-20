@@ -4,17 +4,382 @@
 //! request detail expands inline inside the list, and sessions/approvals live
 //! in the right-hand panel (wide) or below the list (narrow).
 
-use gpui::{Context, FontWeight, IntoElement, div, img, prelude::*, px, rgb};
-
-use super::{
-    card_bg, error_box, faint, info_box, labeled_field, muted, named_id,
-    secondary_button, selectable_chip, status_pill, subheading,
+use gpui::{
+    ClickEvent, Context, Div, FontWeight, IntoElement, KeyDownEvent, MouseButton, Stateful, div,
+    img, prelude::*, px, rgb,
 };
+
+use super::{card_bg, error_box, faint, info_box, muted, named_id, secondary_button, status_pill, subheading};
 use crate::app::AppView;
-use crate::model::audit::{AUDIT_DECISION_VALUES, AUDIT_STATUS_VALUES, audit_status_label};
+use crate::model::audit::{
+    AUDIT_DECISION_VALUES, AUDIT_STATUS_VALUES, AuditFilterForm, audit_match_count_label,
+    audit_status_label,
+};
 use crate::model::overview as ov;
 use crate::model::{AppModel, AuditRecord, StatusTone, TextFieldId};
 use crate::theme::Theme;
+
+/// Desktop default scheme A (single-row compact filter bar) applies from this
+/// window width upward; narrower windows switch to scheme B (summary bar +
+/// expandable filter panel) so every control stays reachable.
+const FILTER_SCHEME_A_MIN_WIDTH: f32 = 1120.0;
+/// Within scheme B the filter panel uses two columns from this window width
+/// upward and folds to a single column below it.
+const FILTER_PANEL_TWO_COL_MIN_WIDTH: f32 = 760.0;
+
+fn shorten_text(value: &str, max_chars: usize) -> String {
+    let chars: Vec<char> = value.chars().collect();
+    if chars.len() <= max_chars {
+        value.to_string()
+    } else {
+        let head: String = chars[..max_chars.saturating_sub(1)].iter().collect();
+        format!("{head}…")
+    }
+}
+
+/// Compact in-control input for the filter toolbar: the label is folded into
+/// the placeholder/value so it never occupies a second line.
+fn compact_filter_text_field(
+    view: &AppView,
+    model: &AppModel,
+    theme: &Theme,
+    id: TextFieldId,
+    placeholder: &str,
+    cx: &mut Context<AppView>,
+) -> Stateful<Div> {
+    let value = model.field_text(id);
+    let focused = view.focused_field == Some(id);
+    let focus = view.field_focus(id);
+    let empty = value.is_empty();
+    let display: gpui::SharedString = if empty {
+        placeholder.to_string().into()
+    } else {
+        value.into()
+    };
+    let text_color = if empty {
+        rgb(theme.text_muted)
+    } else {
+        rgb(theme.text)
+    };
+    div()
+        .id(gpui::ElementId::Name(gpui::SharedString::from(format!(
+            "field-{}",
+            id.key()
+        ))))
+        .track_focus(&focus)
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |view, _: &gpui::MouseDownEvent, window, cx| {
+                view.focus_field(id, window, cx);
+            }),
+        )
+        .on_key_down(cx.listener(move |view, event: &KeyDownEvent, window, cx| {
+            view.on_field_key(id, event, window, cx);
+        }))
+        .h(px(32.0))
+        .w_full()
+        .min_w(px(0.0))
+        .px(px(9.0))
+        .flex()
+        .items_center()
+        .bg(rgb(theme.surface))
+        .text_color(text_color)
+        .text_size(px(11.5))
+        .border_1()
+        .border_color(if focused {
+            rgb(theme.focus_ring)
+        } else {
+            rgb(theme.border)
+        })
+        .rounded(px(7.0))
+        .cursor_text()
+        .child(div().min_w(px(0.0)).flex_1().truncate().child(display))
+}
+
+fn filter_dropdown_control(
+    id: &'static str,
+    label: String,
+    active: bool,
+    theme: &Theme,
+    on_click: impl Fn(&ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .h(px(32.0))
+        .w_full()
+        .min_w(px(0.0))
+        .px(px(9.0))
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(4.0))
+        .bg(rgb(if active { theme.accent_soft } else { theme.surface }))
+        .text_color(rgb(if active { theme.accent } else { theme.text_muted }))
+        .text_size(px(11.5))
+        .font_weight(FontWeight::MEDIUM)
+        .border_1()
+        .border_color(if active { rgb(theme.accent) } else { rgb(theme.border) })
+        .rounded(px(7.0))
+        .cursor_pointer()
+        .on_click(on_click)
+        .child(div().min_w(px(0.0)).flex_1().truncate().child(label))
+}
+
+fn match_count_block(view: &AppView, total: usize, theme: &Theme) -> impl IntoElement {
+    let label = audit_match_count_label(total);
+    view.record_control_flex_none(
+        "audit-match-count",
+        div()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .items_end()
+            .justify_center()
+            .gap(px(0.0))
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(theme.text))
+                    .child(format!("{label} 条")),
+            )
+            .child(
+                div()
+                    .text_size(px(9.5))
+                    .text_color(rgb(theme.text_faint))
+                    .child("最多 500 条"),
+            ),
+    )
+}
+
+fn filter_summary_chip(label: String, theme: &Theme) -> Div {
+    div()
+        .flex_none()
+        .px(px(6.0))
+        .py(px(2.0))
+        .bg(rgb(theme.surface_alt))
+        .border_1()
+        .border_color(rgb(theme.border))
+        .rounded(px(5.0))
+        .text_size(px(10.0))
+        .text_color(rgb(theme.text_muted))
+        .child(label)
+}
+
+fn panel_field(label: &str, theme: &Theme, input: impl IntoElement) -> impl IntoElement {
+    div()
+        .w_full()
+        .min_w(px(0.0))
+        .flex()
+        .flex_col()
+        .gap(px(6.0))
+        .child(faint(label, theme))
+        .child(input)
+}
+
+fn small_text_action(
+    id: &'static str,
+    label: &'static str,
+    theme: &Theme,
+    on_click: impl Fn(&ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex_none()
+        .px(px(8.0))
+        .py(px(3.0))
+        .bg(rgb(theme.surface))
+        .text_color(rgb(theme.text_muted))
+        .text_size(px(10.5))
+        .font_weight(FontWeight::MEDIUM)
+        .border_1()
+        .border_color(rgb(theme.border))
+        .rounded(px(6.0))
+        .cursor_pointer()
+        .on_click(on_click)
+        .child(label)
+}
+
+fn filter_option_checkbox(
+    view: &AppView,
+    id_prefix: &'static str,
+    value: &'static str,
+    label: &str,
+    selected: bool,
+    theme: &Theme,
+    on_click: impl Fn(&ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    let (fg, bg, border) = if selected {
+        (theme.accent, theme.accent_soft, theme.accent)
+    } else {
+        (theme.text_muted, theme.surface, theme.border)
+    };
+    let chip = div()
+        .id(named_id(id_prefix, value))
+        .flex_none()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(5.0))
+        .px(px(9.0))
+        .h(px(28.0))
+        .bg(rgb(bg))
+        .text_color(rgb(fg))
+        .text_size(px(11.5))
+        .font_weight(FontWeight::MEDIUM)
+        .border_1()
+        .border_color(rgb(border))
+        .rounded(px(7.0))
+        .cursor_pointer()
+        .on_click(on_click)
+        .child(
+            div()
+                .w(px(12.0))
+                .h(px(12.0))
+                .border_1()
+                .border_color(rgb(if selected {
+                    theme.accent
+                } else {
+                    theme.border_strong
+                }))
+                .rounded(px(3.0))
+                .bg(rgb(if selected { theme.accent } else { theme.surface }))
+                .text_color(rgb(theme.primary_text))
+                .text_size(px(9.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(if selected { "✓" } else { "" }),
+        )
+        .child(label.to_string());
+    view.record_control_flex_none(format!("{id_prefix}-{value}"), chip)
+}
+
+fn options_header(
+    view: &AppView,
+    title: &'static str,
+    select_all_id: &'static str,
+    clear_id: &'static str,
+    on_select_all: impl Fn(&ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+    on_clear: impl Fn(&ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+    theme: &Theme,
+) -> impl IntoElement {
+    div()
+        .w_full()
+        .min_w(px(0.0))
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(6.0))
+        .child(faint(title, theme))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child(view.record_control_flex_none(
+                    select_all_id,
+                    small_text_action(select_all_id, "全选", theme, on_select_all),
+                ))
+                .child(view.record_control_flex_none(
+                    clear_id,
+                    small_text_action(clear_id, "清空", theme, on_clear),
+                )),
+        )
+}
+
+fn render_status_options(
+    view: &AppView,
+    filter: &AuditFilterForm,
+    theme: &Theme,
+    cx: &mut Context<AppView>,
+) -> impl IntoElement {
+    let mut options = div()
+        .w_full()
+        .min_w(px(0.0))
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(px(6.0));
+    for value in AUDIT_STATUS_VALUES {
+        let selected = filter.statuses.iter().any(|v| v == value);
+        let v = value.to_string();
+        options = options.child(filter_option_checkbox(
+            view,
+            "audit-status-option",
+            value,
+            audit_status_label(value),
+            selected,
+            theme,
+            cx.listener(move |view, _, _, cx| view.toggle_audit_status(cx, &v)),
+        ));
+    }
+    div()
+        .w_full()
+        .min_w(px(0.0))
+        .flex()
+        .flex_col()
+        .gap(px(6.0))
+        .child(options_header(
+            view,
+            "状态（多选）",
+            "audit-status-select-all",
+            "audit-status-clear-selection",
+            cx.listener(|view, _, _, cx| view.audit_status_select_all(cx)),
+            cx.listener(|view, _, _, cx| view.audit_status_clear_selection(cx)),
+            theme,
+        ))
+        .child(options)
+}
+
+fn render_decision_options(
+    view: &AppView,
+    filter: &AuditFilterForm,
+    theme: &Theme,
+    cx: &mut Context<AppView>,
+) -> impl IntoElement {
+    let mut options = div()
+        .w_full()
+        .min_w(px(0.0))
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(px(6.0));
+    for value in AUDIT_DECISION_VALUES {
+        let selected = filter.decisions.iter().any(|v| v == value);
+        let v = value.to_string();
+        options = options.child(filter_option_checkbox(
+            view,
+            "audit-decision-option",
+            value,
+            value,
+            selected,
+            theme,
+            cx.listener(move |view, _, _, cx| view.toggle_audit_decision(cx, &v)),
+        ));
+    }
+    div()
+        .w_full()
+        .min_w(px(0.0))
+        .flex()
+        .flex_col()
+        .gap(px(6.0))
+        .child(options_header(
+            view,
+            "决策（多选）",
+            "audit-decision-select-all",
+            "audit-decision-clear-selection",
+            cx.listener(|view, _, _, cx| view.audit_decision_select_all(cx)),
+            cx.listener(|view, _, _, cx| view.audit_decision_clear_selection(cx)),
+            theme,
+        ))
+        .child(options)
+}
 
 fn stat_tile(label: &str, value: String, tone: StatusTone, theme: &Theme) -> impl IntoElement {
     let (fg, _) = super::tone_colors(theme, tone);
@@ -65,6 +430,452 @@ fn audit_tone(row: &AuditRecord) -> StatusTone {
     } else {
         StatusTone::Warning
     }
+}
+
+fn render_filter_panel(
+    view: &AppView,
+    model: &AppModel,
+    theme: &Theme,
+    cx: &mut Context<AppView>,
+    two_col: bool,
+) -> impl IntoElement {
+    let filter = &model.audit.filter_form;
+    let tool_field = panel_field(
+        "工具名",
+        theme,
+        view.record_control_in_wrapper(
+            "audit-tool-field",
+            div().w_full().min_w(px(0.0)),
+            compact_filter_text_field(
+                view,
+                model,
+                theme,
+                TextFieldId::AuditTool,
+                "全部工具",
+                cx,
+            ),
+        ),
+    );
+    let key_field = panel_field(
+        "Key ID",
+        theme,
+        view.record_control_in_wrapper(
+            "audit-key-field",
+            div().w_full().min_w(px(0.0)),
+            compact_filter_text_field(
+                view,
+                model,
+                theme,
+                TextFieldId::AuditKeyId,
+                "输入 Key ID",
+                cx,
+            ),
+        ),
+    );
+    let session_field = panel_field(
+        "会话 ID",
+        theme,
+        view.record_control_in_wrapper(
+            "audit-session-field",
+            div().w_full().min_w(px(0.0)),
+            compact_filter_text_field(
+                view,
+                model,
+                theme,
+                TextFieldId::AuditSessionId,
+                "输入会话 ID",
+                cx,
+            ),
+        ),
+    );
+    let status_active = !filter.statuses.is_empty();
+    let status_field = panel_field(
+        "状态（多选）",
+        theme,
+        view.record_control_in_wrapper(
+            "audit-status-dropdown",
+            div().w_full().min_w(px(0.0)),
+            filter_dropdown_control(
+                "audit-status-dropdown",
+                format!("{} ⌄", filter.status_label()),
+                status_active,
+                theme,
+                cx.listener(|view, _, _, cx| view.toggle_audit_status_menu(cx)),
+            ),
+        ),
+    );
+    let decision_active = !filter.decisions.is_empty();
+    let decision_field = panel_field(
+        "决策（多选）",
+        theme,
+        view.record_control_in_wrapper(
+            "audit-decision-dropdown",
+            div().w_full().min_w(px(0.0)),
+            filter_dropdown_control(
+                "audit-decision-dropdown",
+                format!("{} ⌄", filter.decision_label()),
+                decision_active,
+                theme,
+                cx.listener(|view, _, _, cx| view.toggle_audit_decision_menu(cx)),
+            ),
+        ),
+    );
+
+    let mut grid = div().w_full().min_w(px(0.0)).flex().flex_col().gap(px(10.0));
+    if two_col {
+        grid = grid
+            .child(
+                div()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .flex()
+                    .flex_row()
+                    .gap(px(10.0))
+                    .child(div().flex_1().min_w(px(0.0)).child(tool_field))
+                    .child(div().flex_1().min_w(px(0.0)).child(key_field)),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .flex()
+                    .flex_row()
+                    .gap(px(10.0))
+                    .child(div().flex_1().min_w(px(0.0)).child(session_field))
+                    .child(div().flex_1().min_w(px(0.0)).child(status_field)),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(10.0))
+                    .child(div().flex_1().min_w(px(0.0)).child(decision_field))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .child(faint(
+                                "修改条件后点击“查询”应用；实时事件不会改写筛选草稿。最多返回 500 条。",
+                                theme,
+                            )),
+                    ),
+            );
+    } else {
+        grid = grid
+            .child(tool_field)
+            .child(key_field)
+            .child(session_field)
+            .child(status_field)
+            .child(decision_field);
+    }
+
+    let mut panel = div()
+        .w_full()
+        .min_w(px(0.0))
+        .p(px(10.0))
+        .bg(rgb(theme.surface))
+        .border_1()
+        .border_color(rgb(theme.border))
+        .rounded(px(9.0))
+        .flex()
+        .flex_col()
+        .gap(px(10.0))
+        .child(
+            div()
+                .w_full()
+                .min_w(px(0.0))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(6.0))
+                .child(subheading("筛选条件", theme))
+                .child(faint("修改后点击“查询”", theme)),
+        )
+        .child(grid);
+    if view.audit_status_menu_open {
+        panel = panel.child(render_status_options(view, filter, theme, cx));
+    }
+    if view.audit_decision_menu_open {
+        panel = panel.child(render_decision_options(view, filter, theme, cx));
+    }
+    view.record_control_in_wrapper(
+        "audit-filter-panel",
+        div().w_full().min_w(px(0.0)),
+        panel,
+    )
+}
+
+fn render_filter_toolbar(
+    view: &AppView,
+    model: &AppModel,
+    theme: &Theme,
+    cx: &mut Context<AppView>,
+    window_width: f32,
+) -> impl IntoElement {
+    let audit = &model.audit;
+    let filter = &audit.filter_form;
+    let mut card = card_bg(theme)
+        .flex_none()
+        .w_full()
+        .min_w(px(0.0))
+        .p(px(8.0))
+        .flex()
+        .flex_col()
+        .gap(px(6.0));
+
+    if window_width >= FILTER_SCHEME_A_MIN_WIDTH {
+        let status_active = !filter.statuses.is_empty();
+        let decision_active = !filter.decisions.is_empty();
+        let row = div()
+            .w_full()
+            .min_w(px(0.0))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .child(view.record_control_in_wrapper(
+                "audit-tool-field",
+                div().flex_grow(1.2).min_w(px(116.0)),
+                compact_filter_text_field(
+                    view,
+                    model,
+                    theme,
+                    TextFieldId::AuditTool,
+                    "全部工具",
+                    cx,
+                ),
+            ))
+            .child(view.record_control_in_wrapper(
+                "audit-key-field",
+                div().flex_grow(1.1).min_w(px(122.0)),
+                compact_filter_text_field(
+                    view,
+                    model,
+                    theme,
+                    TextFieldId::AuditKeyId,
+                    "输入 Key ID",
+                    cx,
+                ),
+            ))
+            .child(view.record_control_in_wrapper(
+                "audit-session-field",
+                div().flex_grow(1.15).min_w(px(132.0)),
+                compact_filter_text_field(
+                    view,
+                    model,
+                    theme,
+                    TextFieldId::AuditSessionId,
+                    "输入会话 ID",
+                    cx,
+                ),
+            ))
+            .child(view.record_control_in_wrapper(
+                "audit-status-dropdown",
+                div().w(px(108.0)).flex_none(),
+                filter_dropdown_control(
+                    "audit-status-dropdown",
+                    format!("{} ⌄", filter.status_label()),
+                    status_active,
+                    theme,
+                    cx.listener(|view, _, _, cx| view.toggle_audit_status_menu(cx)),
+                ),
+            ))
+            .child(view.record_control_in_wrapper(
+                "audit-decision-dropdown",
+                div().w(px(108.0)).flex_none(),
+                filter_dropdown_control(
+                    "audit-decision-dropdown",
+                    format!("{} ⌄", filter.decision_label()),
+                    decision_active,
+                    theme,
+                    cx.listener(|view, _, _, cx| view.toggle_audit_decision_menu(cx)),
+                ),
+            ))
+            .child(view.record_control_flex_none(
+                "audit-filter-divider",
+                div()
+                    .flex_none()
+                    .w(px(1.0))
+                    .h(px(22.0))
+                    .bg(rgb(theme.border)),
+            ))
+            .child(view.record_control_flex_none(
+                "audit-query",
+                super::button("audit-query", "查询", theme)
+                    .on_click(cx.listener(|view, _, _, cx| view.audit_query(cx))),
+            ))
+            .child(view.record_control_flex_none(
+                "audit-clear",
+                secondary_button("audit-clear", "清除", theme)
+                    .on_click(cx.listener(|view, _, _, cx| view.audit_clear_filters(cx))),
+            ))
+            .child(match_count_block(view, audit.page.total, theme));
+        card = card.child(row);
+        if view.audit_status_menu_open {
+            card = card.child(render_status_options(view, filter, theme, cx));
+        }
+        if view.audit_decision_menu_open {
+            card = card.child(render_decision_options(view, filter, theme, cx));
+        }
+    } else {
+        let toggle_label = if view.audit_filter_panel_open {
+            "筛选 ⌃"
+        } else {
+            "筛选 ⌄"
+        };
+        let toggle = div()
+            .id("audit-filter-toggle")
+            .flex_none()
+            .h(px(32.0))
+            .px(px(11.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgb(if view.audit_filter_panel_open {
+                theme.primary
+            } else {
+                theme.surface
+            }))
+            .text_color(rgb(if view.audit_filter_panel_open {
+                theme.primary_text
+            } else {
+                theme.text
+            }))
+            .text_size(px(11.5))
+            .font_weight(FontWeight::SEMIBOLD)
+            .border_1()
+            .border_color(if view.audit_filter_panel_open {
+                rgb(theme.primary)
+            } else {
+                rgb(theme.border_strong)
+            })
+            .rounded(px(7.0))
+            .cursor_pointer()
+            .on_click(cx.listener(|view, _, _, cx| view.toggle_audit_filter_panel(cx)))
+            .child(toggle_label);
+
+        let mut summary = div()
+            .w_full()
+            .min_w(px(0.0))
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(4.0));
+        if !filter.has_active_filters() {
+            summary = summary.child(view.record_control_flex_none(
+                "audit-filter-summary-empty",
+                filter_summary_chip("全部记录".to_string(), theme),
+            ));
+        } else {
+            if !filter.tool.trim().is_empty() {
+                summary = summary.child(filter_summary_chip(
+                    format!("工具 · {}", shorten_text(filter.tool.trim(), 10)),
+                    theme,
+                ));
+            }
+            if !filter.key_id.trim().is_empty() {
+                summary = summary.child(filter_summary_chip(
+                    format!("Key · {}", ov::short_token(filter.key_id.trim())),
+                    theme,
+                ));
+            }
+            if !filter.session_id.trim().is_empty() {
+                summary = summary.child(filter_summary_chip(
+                    format!("会话 · {}", ov::short_token(filter.session_id.trim())),
+                    theme,
+                ));
+            }
+            if !filter.statuses.is_empty() {
+                summary = summary.child(filter_summary_chip(
+                    format!("状态 · {}", filter.statuses.len()),
+                    theme,
+                ));
+            }
+            if !filter.decisions.is_empty() {
+                summary = summary.child(filter_summary_chip(
+                    format!("决策 · {}", filter.decisions.len()),
+                    theme,
+                ));
+            }
+        }
+
+        let row = div()
+            .w_full()
+            .min_w(px(0.0))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .child(view.record_control_flex_none("audit-filter-toggle", toggle))
+            .child(view.record_control_in_wrapper(
+                "audit-summary",
+                div().flex_1().min_w(px(0.0)),
+                summary,
+            ))
+            .child(view.record_control_flex_none(
+                "audit-filter-divider",
+                div()
+                    .flex_none()
+                    .w(px(1.0))
+                    .h(px(22.0))
+                    .bg(rgb(theme.border)),
+            ))
+            .child(view.record_control_flex_none(
+                "audit-query",
+                super::button("audit-query", "查询", theme)
+                    .on_click(cx.listener(|view, _, _, cx| view.audit_query(cx))),
+            ))
+            .child(view.record_control_flex_none(
+                "audit-clear",
+                secondary_button("audit-clear", "清除", theme)
+                    .on_click(cx.listener(|view, _, _, cx| view.audit_clear_filters(cx))),
+            ))
+            .child(match_count_block(view, audit.page.total, theme));
+        card = card.child(row);
+    }
+    card
+}
+
+/// Scheme-B filter panel is drawn as a root-level overlay anchored below the
+/// toolbar so opening it never crushes the fixed-viewport request list or the
+/// sessions/approvals panel on narrow windows.
+pub(crate) fn render_filter_panel_overlay(
+    view: &AppView,
+    model: &AppModel,
+    theme: &Theme,
+    cx: &mut Context<AppView>,
+    window_width: f32,
+) -> Option<gpui::AnyElement> {
+    if window_width >= FILTER_SCHEME_A_MIN_WIDTH || !view.audit_filter_panel_open {
+        return None;
+    }
+    let bounds = (*view.audit_toolbar_bounds.borrow())?;
+    let left = bounds.left().as_f32();
+    let top = bounds.bottom().as_f32() + 4.0;
+    let width = bounds.size.width.as_f32();
+    let panel = render_filter_panel(
+        view,
+        model,
+        theme,
+        cx,
+        window_width >= FILTER_PANEL_TWO_COL_MIN_WIDTH,
+    );
+    Some(
+        div()
+            .id("audit-filter-overlay")
+            .absolute()
+            .left(px(left))
+            .top(px(top))
+            .w(px(width))
+            .occlude()
+            .child(panel)
+            .into_any_element(),
+    )
 }
 
 pub(crate) fn render(
@@ -220,154 +1031,21 @@ pub(crate) fn render(
             ),
     );
 
-    // ---- Merged filter toolbar (single row, wraps when width is tight) ----
-    let filter = &audit.filter_form;
-    let mut toolbar = card_bg(theme)
-        .flex_none()
-        .w_full()
-        .min_w(px(0.0))
-        .p(px(8.0))
-        .flex()
-        .flex_col()
-        .gap(px(6.0))
-        .child(
-            div()
-                .w_full()
-                .min_w(px(0.0))
-                .flex()
-                .flex_row()
-                .flex_wrap()
-                .items_end()
-                .gap(px(6.0))
-                .child(labeled_field(
-                    "工具名",
-                    view,
-                    model,
-                    theme,
-                    TextFieldId::AuditTool,
-                    "如 navigate / fill",
-                    cx,
-                ))
-                .child(labeled_field(
-                    "Key ID",
-                    view,
-                    model,
-                    theme,
-                    TextFieldId::AuditKeyId,
-                    "key id",
-                    cx,
-                ))
-                .child(labeled_field(
-                    "会话 ID",
-                    view,
-                    model,
-                    theme,
-                    TextFieldId::AuditSessionId,
-                    "sess_...",
-                    cx,
-                ))
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(5.0))
-                        .child(faint("状态（多选）", theme))
-                        .child(view.record_control(
-                            "audit-status-dropdown",
-                            secondary_button(
-                                "audit-status-dropdown",
-                                format!("{} ⌄", filter.status_label()),
-                                theme,
-                            )
-                            .on_click(cx.listener(|view, _, _, cx| {
-                                view.toggle_audit_status_menu(cx)
-                            })),
-                        )),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(5.0))
-                        .child(faint("决策（多选）", theme))
-                        .child(view.record_control(
-                            "audit-decision-dropdown",
-                            secondary_button(
-                                "audit-decision-dropdown",
-                                format!("{} ⌄", filter.decision_label()),
-                                theme,
-                            )
-                            .on_click(cx.listener(|view, _, _, cx| {
-                                view.toggle_audit_decision_menu(cx)
-                            })),
-                        )),
-                )
-                .child(view.record_control_flex_none(
-                    "audit-query",
-                    super::button("audit-query", "查询", theme)
-                        .on_click(cx.listener(|view, _, _, cx| view.audit_query(cx))),
-                ))
-                .child(view.record_control_flex_none(
-                    "audit-clear",
-                    secondary_button("audit-clear", "清除", theme)
-                        .on_click(cx.listener(|view, _, _, cx| view.audit_clear_filters(cx))),
-                ))
-                .child(faint(format!("匹配 {} 条", audit.page.total), theme)),
-        );
-
-    if view.audit_status_menu_open {
-        let mut options = div()
+    // ---- Filter toolbar: scheme A (single-row compact) or scheme B
+    // (summary bar + expandable panel) on narrow windows ----
+    let toolbar_bounds = view.audit_toolbar_bounds.clone();
+    root = root.child(
+        div()
+            .flex_none()
             .w_full()
             .min_w(px(0.0))
-            .flex()
-            .flex_row()
-            .flex_wrap()
-            .items_center()
-            .gap(px(6.0))
-            .child(faint("状态多选：", theme));
-        for value in AUDIT_STATUS_VALUES {
-            let selected = filter.statuses.iter().any(|v| v == value);
-            let v = value.to_string();
-            options = options.child(view.record_control_flex_none(
-                format!("audit-status-option-{value}"),
-                selectable_chip(
-                    named_id("audit-status-option", value),
-                    audit_status_label(value),
-                    selected,
-                    theme,
-                    cx.listener(move |view, _, _, cx| view.toggle_audit_status(cx, &v)),
-                ),
-            ));
-        }
-        toolbar = toolbar.child(options);
-    }
-    if view.audit_decision_menu_open {
-        let mut options = div()
-            .w_full()
-            .min_w(px(0.0))
-            .flex()
-            .flex_row()
-            .flex_wrap()
-            .items_center()
-            .gap(px(6.0))
-            .child(faint("决策多选：", theme));
-        for value in AUDIT_DECISION_VALUES {
-            let selected = filter.decisions.iter().any(|v| v == value);
-            let v = value.to_string();
-            options = options.child(view.record_control_flex_none(
-                format!("audit-decision-option-{value}"),
-                selectable_chip(
-                    named_id("audit-decision-option", value),
-                    value,
-                    selected,
-                    theme,
-                    cx.listener(move |view, _, _, cx| view.toggle_audit_decision(cx, &v)),
-                ),
-            ));
-        }
-        toolbar = toolbar.child(options);
-    }
-    root = root.child(toolbar);
+            .on_children_prepainted(move |children, _window, _cx| {
+                if let Some(bounds) = children.first() {
+                    *toolbar_bounds.borrow_mut() = Some(*bounds);
+                }
+            })
+            .child(render_filter_toolbar(view, model, theme, cx, window_width)),
+    );
 
     // ---- Workspace: scheme B (left/right) or scheme A (stacked) ----
     let min_list_h = if wide { 220.0 } else { 0.0 };

@@ -143,6 +143,11 @@ pub(crate) struct AppView {
     notifications_path: PathBuf,
     pub(crate) audit_status_menu_open: bool,
     pub(crate) audit_decision_menu_open: bool,
+    /// Scheme-B (narrow) filter panel visibility.
+    pub(crate) audit_filter_panel_open: bool,
+    /// Last painted bounds of the History filter toolbar, used to anchor the
+    /// scheme-B filter overlay panel below the toolbar.
+    pub(crate) audit_toolbar_bounds: Rc<RefCell<Option<Bounds<gpui::Pixels>>>>,
     /// Painted bounds of History session rows (keyed by session id), tracked
     /// in all builds so returning from detail can keep the target row visible.
     session_row_bounds: Rc<RefCell<HashMap<String, Bounds<gpui::Pixels>>>>,
@@ -209,6 +214,8 @@ impl AppView {
             notifications_path: crate::notifications::default_path(),
             audit_status_menu_open: false,
             audit_decision_menu_open: false,
+            audit_filter_panel_open: false,
+            audit_toolbar_bounds: Rc::new(RefCell::new(None)),
             session_row_bounds: Rc::new(RefCell::new(HashMap::new())),
             pending_row_reveal: None,
             #[cfg(feature = "acceptance")]
@@ -1188,6 +1195,7 @@ impl AppView {
         };
         self.audit_status_menu_open = false;
         self.audit_decision_menu_open = false;
+        self.audit_filter_panel_open = false;
         self.send_specs(cx, vec![query, stats]);
         cx.notify();
     }
@@ -1225,6 +1233,13 @@ impl AppView {
         self.send_spec(cx, AppModel::screenshot_request(id));
     }
 
+    pub(crate) fn toggle_audit_filter_panel(&mut self, cx: &mut Context<Self>) {
+        self.audit_filter_panel_open = !self.audit_filter_panel_open;
+        self.audit_status_menu_open = false;
+        self.audit_decision_menu_open = false;
+        cx.notify();
+    }
+
     pub(crate) fn toggle_audit_status_menu(&mut self, cx: &mut Context<Self>) {
         self.audit_status_menu_open = !self.audit_status_menu_open;
         self.audit_decision_menu_open = false;
@@ -1247,10 +1262,56 @@ impl AppView {
         cx.notify();
     }
 
+    pub(crate) fn audit_status_select_all(&mut self, cx: &mut Context<Self>) {
+        self.model
+            .borrow_mut()
+            .audit
+            .filter_form
+            .select_all_statuses();
+        cx.notify();
+    }
+
+    pub(crate) fn audit_status_clear_selection(&mut self, cx: &mut Context<Self>) {
+        self.model
+            .borrow_mut()
+            .audit
+            .filter_form
+            .clear_statuses();
+        cx.notify();
+    }
+
+    pub(crate) fn audit_decision_select_all(&mut self, cx: &mut Context<Self>) {
+        self.model
+            .borrow_mut()
+            .audit
+            .filter_form
+            .select_all_decisions();
+        cx.notify();
+    }
+
+    pub(crate) fn audit_decision_clear_selection(&mut self, cx: &mut Context<Self>) {
+        self.model
+            .borrow_mut()
+            .audit
+            .filter_form
+            .clear_decisions();
+        cx.notify();
+    }
+
+    /// Clear restores every condition to its default and immediately refreshes
+    /// the unfiltered list/stats.
     pub(crate) fn audit_clear_filters(&mut self, cx: &mut Context<Self>) {
-        self.model.borrow_mut().audit.filter_form.clear();
+        let (query, stats) = {
+            let mut m = self.model.borrow_mut();
+            m.audit.filter_form.clear();
+            let q = m.audit_query_request();
+            let s = m.audit_stats_request().background();
+            (q, s)
+        };
         self.audit_status_menu_open = false;
         self.audit_decision_menu_open = false;
+        self.audit_filter_panel_open = false;
+        self.send_specs(cx, vec![query, stats]);
         cx.notify();
     }
 
@@ -1267,6 +1328,7 @@ impl AppView {
         };
         self.audit_status_menu_open = false;
         self.audit_decision_menu_open = false;
+        self.audit_filter_panel_open = false;
         self.send_specs(cx, specs);
         cx.notify();
     }
@@ -1470,6 +1532,9 @@ impl Render for AppView {
         #[cfg(feature = "acceptance")]
         {
             self.render_count += 1;
+            // Bounds are reported per painted frame; drop controls that are no
+            // longer rendered (closed menus/panels, navigated-away screens).
+            self.control_bounds.borrow_mut().clear();
         }
         self.ensure_appearance_observer(window, cx);
         self.persist_notifications_if_needed();
@@ -1546,6 +1611,11 @@ impl Render for AppView {
 
         let toasts = views::notifications::render_toasts(self, &model, &theme, cx);
         let drawer = views::notifications::render_drawer(self, &model, &theme, cx);
+        let filter_panel_overlay = if history_fixed {
+            views::history::render_filter_panel_overlay(self, &model, &theme, cx, window_width)
+        } else {
+            None
+        };
         let profile_dropdown_overlay =
             self.render_profile_dropdown_overlay(&model, &theme, cx);
         let approval_modal = if model.sessions.dialog.is_some() {
@@ -1586,6 +1656,7 @@ impl Render for AppView {
             }))
             .child(views::shell::sidebar(self, &model, &theme, cx))
             .child(content_area)
+            .when_some(filter_panel_overlay, |el, overlay| el.child(overlay))
             .child(toasts)
             .child(drawer)
             .when_some(profile_dropdown_overlay, |el, overlay| el.child(overlay))

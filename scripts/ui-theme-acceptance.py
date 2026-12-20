@@ -2706,7 +2706,7 @@ class Runner:
         finally:
             d.quit()
 
-        # ---- Audit: 500 page, multi-select dropdowns, audit.updated refresh ----
+        # ---- Audit: scheme A toolbar, multi-select dropdowns, clear refresh ----
         d, _ = self.start_fixture(fixture, "history", "ppy44-audit")
         try:
             d.theme("light")
@@ -2724,11 +2724,55 @@ class Runner:
                        bool(tool_b) and tool_b["w"] >= 90.0 and tool_b["h"] <= 28.0,
                        {"bounds": tool_b})
             self.check("ppy44.audit.no_pagination_controls",
-                       "audit-next" not in (d.layout().get("control_bounds") or {})
-                       and "audit-prev" not in (d.layout().get("control_bounds") or {}),
+                       "audit-next" not in cb0 and "audit-prev" not in cb0,
                        {})
+            a_row = ("audit-tool-field", "audit-key-field", "audit-session-field",
+                     "audit-status-dropdown", "audit-decision-dropdown",
+                     "audit-filter-divider", "audit-query", "audit-clear",
+                     "audit-match-count")
+            a_bounds = {k: cb0.get(k) for k in a_row}
+            centers = [(b["y0"] + b["y1"]) / 2.0 for b in a_bounds.values() if b]
+            ordered = all(
+                a_bounds[a] and a_bounds[b]
+                and a_bounds[a]["x1"] <= a_bounds[b]["x0"] + 0.5
+                for a, b in zip(a_row, a_row[1:])
+            )
+            self.check("ppy44.audit.scheme_a_single_row_layout",
+                       all(bool(b) and b["w"] > 0 and b["h"] > 0
+                           for b in a_bounds.values())
+                       and len(centers) == len(a_row)
+                       and max(centers) - min(centers) <= 3.0
+                       and ordered
+                       and "audit-filter-toggle" not in cb0
+                       and a_bounds["audit-tool-field"]["w"] >= 110.0
+                       and a_bounds["audit-key-field"]["w"] >= 110.0
+                       and a_bounds["audit-session-field"]["w"] >= 110.0,
+                       {"bounds": a_bounds, "centers": centers, "ordered": ordered})
+            labels0 = s0["audit"].get("labels") or {}
+            self.check("ppy44.audit.scheme_a_default_labels",
+                       labels0.get("status") == "全部状态"
+                       and labels0.get("decision") == "全部决策"
+                       and labels0.get("match_count") == "9",
+                       {"labels": labels0})
             self.click_control(d, "audit-status-dropdown", 1280, 800,
                                "ppy44.audit.open_status_dropdown")
+            self.click_control(d, "audit-status-select-all", 1280, 800,
+                               "ppy44.audit.status_select_all")
+            s = d.state()
+            self.check("ppy44.audit.status_select_all_sets_four",
+                       s["audit"]["filter_form"]["statuses"] ==
+                       ["success", "error", "denied", "timeout"]
+                       and (s["audit"].get("labels") or {}).get("status") == "状态 · 4",
+                       {"form": s["audit"]["filter_form"],
+                        "labels": s["audit"].get("labels")})
+            self.click_control(d, "audit-status-clear-selection", 1280, 800,
+                               "ppy44.audit.status_clear_selection")
+            s = d.state()
+            self.check("ppy44.audit.status_clear_selection_empties",
+                       s["audit"]["filter_form"]["statuses"] == []
+                       and (s["audit"].get("labels") or {}).get("status") == "全部状态",
+                       {"form": s["audit"]["filter_form"],
+                        "labels": s["audit"].get("labels")})
             self.click_control(d, "audit-status-option-success", 1280, 800,
                                "ppy44.audit.toggle_status_success")
             self.click_control(d, "audit-status-option-error", 1280, 800,
@@ -2740,8 +2784,11 @@ class Runner:
             s = d.state()
             self.check("ppy44.audit.multi_select_form_state",
                        s["audit"]["filter_form"]["statuses"] == ["success", "error"]
-                       and s["audit"]["filter_form"]["decisions"] == ["allow"],
-                       s["audit"]["filter_form"])
+                       and s["audit"]["filter_form"]["decisions"] == ["allow"]
+                       and (s["audit"].get("labels") or {}).get("status") == "状态 · 2"
+                       and (s["audit"].get("labels") or {}).get("decision") == "决策 · 1",
+                       {"form": s["audit"]["filter_form"],
+                        "labels": s["audit"].get("labels")})
             seq_before = s["model_meta"]["next_request_seq"]
             self.click_control(d, "audit-query", 1280, 800, "ppy44.audit.query")
             s = d.state()
@@ -2755,15 +2802,38 @@ class Runner:
                        and params.get("limit") == 500
                        and "cursor" not in params,
                        {"params": params})
+            seq_clear = s["model_meta"]["next_request_seq"]
             self.click_control(d, "audit-clear", 1280, 800, "ppy44.audit.clear")
             s = d.state()
-            self.check("ppy44.audit.clear_resets_draft_filters",
+            clear_reqs = self.requests_after(s, seq_clear)
+            clear_query = next((r for r in clear_reqs if r.get("kind") == "AuditQuery"), None)
+            clear_params = (clear_query or {}).get("params") or {}
+            self.check("ppy44.audit.clear_resets_and_refreshes_unfiltered",
                        s["audit"]["filter_form"]["statuses"] == []
                        and s["audit"]["filter_form"]["decisions"] == []
-                       and s["audit"]["filter_form"]["tool"] == "",
-                       s["audit"]["filter_form"])
-            # audit.updated event: notification + background refresh using the
-            # applied filter (not the cleared draft).
+                       and s["audit"]["filter_form"]["tool"] == ""
+                       and s["audit"]["filter"]["statuses"] == []
+                       and s["audit"]["filter"]["decisions"] == []
+                       and bool(clear_query)
+                       and clear_params.get("limit") == 500
+                       and "statuses" not in clear_params
+                       and "decisions" not in clear_params
+                       and "tool" not in clear_params
+                       and any(r.get("kind") == "AuditStats" for r in clear_reqs)
+                       and (s["audit"].get("labels") or {}).get("status") == "全部状态"
+                       and (s["audit"].get("labels") or {}).get("decision") == "全部决策",
+                       {"form": s["audit"]["filter_form"],
+                        "filter": s["audit"]["filter"],
+                        "params": clear_params,
+                        "kinds": [r.get("kind") for r in clear_reqs]})
+            # Unsubmitted draft edits must survive realtime refresh; refresh
+            # uses the applied (cleared/unfiltered) filter.
+            d.cmd("focus audit-tool")
+            d.type_text("draft_keep")
+            s = d.state()
+            self.check("ppy44.audit.draft_edit_recorded",
+                       s["audit"]["filter_form"]["tool"] == "draft_keep",
+                       {"form": s["audit"]["filter_form"]})
             seq_before = s["model_meta"]["next_request_seq"]
             payload = {"type": "push_event_refresh", "event": "audit.updated", "seq": 50,
                        "data": {"id": "req_new", "tool": "browser.open",
@@ -2773,17 +2843,257 @@ class Runner:
             reqs = self.requests_after(s, seq_before)
             kinds = [r.get("kind") for r in reqs]
             refresh = next((r for r in reqs if r.get("kind") == "AuditRefresh"), None)
+            refresh_params = (refresh or {}).get("params") or {}
             self.check("ppy44.audit.audit_updated_triggers_background_refresh",
                        bool(refresh)
                        and refresh.get("origin") == "Background"
-                       and (refresh.get("params") or {}).get("limit") == 500
-                       and (refresh.get("params") or {}).get("statuses") == ["success", "error"]
+                       and refresh_params.get("limit") == 500
+                       and "statuses" not in refresh_params
+                       and "decisions" not in refresh_params
+                       and "tool" not in refresh_params
                        and "AuditStats" in kinds
                        and "OverviewRecent" in kinds,
-                       {"kinds": kinds, "params": (refresh or {}).get("params")})
+                       {"kinds": kinds, "params": refresh_params})
+            self.check("ppy44.audit.audit_updated_preserves_draft",
+                       s["audit"]["filter_form"]["tool"] == "draft_keep"
+                       and s["audit"]["filter"]["tool"] == "",
+                       {"form": s["audit"]["filter_form"],
+                        "filter": s["audit"]["filter"]})
             self.check("ppy44.audit.audit_updated_realtime_notification",
                        any(n.get("source") == "实时请求" for n in s["notifications"]["items"]),
                        s["notifications"]["items"][:3])
+        finally:
+            d.quit()
+
+    def run_audit_filter_toolbar(self, fixture):
+        """Filter toolbar optimization: scheme A (desktop single-row compact
+        bar) at >=1120px, scheme B (summary bar + overlay filter panel) below;
+        multi-select select-all/clear; clear refreshes unfiltered immediately;
+        500+ match-count cap and screenshots."""
+        shots_dir = self.out / "screenshots" / "history"
+        shots_dir.mkdir(parents=True, exist_ok=True)
+        fixture_data = json.loads(Path(fixture).read_text(encoding="utf-8"))
+
+        # ---- Scheme A: desktop single-row compact toolbar + 500+ count ----
+        d, _ = self.start_fixture(fixture, "history", "filter-toolbar-a")
+        try:
+            d.theme("light")
+            s0 = d.state()
+            layout = d.layout()
+            cb = layout.get("control_bounds") or {}
+            keys = ("audit-tool-field", "audit-key-field", "audit-session-field",
+                    "audit-status-dropdown", "audit-decision-dropdown",
+                    "audit-filter-divider", "audit-query", "audit-clear",
+                    "audit-match-count")
+            b = {k: cb.get(k) for k in keys}
+            centers = [(x["y0"] + x["y1"]) / 2.0 for x in b.values() if x]
+            self.check("filter_toolbar.a_single_row_with_divider_grouping",
+                       all(bool(x) and x["w"] > 0 and x["h"] > 0 for x in b.values())
+                       and len(centers) == len(keys)
+                       and max(centers) - min(centers) <= 3.0
+                       and all(b[a]["x1"] <= b[z]["x0"] + 0.5
+                               for a, z in zip(keys, keys[1:]))
+                       and b["audit-decision-dropdown"]["x1"] < b["audit-filter-divider"]["x0"]
+                       and b["audit-filter-divider"]["x1"] < b["audit-query"]["x0"]
+                       and b["audit-query"]["x1"] < b["audit-clear"]["x0"]
+                       and b["audit-clear"]["x1"] < b["audit-match-count"]["x0"],
+                       {"bounds": b, "centers": centers})
+            path = shots_dir / "1280x800-scheme-a-filter-toolbar.png"
+            shot = d.shot(str(path))
+            self.check("filter_toolbar.a_screenshot_dims",
+                       shot.get("dims") == [2560, 1600], shot)
+            self.artifacts.setdefault("filter_toolbar_screenshots", []).append(path.name)
+            seq_before = s0["model_meta"]["next_request_seq"]
+            self.click_control(d, "audit-query", 1280, 800, "filter_toolbar.a.query")
+            s = d.state()
+            q = next((r for r in self.requests_after(s, seq_before)
+                      if r.get("kind") == "AuditQuery"), None)
+            self.check("filter_toolbar.a.query_issued",
+                       bool(q) and (q.get("params") or {}).get("limit") == 500,
+                       {"request": q})
+            if q:
+                d.respond(q["seq"], {"items": [], "total": 650})
+            s2 = d.state()
+            labels = s2["audit"].get("labels") or {}
+            cb2 = d.layout().get("control_bounds") or {}
+            self.check("filter_toolbar.a.match_count_caps_at_500_plus",
+                       s2["audit"]["page"]["total"] == 650
+                       and labels.get("match_count") == "500+"
+                       and bool(cb2.get("audit-match-count")),
+                       {"total": s2["audit"]["page"]["total"],
+                        "labels": labels,
+                        "count_bounds": cb2.get("audit-match-count")})
+        finally:
+            d.quit()
+
+        # ---- Scheme B: 720x720 summary bar + overlay filter panel ----
+        W, H = 720, 720
+        d, _ = self.start_fixture(fixture, "history", "filter-toolbar-b",
+                                  width=W, height=H)
+        try:
+            d.theme("light")
+            s0 = d.state()
+            layout0 = d.layout()
+            cb0 = layout0.get("control_bounds") or {}
+            summary_keys = ("audit-filter-toggle", "audit-summary",
+                            "audit-filter-divider", "audit-query",
+                            "audit-clear", "audit-match-count")
+            sb = {k: cb0.get(k) for k in summary_keys}
+            self.check("filter_toolbar.b_summary_controls_visible",
+                       all(bool(x) and x["x0"] >= 208.0 - 0.5
+                           and x["x1"] <= W - 6.0 + 0.5
+                           and x["y0"] >= 66.0 - 0.5
+                           and x["y1"] <= H - 6.0 + 0.5
+                           for x in sb.values())
+                       and "audit-tool-field" not in cb0
+                       and s0["audit"]["filter_form"]["tool"] == "navigate"
+                       and "audit-filter-summary-empty" not in cb0
+                       and sb["audit-filter-toggle"]["x1"] <= sb["audit-summary"]["x0"] + 0.5
+                       and sb["audit-summary"]["x1"] <= sb["audit-filter-divider"]["x0"] + 0.5
+                       and sb["audit-filter-divider"]["x1"] <= sb["audit-query"]["x0"] + 0.5
+                       and sb["audit-query"]["x1"] <= sb["audit-clear"]["x0"] + 0.5
+                       and sb["audit-clear"]["x1"] <= sb["audit-match-count"]["x0"] + 0.5,
+                       {"bounds": sb, "form": s0["audit"]["filter_form"]})
+            list_h0 = (layout0.get("audit_scroll") or {}).get("height", 0)
+            self.click_control(d, "audit-filter-toggle", W, H,
+                               "filter_toolbar.b.open_panel")
+            s = d.state()
+            layout1 = d.layout()
+            cb1 = layout1.get("control_bounds") or {}
+            self.check("filter_toolbar.b.panel_open_without_crushing_list",
+                       (s.get("theme") or {}).get("audit_filter_panel_open") is True
+                       and "audit-filter-panel" in cb1
+                       and abs((layout1.get("audit_scroll") or {}).get("height", 0)
+                               - list_h0) <= 0.5,
+                       {"theme": s.get("theme"),
+                        "panel": cb1.get("audit-filter-panel"),
+                        "list_h_before": list_h0,
+                        "list_h_open": (layout1.get("audit_scroll") or {}).get("height")})
+            path_panel = shots_dir / "720x720-scheme-b-filter-panel.png"
+            shot = d.shot(str(path_panel))
+            self.check("filter_toolbar.b_panel_screenshot_dims",
+                       shot.get("dims") == [1440, 1440], shot)
+            self.artifacts.setdefault("filter_toolbar_screenshots", []).append(
+                path_panel.name)
+            # single-column fields
+            tf = cb1.get("audit-tool-field")
+            kf = cb1.get("audit-key-field")
+            sf = cb1.get("audit-session-field")
+            self.check("filter_toolbar.b.panel_single_column",
+                       all(bool(x) for x in (tf, kf, sf))
+                       and abs(tf["x0"] - kf["x0"]) <= 0.5
+                       and kf["y0"] >= tf["y1"] - 0.5
+                       and sf["y0"] >= kf["y1"] - 0.5,
+                       {"tool": tf, "key": kf, "session": sf})
+            # status multi-select: select all / clear / toggle options
+            self.click_control(d, "audit-status-dropdown", W, H,
+                               "filter_toolbar.b.open_status_menu")
+            self.click_control(d, "audit-status-select-all", W, H,
+                               "filter_toolbar.b.status_select_all")
+            s = d.state()
+            self.check("filter_toolbar.b.status_select_all",
+                       s["audit"]["filter_form"]["statuses"] ==
+                       ["success", "error", "denied", "timeout"]
+                       and (s["audit"].get("labels") or {}).get("status") == "状态 · 4",
+                       {"form": s["audit"]["filter_form"],
+                        "labels": s["audit"].get("labels")})
+            self.click_control(d, "audit-status-clear-selection", W, H,
+                               "filter_toolbar.b.status_clear_selection")
+            self.click_control(d, "audit-status-option-success", W, H,
+                               "filter_toolbar.b.toggle_status_success")
+            self.click_control(d, "audit-status-option-error", W, H,
+                               "filter_toolbar.b.toggle_status_error")
+            self.click_control(d, "audit-decision-dropdown", W, H,
+                               "filter_toolbar.b.open_decision_menu")
+            self.click_control(d, "audit-decision-select-all", W, H,
+                               "filter_toolbar.b.decision_select_all")
+            s = d.state()
+            self.check("filter_toolbar.b.decision_select_all",
+                       s["audit"]["filter_form"]["decisions"] == ["allow", "deny"]
+                       and (s["audit"].get("labels") or {}).get("decision") == "决策 · 2",
+                       {"form": s["audit"]["filter_form"],
+                        "labels": s["audit"].get("labels")})
+            self.click_control(d, "audit-decision-clear-selection", W, H,
+                               "filter_toolbar.b.decision_clear_selection")
+            self.click_control(d, "audit-decision-option-allow", W, H,
+                               "filter_toolbar.b.toggle_decision_allow")
+            s = d.state()
+            self.check("filter_toolbar.b.multi_select_labels",
+                       s["audit"]["filter_form"]["statuses"] == ["success", "error"]
+                       and s["audit"]["filter_form"]["decisions"] == ["allow"]
+                       and (s["audit"].get("labels") or {}).get("status") == "状态 · 2"
+                       and (s["audit"].get("labels") or {}).get("decision") == "决策 · 1",
+                       {"form": s["audit"]["filter_form"],
+                        "labels": s["audit"].get("labels")})
+            seq_query = s["model_meta"]["next_request_seq"]
+            self.click_control(d, "audit-query", W, H, "filter_toolbar.b.query")
+            s = d.state()
+            reqs = self.requests_after(s, seq_query)
+            q = next((r for r in reqs if r.get("kind") == "AuditQuery"), None)
+            stats_req = next((r for r in reqs if r.get("kind") == "AuditStats"), None)
+            params = (q or {}).get("params") or {}
+            if q:
+                d.respond(q["seq"], {"items": fixture_data["audit_page"]["items"],
+                                     "total": fixture_data["audit_page"]["total"]})
+            if stats_req:
+                d.respond(stats_req["seq"], fixture_data["audit_stats"])
+            s = d.state()
+            layout2 = d.layout()
+            cb2 = layout2.get("control_bounds") or {}
+            self.check("filter_toolbar.b.query_applies_draft_and_closes_panel",
+                       bool(q)
+                       and params.get("tool") == "navigate"
+                       and params.get("statuses") == ["success", "error"]
+                       and params.get("decisions") == ["allow"]
+                       and params.get("limit") == 500
+                       and (s.get("theme") or {}).get("audit_filter_panel_open") is False
+                       and "audit-filter-panel" not in cb2
+                       and "audit-filter-summary-empty" not in cb2
+                       and abs((layout2.get("audit_scroll") or {}).get("height", 0)
+                               - list_h0) <= 0.5,
+                       {"params": params, "theme": s.get("theme"),
+                        "list_h": (layout2.get("audit_scroll") or {}).get("height"),
+                        "error": s["audit"].get("error")})
+            s_after = cb2
+            sum_b = s_after.get("audit-summary")
+            self.check("filter_toolbar.b.summary_chips_fit_window",
+                       bool(sum_b) and sum_b["x0"] >= 208.0 - 0.5
+                       and sum_b["x1"] <= W - 6.0 + 0.5
+                       and sum_b["y0"] >= 66.0 - 0.5
+                       and sum_b["y1"] <= H - 6.0 + 0.5
+                       and s_after["audit-filter-toggle"]["x1"] <= sum_b["x0"] + 0.5
+                       and sum_b["x1"] <= s_after["audit-filter-divider"]["x0"] + 0.5,
+                       {"summary": sum_b, "toggle": s_after.get("audit-filter-toggle"),
+                        "divider": s_after.get("audit-filter-divider")})
+            path_summary = shots_dir / "720x720-scheme-b-summary-active.png"
+            shot = d.shot(str(path_summary))
+            self.artifacts.setdefault("filter_toolbar_screenshots", []).append(
+                path_summary.name)
+            # clear: resets draft+applied and refreshes unfiltered immediately
+            seq_clear = s["model_meta"]["next_request_seq"]
+            self.click_control(d, "audit-clear", W, H, "filter_toolbar.b.clear")
+            s3 = d.state()
+            clear_reqs = self.requests_after(s3, seq_clear)
+            clear_q = next((r for r in clear_reqs if r.get("kind") == "AuditQuery"), None)
+            clear_params = (clear_q or {}).get("params") or {}
+            layout3 = d.layout()
+            cb3 = layout3.get("control_bounds") or {}
+            self.check("filter_toolbar.b.clear_refreshes_unfiltered",
+                       s3["audit"]["filter_form"]["statuses"] == []
+                       and s3["audit"]["filter_form"]["decisions"] == []
+                       and s3["audit"]["filter"]["statuses"] == []
+                       and s3["audit"]["filter"]["decisions"] == []
+                       and bool(clear_q)
+                       and clear_params.get("limit") == 500
+                       and "statuses" not in clear_params
+                       and "decisions" not in clear_params
+                       and any(r.get("kind") == "AuditStats" for r in clear_reqs)
+                       and "audit-filter-summary-empty" in cb3
+                       and (s3["audit"].get("labels") or {}).get("status") == "全部状态"
+                       and (s3["audit"].get("labels") or {}).get("decision") == "全部决策",
+                       {"params": clear_params,
+                        "kinds": [r.get("kind") for r in clear_reqs],
+                        "labels": s3["audit"].get("labels")})
         finally:
             d.quit()
 
@@ -2798,6 +3108,8 @@ class Runner:
             (760, 800, fixture, "normal"),
             (900, 800, fixture, "normal"),
             (1000, 800, fixture, "normal"),
+            (1119, 800, fixture, "normal"),
+            (1120, 800, fixture, "normal"),
             (720, 800, stress, "stress"),
             (720, 720, stress, "stress"),
             (760, 800, stress, "stress"),
@@ -2842,8 +3154,8 @@ class Runner:
                                and b["y0"] >= 66.0 - 0.5
                                and b["y1"] <= H - 6.0 + 0.5,
                                {"bounds": b})
-                for ctrl in ("audit-status-dropdown", "audit-decision-dropdown",
-                             "audit-query", "audit-clear", "audit-refresh",
+                for ctrl in ("audit-query", "audit-clear", "audit-match-count",
+                             "audit-filter-divider", "audit-refresh",
                              "audit-stats-refresh"):
                     b = controls.get(ctrl)
                     self.check(prefix + ".control_in_window." + ctrl,
@@ -2852,6 +3164,96 @@ class Runner:
                                and b["y0"] >= 66.0 - 0.5
                                and b["y1"] <= H - 6.0 + 0.5,
                                {"bounds": b})
+                if W >= 1120:
+                    a_fields = {k: controls.get(k) for k in
+                                ("audit-tool-field", "audit-key-field",
+                                 "audit-session-field", "audit-status-dropdown",
+                                 "audit-decision-dropdown")}
+                    self.check(prefix + ".filter_toolbar_scheme_a",
+                               "audit-filter-toggle" not in controls
+                               and all(bool(b) and b["x0"] >= 208.0 - 0.5
+                                       and b["x1"] <= W - 6.0 + 0.5
+                                       and b["y0"] >= 66.0 - 0.5
+                                       and b["y1"] <= H - 6.0 + 0.5
+                                       for b in a_fields.values())
+                               and len({round((b["y0"] + b["y1"]) / 2.0)
+                                        for b in a_fields.values() if b}) == 1,
+                               {"bounds": a_fields})
+                else:
+                    toggle_b = controls.get("audit-filter-toggle")
+                    summary_b = controls.get("audit-summary")
+                    self.check(prefix + ".filter_toolbar_scheme_b_summary",
+                               bool(toggle_b) and bool(summary_b)
+                               and toggle_b["x0"] >= 208.0 - 0.5
+                               and toggle_b["x1"] <= W - 6.0 + 0.5
+                               and toggle_b["y0"] >= 66.0 - 0.5
+                               and toggle_b["y1"] <= H - 6.0 + 0.5
+                               and summary_b["x0"] >= toggle_b["x1"] - 0.5
+                               and "audit-tool-field" not in controls
+                               and "audit-status-dropdown" not in controls,
+                               {"toggle": toggle_b, "summary": summary_b,
+                                "form": st["audit"]["filter_form"]})
+                    list_h_before = (layout.get("audit_scroll") or {}).get("height", 0)
+                    self.click_control(d, "audit-filter-toggle", W, H,
+                                       prefix + ".open_filter_panel")
+                    st_open = d.state()
+                    layout_open = d.layout()
+                    controls_open = layout_open.get("control_bounds") or {}
+                    self.check(prefix + ".filter_panel_opens_overlay",
+                               (st_open.get("theme") or {}).get("audit_filter_panel_open") is True
+                               and "audit-filter-panel" in controls_open
+                               and abs((layout_open.get("audit_scroll") or {}).get("height", 0)
+                                       - list_h_before) <= 0.5,
+                               {"theme": st_open.get("theme"),
+                                "panel": controls_open.get("audit-filter-panel"),
+                                "list_h_before": list_h_before,
+                                "list_h_open": (layout_open.get("audit_scroll") or {}).get("height")})
+                    panel_controls = {k: controls_open.get(k) for k in
+                                      ("audit-filter-panel", "audit-tool-field",
+                                       "audit-key-field", "audit-session-field",
+                                       "audit-status-dropdown", "audit-decision-dropdown")}
+                    self.check(prefix + ".filter_panel_controls_in_window",
+                               all(bool(b) and b["x0"] >= 208.0 - 0.5
+                                   and b["x1"] <= W - 6.0 + 0.5
+                                   and b["y0"] >= 66.0 - 0.5
+                                   and b["y1"] <= H - 6.0 + 0.5
+                                   for b in panel_controls.values()),
+                               {"bounds": panel_controls})
+                    if all(panel_controls.values()):
+                        t = panel_controls["audit-tool-field"]
+                        k = panel_controls["audit-key-field"]
+                        se = panel_controls["audit-session-field"]
+                        st_b = panel_controls["audit-status-dropdown"]
+                        dc = panel_controls["audit-decision-dropdown"]
+                        if W < 760:
+                            self.check(prefix + ".filter_panel_single_column",
+                                       abs(t["x0"] - k["x0"]) <= 0.5
+                                       and k["y0"] >= t["y1"] - 0.5
+                                       and se["y0"] >= k["y1"] - 0.5
+                                       and st_b["y0"] >= se["y1"] - 0.5
+                                       and dc["y0"] >= st_b["y1"] - 0.5,
+                                       {"tool": t, "key": k, "session": se,
+                                        "status": st_b, "decision": dc})
+                        else:
+                            self.check(prefix + ".filter_panel_two_columns",
+                                       abs((t["y0"] + t["y1"]) / 2.0
+                                           - (k["y0"] + k["y1"]) / 2.0) <= 1.0
+                                       and k["x0"] >= t["x1"] - 0.5
+                                       and abs((se["y0"] + se["y1"]) / 2.0
+                                               - (st_b["y0"] + st_b["y1"]) / 2.0) <= 1.0
+                                       and st_b["x0"] >= se["x1"] - 0.5
+                                       and dc["y0"] >= se["y1"] - 0.5,
+                                       {"tool": t, "key": k, "session": se,
+                                        "status": st_b, "decision": dc})
+                    self.click_control(d, "audit-filter-toggle", W, H,
+                                       prefix + ".close_filter_panel")
+                    st_closed = d.state()
+                    layout = d.layout()
+                    controls = layout.get("control_bounds") or {}
+                    self.check(prefix + ".filter_panel_closes",
+                               (st_closed.get("theme") or {}).get("audit_filter_panel_open") is False
+                               and "audit-filter-panel" not in controls,
+                               {"theme": st_closed.get("theme")})
                 al = controls.get("audit-list")
                 self.check(prefix + ".audit_list_bounds_recorded_and_visible",
                            bool(al) and al["x0"] >= 208.0 - 0.5
@@ -2953,6 +3355,7 @@ def main():
                     runner.check("stress.fixture_exists", False, {"path": str(stress)})
             stress = Path(args.stress_fixture).resolve()
             runner.run_ppy44_features(fixture)
+            runner.run_audit_filter_toolbar(fixture)
             if stress.is_file():
                 runner.run_responsive_layouts(fixture, stress)
                 runner.run_overview_responsive_layouts(fixture, stress)

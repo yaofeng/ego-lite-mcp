@@ -268,6 +268,11 @@ fn model_json(m: &AppModel) -> Value {
             "error": m.audit.error,
             "new_ids": m.audit.new_ids,
             "last_refreshed_ms": m.audit.last_refreshed_ms,
+            "labels": {
+                "status": m.audit.filter_form.status_label(),
+                "decision": m.audit.filter_form.decision_label(),
+                "match_count": crate::model::audit::audit_match_count_label(m.audit.page.total),
+            },
         },
         "sessions": {
             "sessions": sessions,
@@ -1016,6 +1021,9 @@ fn window_theme_json(window: &WindowHandle<AppView>, cx: &mut VisualTestAppConte
                 "focused_field": view.focused_field.map(|f| f.key()),
                 "notifications_open": view.notifications_open,
                 "notification_filter": view.notification_filter.map(|l| l.id()),
+                "audit_filter_panel_open": view.audit_filter_panel_open,
+                "audit_status_menu_open": view.audit_status_menu_open,
+                "audit_decision_menu_open": view.audit_decision_menu_open,
                 "icon_hints": icon_hints,
                 "appearance_notifications": view.appearance_notifications,
                 "appearance_observer_registered": view.appearance_observer_registered(),
