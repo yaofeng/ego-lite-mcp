@@ -109,6 +109,11 @@ type sidecarProc struct {
 
 func startSidecar(t *testing.T, egoPath string) *sidecarProc {
 	t.Helper()
+	return startSidecarWithEnv(t, egoPath)
+}
+
+func startSidecarWithEnv(t *testing.T, egoPath string, extraEnv ...string) *sidecarProc {
+	t.Helper()
 	// Isolate each sidecar: own data dir (single-instance lock/state.db) and
 	// an ephemeral loopback port for the MCP HTTP listener.
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -123,6 +128,7 @@ func startSidecar(t *testing.T, egoPath string) *sidecarProc {
 		"EGOMCP_DATA_DIR="+t.TempDir(),
 		"EGOMCP_LISTEN_ADDR="+addr,
 	)
+	cmd.Env = append(cmd.Env, extraEnv...)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		t.Fatalf("StdinPipe: %v", err)
@@ -717,4 +723,60 @@ func TestProbeWithoutEgoPathReturnsError(t *testing.T) {
 	}
 	_ = p.request("system.shutdown", nil, requestWait)
 	_, _ = p.waitExit(exitDeadline)
+}
+
+func TestIPCProfilesCreate(t *testing.T) {
+	stateFile := filepath.Join(t.TempDir(), "profiles-state.json")
+	p := startSidecarWithEnv(t, fakeegoBin, "FAKEGO_PROFILES_STATE="+stateFile)
+	p.waitStarted(t)
+
+	resp := p.request("profiles.create", map[string]any{"name": "QA Profile"}, requestWait)
+	var created struct {
+		ID   string `json:"id"`
+		Name string `json:"name"`
+	}
+	decodeResult(t, resp, &created)
+	if created.ID != "QA Profile" || created.Name != "QA Profile" {
+		t.Errorf("profiles.create = %+v, want id/name QA Profile", created)
+	}
+
+	list := p.request("profiles.list", nil, requestWait)
+	var listed struct {
+		Profiles []struct {
+			ID        string `json:"id"`
+			Name      string `json:"name"`
+			IsDefault bool   `json:"is_default"`
+		} `json:"profiles"`
+	}
+	decodeResult(t, list, &listed)
+	if len(listed.Profiles) != 2 || listed.Profiles[0].ID != "Default" {
+		t.Fatalf("profiles.list after create = %+v", listed.Profiles)
+	}
+	if got := listed.Profiles[1]; got.ID != "QA Profile" || got.Name != "QA Profile" || got.IsDefault {
+		t.Errorf("created profile = %+v", got)
+	}
+
+	empty := p.request("profiles.create", map[string]any{"name": "  "}, requestWait)
+	if empty.OK || empty.Error == nil || empty.Error.Code != "invalid_params" {
+		t.Errorf("empty profiles.create = %+v, want invalid_params", empty)
+	}
+
+	if shutdown := p.request("system.shutdown", nil, requestWait); !shutdown.OK {
+		t.Errorf("shutdown failed: %+v", shutdown.Error)
+	}
+	if code, exited := p.waitExit(exitDeadline); !exited || code != 0 {
+		t.Errorf("sidecar exit code=%d exited=%v", code, exited)
+	}
+
+	// Old runtime without createProfile maps to the dedicated unsupported code.
+	old := startSidecarWithEnv(t, fakeegoBin, "FAKEGO_PROFILE_CREATE_UNSUPPORTED=1")
+	old.waitStarted(t)
+	unsupported := old.request("profiles.create", map[string]any{"name": "Old"}, requestWait)
+	if unsupported.OK || unsupported.Error == nil || unsupported.Error.Code != "profile_create_unsupported" {
+		t.Errorf("unsupported profiles.create = %+v, want profile_create_unsupported", unsupported)
+	}
+	_ = old.request("system.shutdown", nil, requestWait)
+	if code, exited := old.waitExit(exitDeadline); !exited || code != 0 {
+		t.Errorf("old sidecar exit code=%d exited=%v", code, exited)
+	}
 }

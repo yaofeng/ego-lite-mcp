@@ -96,6 +96,8 @@ func (a *App) DispatchIPC(ctx context.Context, method string, params json.RawMes
 		return a.ipcKeyRevoke(ctx, params)
 	case "profiles.list":
 		return a.ipcProfilesList(ctx)
+	case "profiles.create":
+		return a.ipcProfilesCreate(ctx, params)
 	case "sessions.list":
 		sessions, err := a.st.ListSessions()
 		if err != nil {
@@ -615,4 +617,44 @@ func (a *App) ipcProfilesList(ctx context.Context) (any, *ipc.Error) {
 		profiles = append(profiles, map[string]any{"id": p.ID, "name": p.Name, "is_default": p.IsDefault})
 	}
 	return map[string]any{"profiles": profiles}, nil
+}
+
+// ipcProfilesCreate creates an empty local Profile in the ego-lite runtime
+// through the createProfile(name) API and returns its runtime {id, name}.
+// Runtimes older than 0.6.4.22 lack createProfile and report
+// profile_create_unsupported so the desktop can show upgrade guidance.
+func (a *App) ipcProfilesCreate(ctx context.Context, params json.RawMessage) (any, *ipc.Error) {
+	var p struct {
+		Name string `json:"name"`
+	}
+	if len(strings.TrimSpace(string(params))) > 0 {
+		if err := json.Unmarshal(params, &p); err != nil {
+			return nil, ipcError("invalid_params", "invalid profiles.create params")
+		}
+	}
+	name := strings.TrimSpace(p.Name)
+	if name == "" {
+		return nil, ipcError("invalid_params", "profile name is required")
+	}
+	if a.egoOps == nil {
+		return nil, ipcError("upstream_unavailable", "ego runtime is not configured")
+	}
+	cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	res, opErr := a.egoOps.RunOp(cctx, "profile_create", map[string]any{"name": name}, 15*time.Second, nil)
+	if opErr != nil {
+		if opErr.Code == "profile_create_unsupported" {
+			return nil, ipcError("profile_create_unsupported", "current ego-lite runtime does not support createProfile; upgrade to 0.6.4.22 or later or create the profile manually")
+		}
+		terr := session.MapUpstreamError(opErr)
+		return nil, ipcError(terr.Code, terr.Message)
+	}
+	if res.HandedOff() {
+		return nil, ipcError("profile_unavailable", "runtime profiles are unavailable while control is with the user")
+	}
+	created, err := session.ParseCreatedProfile(res.Data)
+	if err != nil {
+		return nil, ipcError("upstream_protocol_error", "runtime created profile payload invalid: "+err.Error())
+	}
+	return map[string]any{"id": created.ID, "name": created.Name}, nil
 }

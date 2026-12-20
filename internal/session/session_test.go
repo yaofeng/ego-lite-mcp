@@ -686,6 +686,28 @@ func TestParseProfilesAndResolve(t *testing.T) {
 	}
 }
 
+func TestParseCreatedProfile(t *testing.T) {
+	got, err := ParseCreatedProfile(json.RawMessage(`{"id":"profile-7","name":"QA Profile"}`))
+	if err != nil {
+		t.Fatalf("ParseCreatedProfile: %v", err)
+	}
+	if got.ID != "profile-7" || got.Name != "QA Profile" {
+		t.Errorf("created profile = %+v", got)
+	}
+	wrapped, err := ParseCreatedProfile(json.RawMessage(`{"profile":{"id":" p2 ","name":" "}}`))
+	if err != nil {
+		t.Fatalf("ParseCreatedProfile wrapped: %v", err)
+	}
+	if wrapped.ID != "p2" || wrapped.Name != "p2" {
+		t.Errorf("wrapped/fallback name = %+v", wrapped)
+	}
+	for _, raw := range []string{``, `{}`, `{"id":"  ","name":"x"}`, `{"name":"no-id"}`, `[]`} {
+		if _, err := ParseCreatedProfile(json.RawMessage(raw)); err == nil {
+			t.Errorf("ParseCreatedProfile(%q) accepted invalid payload", raw)
+		}
+	}
+}
+
 func TestProfileResolutionAndMigration(t *testing.T) {
 	env := newTestEnv(t)
 	ctx := context.Background()

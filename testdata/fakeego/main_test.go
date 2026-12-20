@@ -429,3 +429,117 @@ func TestFakeEgoNodeReuseAcrossCalls(t *testing.T) {
 		t.Errorf("call 9 error should mention DOM dependency: %+v", r9.Error)
 	}
 }
+
+func TestFakeEgoProfileCreate(t *testing.T) {
+	bin := buildFakeEgo(t)
+	stateFile := filepath.Join(t.TempDir(), "profiles.json")
+	const createScript = `const __EGOMCP_OP = "profile_create";
+const __EGOMCP_ARGS = {"name":"QA Profile"};
+const __EGOMCP_MARKER = "__EGOMCP_RESULT__:profile";
+`
+	stdout, stderr, code := runFakeEgo(t, bin, createScript,
+		"FAKEGO_PROFILES_STATE="+stateFile,
+		"FAKEGO_PROFILE_CREATED_ID=profile-9",
+	)
+	if code != 0 {
+		t.Fatalf("profile_create exit code = %d, stderr=%q", code, stderr)
+	}
+	if stdout != "" {
+		t.Errorf("stdout = %q, want empty", stdout)
+	}
+	parse := func(stderr string) struct {
+		OK   bool `json:"ok"`
+		Data struct {
+			ID   string `json:"id"`
+			Name string `json:"name"`
+		} `json:"data"`
+		Error *struct {
+			Code    string `json:"code"`
+			Message string `json:"message"`
+		} `json:"error"`
+	} {
+		const marker = "__EGOMCP_RESULT__:profile"
+		idx := strings.Index(stderr, marker)
+		if idx < 0 {
+			t.Fatalf("stderr missing marker: %q", stderr)
+		}
+		line := strings.SplitN(stderr[idx+len(marker):], "\n", 2)[0]
+		var out struct {
+			OK   bool `json:"ok"`
+			Data struct {
+				ID   string `json:"id"`
+				Name string `json:"name"`
+			} `json:"data"`
+			Error *struct {
+				Code    string `json:"code"`
+				Message string `json:"message"`
+			} `json:"error"`
+		}
+		if err := json.Unmarshal([]byte(line), &out); err != nil {
+			t.Fatalf("parse result %q: %v", line, err)
+		}
+		return out
+	}
+	created := parse(stderr)
+	if !created.OK || created.Data.ID != "profile-9" || created.Data.Name != "QA Profile" {
+		t.Fatalf("profile_create result = %+v", created)
+	}
+
+	const listScript = `const __EGOMCP_OP = "profiles";
+const __EGOMCP_ARGS = {};
+const __EGOMCP_MARKER = "__EGOMCP_RESULT__:profile";
+`
+	_, listStderr, listCode := runFakeEgo(t, bin, listScript, "FAKEGO_PROFILES_STATE="+stateFile)
+	if listCode != 0 {
+		t.Fatalf("profiles exit code = %d, stderr=%q", listCode, listStderr)
+	}
+	const marker = "__EGOMCP_RESULT__:profile"
+	idx := strings.Index(listStderr, marker)
+	if idx < 0 {
+		t.Fatalf("profiles stderr missing marker: %q", listStderr)
+	}
+	line := strings.SplitN(listStderr[idx+len(marker):], "\n", 2)[0]
+	var listed struct {
+		OK   bool `json:"ok"`
+		Data struct {
+			Profiles []struct {
+				ID        string `json:"id"`
+				Name      string `json:"name"`
+				IsDefault bool   `json:"isDefault"`
+			} `json:"profiles"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal([]byte(line), &listed); err != nil {
+		t.Fatalf("parse profiles %q: %v", line, err)
+	}
+	if !listed.OK || len(listed.Data.Profiles) != 2 || listed.Data.Profiles[0].ID != "Default" {
+		t.Fatalf("profiles after create = %+v", listed)
+	}
+	if p := listed.Data.Profiles[1]; p.ID != "profile-9" || p.Name != "QA Profile" || p.IsDefault {
+		t.Errorf("created profile listed = %+v", p)
+	}
+
+	// Old runtime: structured unsupported error.
+	_, unsupportedStderr, code := runFakeEgo(t, bin, createScript,
+		"FAKEGO_PROFILES_STATE="+stateFile,
+		"FAKEGO_PROFILE_CREATE_UNSUPPORTED=1",
+	)
+	if code != 0 {
+		t.Fatalf("unsupported exit code = %d, stderr=%q", code, unsupportedStderr)
+	}
+	unsupported := parse(unsupportedStderr)
+	if unsupported.OK || unsupported.Error == nil || unsupported.Error.Code != "profile_create_unsupported" {
+		t.Errorf("unsupported result = %+v", unsupported)
+	}
+
+	// Empty name is rejected before persistence.
+	const emptyScript = `const __EGOMCP_OP = "profile_create";
+const __EGOMCP_ARGS = {"name":" "};
+const __EGOMCP_MARKER = "__EGOMCP_RESULT__:profile";
+`
+	_, emptyStderr, _ := runFakeEgo(t, bin, emptyScript, "FAKEGO_PROFILES_STATE="+stateFile)
+	empty := parse(emptyStderr)
+	if empty.OK || empty.Error == nil || empty.Error.Code != "invalid_params" {
+		t.Errorf("empty name result = %+v", empty)
+	}
+}

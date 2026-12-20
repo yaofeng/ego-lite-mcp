@@ -41,14 +41,14 @@ EGOMCP_EGO_BROWSER_PATH="$PWD/bin/fakeego" \
 | `desktop/src/instance.rs` | PID 锁文件单实例保护（存活 PID 拒绝第二实例；死 PID/损坏锁自动回收；退出清理） |
 | `desktop/src/sidecar.rs` / `sidecar_slot.rs` | NDJSON IPC 客户端、进程生命周期、可替换 `SidecarSlot`（重启失败保留旧实例） |
 | `desktop/src/model/{app,keys,settings,audit,sessions}.rs` | 平台无关状态模型：四个工作区、请求构造（与真实 Go IPC 参数一致）、结果解析、错误展示、审批倒计时 |
-| `desktop/src/views/{overview,keys,settings,history,sessions,approval}.rs` | GPUI 四个工作区与审批确认框 |
+| `desktop/src/views/{overview,keys,settings,history,sessions,approval,profile_picker}.rs` | GPUI 四个工作区、审批确认框与共享 Profile 选择/新建确认弹窗 |
 | `desktop/src/app.rs` | 窗口/托盘、单实例锁、状态轮询、事件转发（按 seq 去重排序）、操作请求派发与“执行结果”横幅、sidecar 崩溃提示与“重新启动服务” |
 | `desktop/tests/real_sidecar_workspaces.rs` | 启动真实 `bin/egomcp`，用界面同一套模型请求/应用函数跑完四个工作区 |
 
 ### 四个工作区与真实 IPC 方法
 
 1. **概览**：`system.status`、`system.doctor`、`system.pause`；显示版本/pid/活跃子进程/ego-browser 路径、Doctor 版本与问题、接入 URL（复制到剪贴板）、全局暂停/恢复、最近事件（按 seq 严格递增、重复丢弃）。
-2. **API Key**：`profiles.list`、`keys.list`、`keys.create`、`keys.update`、`keys.rotate`、`keys.revoke`；四项高级开关默认全关、每项带风险说明；任一高级开关开启后必须勾选 `advanced_ack` 才能提交（本地+服务端双重限制）；创建/轮换的 secret 仅显示一次，复制或关闭即从模型清除；支持禁用/启用、轮换、撤销、权限编辑（Profile/域名/高级能力）。
+2. **API Key**：`profiles.list`、`profiles.create`、`keys.list`、`keys.create`、`keys.update`、`keys.rotate`、`keys.revoke`；Profile 为可输入下拉（聚焦展示已有 Profile，默认置顶、名称排序、重名附带 ID 消歧、按名称/ID 过滤，提交始终使用 Profile ID）；输入不存在的 Profile 时先确认「新建 Profile」，调用 `profiles.create`（运行时 `createProfile(name)`）成功后刷新列表并自动继续 Key 创建/保存，失败可重试；旧运行时（< 0.6.4.22）无 `createProfile` 时提示升级或手动创建后刷新；新 Profile 创建成功而后续 Key 保存失败时保留 Profile。四项高级开关默认全关、每项带风险说明；任一高级开关开启后必须勾选 `advanced_ack` 才能提交（本地+服务端双重限制）；创建/轮换的 secret 仅显示一次，复制或关闭即从模型清除；支持禁用/启用、轮换、撤销、权限编辑（Profile/域名/高级能力）。
 3. **监听与数据**：`settings.get`、`settings.update`；监听地址/端口、四种 `network_mode` 风险提示（精确文案与等级）、dev 明文确认、保留期、截图策略（session_cache/persistent/none）、上传根目录、下载根目录、大小上限、Host/Origin 白名单；显示实际 URL 与保存结果；校验/绑定错误在界面以红色错误框展示并保留旧配置。
 4. **活动历史与会话**：`audit.query`（工具/Key/会话/状态/决策筛选与游标分页）、`audit.stats`、`screenshots.get`、`sessions.list`、`sessions.get`、`audit.session`、`sessions.cancel`、`sessions.close`、`sessions.recover`、`approvals.list`、`approvals.decide`；统计卡片、请求行（脱敏参数/结果摘要）、截图预览、会话详情与审计、`waiting_user` 高亮、显式授权确认框与倒计时（任何事件都不会自动批准/拒绝；过期不可提交）。
 

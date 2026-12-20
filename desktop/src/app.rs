@@ -36,7 +36,7 @@ use tray_icon::TrayIconBuilder;
 
 use crate::instance::SingleInstance;
 use crate::ipc::Event;
-use crate::model::{AdvancedCap, AppModel, RequestSpec, TextFieldId, Workspace};
+use crate::model::{AdvancedCap, AppModel, ProfileField, RequestSpec, TextFieldId, Workspace};
 use crate::sidecar::{Sidecar, SidecarConfig, SidecarError, SidecarState};
 use crate::sidecar_slot::SidecarSlot;
 use crate::theme::{self, SystemAppearance, Theme, ThemeMode, ThemePreference, ThemeState};
@@ -464,7 +464,8 @@ impl AppView {
         self.focused_field = Some(id);
         let handle = self.field_focus(id);
         window.focus(&handle, cx);
-        cx.notify();
+        self.model.borrow_mut().on_field_focused(id);
+        self.flush_model_requests(cx);
     }
 
     pub(crate) fn on_field_key(
@@ -474,9 +475,43 @@ impl AppView {
         cx: &mut Context<Self>,
     ) {
         let key = event.keystroke.key.as_str();
+        if self.model.borrow().keys.profile_dialog.is_some() {
+            if key == "escape" {
+                self.profile_dialog_cancel(cx);
+            }
+            return;
+        }
+        let profile_field = match id {
+            TextFieldId::KeyProfile => Some(ProfileField::Create),
+            TextFieldId::KeyEditProfile => Some(ProfileField::Edit),
+            _ => None,
+        };
+        if let Some(field) = profile_field {
+            let handled = self
+                .model
+                .borrow_mut()
+                .keys
+                .handle_profile_dropdown_key(field, key);
+            if handled {
+                cx.notify();
+                return;
+            }
+        }
         let key_char = event.keystroke.key_char.as_deref();
         let changed = self.model.borrow_mut().apply_text_key(id, key, key_char);
         if changed {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn on_global_key(
+        &mut self,
+        event: &KeyDownEvent,
+        cx: &mut Context<Self>,
+    ) {
+        if event.keystroke.key.as_str() == "escape"
+            && self.model.borrow_mut().handle_escape()
+        {
             cx.notify();
         }
     }
@@ -600,8 +635,11 @@ impl AppView {
                 .spawn(async move { sidecar.request(method, params) })
                 .await;
             let _ = this.update(cx, |view, cx| {
-                view.model.borrow_mut().apply_response(&spec, result);
-                cx.notify();
+                {
+                    let mut model = view.model.borrow_mut();
+                    model.apply_response(&spec, result);
+                }
+                view.flush_model_requests(cx);
             });
         })
         .detach();
@@ -611,6 +649,16 @@ impl AppView {
         for spec in specs {
             self.send_spec(cx, spec);
         }
+    }
+
+    /// Issue requests queued by model state transitions (e.g. profile create
+    /// continuation) and repaint once.
+    pub(crate) fn flush_model_requests(&mut self, cx: &mut Context<Self>) {
+        let specs = self.model.borrow_mut().take_queued_requests();
+        if !specs.is_empty() {
+            self.send_specs(cx, specs);
+        }
+        cx.notify();
     }
 
     fn send_opt(
@@ -684,13 +732,16 @@ impl AppView {
         {
             let mut m = self.model.borrow_mut();
             m.keys.show_wizard = !m.keys.show_wizard;
+            if !m.keys.show_wizard {
+                m.keys.on_wizard_hidden();
+            }
         }
         cx.notify();
     }
 
     pub(crate) fn create_key(&mut self, cx: &mut Context<Self>) {
-        let result = self.model.borrow().key_create_request();
-        self.send_opt(cx, Workspace::Keys, result);
+        self.model.borrow_mut().submit_key_create();
+        self.flush_model_requests(cx);
     }
 
     pub(crate) fn select_key(&mut self, cx: &mut Context<Self>, id: &str) {
@@ -721,8 +772,8 @@ impl AppView {
     }
 
     pub(crate) fn save_key_edit(&mut self, cx: &mut Context<Self>) {
-        let result = self.model.borrow().key_update_request();
-        self.send_opt(cx, Workspace::Keys, result);
+        self.model.borrow_mut().submit_key_update();
+        self.flush_model_requests(cx);
     }
 
     pub(crate) fn copy_secret(&mut self, cx: &mut Context<Self>) {
@@ -741,9 +792,39 @@ impl AppView {
         cx.notify();
     }
 
-    pub(crate) fn set_wizard_profile(&mut self, cx: &mut Context<Self>, profile: &str) {
-        self.model.borrow_mut().keys.wizard.profile = profile.to_string();
+    pub(crate) fn select_profile_option(
+        &mut self,
+        cx: &mut Context<Self>,
+        field: ProfileField,
+        profile_id: &str,
+    ) {
+        self.model
+            .borrow_mut()
+            .select_profile_option(field, profile_id);
         cx.notify();
+    }
+
+    pub(crate) fn close_profile_dropdown(&mut self, cx: &mut Context<Self>) {
+        self.model.borrow_mut().keys.close_profile_dropdown();
+        cx.notify();
+    }
+
+    pub(crate) fn retry_profiles_load(&mut self, cx: &mut Context<Self>) {
+        self.model.borrow_mut().retry_profiles_load();
+        self.flush_model_requests(cx);
+    }
+
+    pub(crate) fn profile_dialog_cancel(&mut self, cx: &mut Context<Self>) {
+        self.model.borrow_mut().cancel_profile_create();
+        cx.notify();
+    }
+
+    pub(crate) fn profile_dialog_primary(&mut self, cx: &mut Context<Self>) {
+        let spec = self.model.borrow_mut().profile_dialog_primary();
+        if let Some(spec) = spec {
+            self.send_spec(cx, spec);
+        }
+        self.flush_model_requests(cx);
     }
 
     pub(crate) fn toggle_wizard_advanced(
@@ -1096,9 +1177,17 @@ impl Render for AppView {
             .child(banners)
             .child(workspace_scroll);
 
-        let modal = if model.sessions.dialog.is_some() {
+        let approval_modal = if model.sessions.dialog.is_some() {
             Some(
                 views::approval::render_dialog(self, &model, &theme, cx).into_any_element(),
+            )
+        } else {
+            None
+        };
+        let profile_modal = if model.keys.profile_dialog.is_some() {
+            Some(
+                views::profile_picker::render_dialog(self, &model, &theme, cx)
+                    .into_any_element(),
             )
         } else {
             None
@@ -1114,9 +1203,13 @@ impl Render for AppView {
             .text_color(rgb(theme.text))
             .font_family(theme::ui_font_family())
             .text_size(px(12.0))
+            .on_key_down(cx.listener(|view, event: &KeyDownEvent, _window, cx| {
+                view.on_global_key(event, cx);
+            }))
             .child(views::shell::sidebar(self, &model, &theme, cx))
             .child(content_area)
-            .when_some(modal, |el, modal| el.child(modal))
+            .when_some(approval_modal, |el, modal| el.child(modal))
+            .when_some(profile_modal, |el, modal| el.child(modal))
             .when(stopped, |el| el)
     }
 }

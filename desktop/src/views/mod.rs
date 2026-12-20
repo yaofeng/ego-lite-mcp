@@ -8,6 +8,7 @@ pub mod approval;
 pub mod history;
 pub mod keys;
 pub mod overview;
+pub mod profile_picker;
 pub mod session_detail;
 pub mod sessions;
 pub mod settings;

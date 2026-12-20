@@ -201,7 +201,11 @@ fn start_sidecar() -> Result<TestSidecar, String> {
             "EGOMCP_EGO_BROWSER_PATH",
             fakeego.to_string_lossy().to_string(),
         )
-        .env("EGOMCP_LISTEN_ADDR", format!("127.0.0.1:{port}"));
+        .env("EGOMCP_LISTEN_ADDR", format!("127.0.0.1:{port}"))
+        .env(
+            "FAKEGO_PROFILES_STATE",
+            data_dir.join("fakeego-profiles.json").to_string_lossy().to_string(),
+        );
     let sidecar = Arc::new(Sidecar::spawn(config).map_err(|e| format!("spawn egomcp: {e}"))?);
     let events = sidecar
         .take_events()
@@ -333,7 +337,34 @@ fn four_workspaces_drive_real_go_sidecar() {
     let _ = model.keys.copy_secret_and_clear();
     run_spec(&sidecar, &mut model, AppModel::key_revoke_request(&key2)).expect("keys.revoke");
     assert!(model.keys.keys.iter().find(|k| k.id == key2).unwrap().revoked);
-    eprintln!("PASS workspace.keys: list/profiles/create/one-time secret/rotate/update ack/disable/enable/revoke");
+
+    // Profile creation: profiles.create returns {id,name}, the refreshed live
+    // list contains it, and a Key submitted via the form flow binds to that ID.
+    let created = run_spec(&sidecar, &mut model, AppModel::profile_create_request("QA Profile"))
+        .expect("profiles.create");
+    let created_id = created["id"].as_str().expect("created profile id").to_string();
+    assert_eq!(created["name"], "QA Profile");
+    run_spec(&sidecar, &mut model, AppModel::profiles_request()).expect("profiles.list refresh");
+    assert!(model.keys.profiles.iter().any(|p| p.id == created_id));
+    model.keys.wizard = Default::default();
+    model.keys.wizard.name = "profile-key".into();
+    model.keys.wizard.profile = created_id.clone();
+    model.submit_key_create();
+    let queued = model.take_queued_requests();
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0].method, "keys.create");
+    assert_eq!(queued[0].params["profile"], created_id);
+    run_spec(&sidecar, &mut model, queued.into_iter().next().unwrap())
+        .expect("keys.create with created profile");
+    let profile_key = model
+        .keys
+        .keys
+        .iter()
+        .find(|k| k.name == "profile-key")
+        .expect("profile key");
+    assert_eq!(profile_key.profile, created_id);
+    let _ = model.keys.copy_secret_and_clear();
+    eprintln!("PASS workspace.keys: list/profiles/create/profile.create/one-time secret/rotate/update ack/disable/enable/revoke");
 
     // ---- workspace 3: 监听与数据 (settings get/update + error rollback) -----
     model.workspace = Workspace::Settings;
@@ -674,7 +705,7 @@ fn four_workspaces_drive_real_go_sidecar() {
         ActionId::AuditQuery,
     ];
     assert_eq!(actions.len(), 4);
-    assert_eq!(model.keys.keys.len(), 2);
+    assert_eq!(model.keys.keys.len(), 3);
     assert_eq!(model.settings.current.as_ref().unwrap().retention_days, 50);
     let _ = &ts;
     let _ = RequestKind::Status;

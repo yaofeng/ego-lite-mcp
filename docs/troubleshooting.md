@@ -12,6 +12,7 @@
 | 找不到本机 ego-browser | `EgoLiteMCP --print-resolution` 查看 `ego_browser_found/ego_browser_source`；可设置 `EGOMCP_EGO_BROWSER_PATH`（macOS Finder 启动可 `launchctl setenv EGOMCP_EGO_BROWSER_PATH /path/to/ego-browser`；Windows `setx`），或把 `ego-browser` 放入 PATH/常见安装位置（见 `docs/remote-access.md` 与安装包 README） |
 | Doctor 报版本/指南不兼容 | 概览→运行 Doctor：查看 CLI 版本、磁盘 app 版本与 `skill` 版本；要求指南 ≥ `2.3.0`，CLI 需支持 `profiles()`/`createTaskSpace({profileId})` 等（当前验证版本 0.6.5.30 / 指南 v2.3.1） |
 | 无法创建 Key：`profile_not_found`/`profile_ambiguous`/`upstream_unavailable` | `profiles.list` 读取运行时 Profile；确认 ego-browser 运行/路径正确；绑定请使用运行时 Profile ID（如 `Default`）。同名显示名歧义需显式改绑 ID |
+| 新建 Profile 提示「当前 ego-lite 不支持创建 Profile」 | 运行时缺少 `createProfile`（ego-lite < 0.6.4.22）；升级 ego-lite，或先在 ego-lite 中手动创建后点击「刷新 Profile 列表」 |
 | 单实例锁文件残留 | 正常退出自动删除；`kill -9` 后残留锁含已死 PID，下次启动自动回收。如仍异常可检查 `EGOMCP_DESKTOP_LOCK`/`EGOMCP_DATA_DIR` 权限 |
 
 ## 2. 网络与 MCP 接入

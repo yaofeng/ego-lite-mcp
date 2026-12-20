@@ -48,6 +48,7 @@ if (!state) {
   state = { profiles: initialProfiles, spaces: {}, nextSpaceId: 101, shotSeq: 0, downloadSeq: 0 };
 }
 if (!state.profiles || !Array.isArray(state.profiles) || state.profiles.length === 0) state.profiles = initialProfiles;
+if (!state.nextProfileId) state.nextProfileId = 1;
 if (!state.spaces) state.spaces = {};
 if (!state.nextSpaceId) state.nextSpaceId = 101;
 
@@ -376,6 +377,21 @@ setAPI('profiles', async () => {
   rec('profiles', {});
   return state.profiles.map((p) => Object.assign({}, p));
 });
+if (process.env.HARNESS_NO_CREATE_PROFILE !== '1') {
+  setAPI('createProfile', async (name) => {
+    rec('createProfile', { name: name === undefined ? null : name });
+    const trimmed = String(name === undefined || name === null ? '' : name).trim();
+    if (!trimmed) {
+      const e = new Error('createProfile name is required');
+      e.code = 'invalid_params';
+      throw e;
+    }
+    const id = 'profile-' + (state.nextProfileId++);
+    const prof = { id, name: trimmed, isDefault: false };
+    state.profiles.push(prof);
+    return Object.assign({}, prof);
+  });
+}
 setAPI('createTaskSpace', async function (name, options) {
   rec('createTaskSpace', { name, options: options === undefined ? null : options, argCount: arguments.length });
   if (!name || typeof name !== 'string') throw new Error('createTaskSpace name is required');

@@ -21,7 +21,7 @@
 | --- | --- | --- |
 | macOS | Info.plist 声明 `LSMinimumSystemVersion 13.0`（策略值）；实际运行验证：macOS 26.3.1 (a) Intel x86_64 | 旧版本（13/14/15）未实测，Task 21 在可得最低版本运行后更新；未实测前不宣称支持旧系统 |
 | Windows | Windows 11 x64（目标） | 尚未实机验证（Task 21） |
-| ego-lite / ego-browser | 已实测 CLI 0.6.5.30、指南 v2.3.1（最低指南 `>=2.3.0`） | 真实运行时 `profiles()` 返回 `{id, name, isDefault}`；`createTaskSpace(name,{profileId})`；截图返回 PNG 路径；多标签 `task.tabs()/task.page(label)`；要求本机已安装并登录 |
+| ego-lite / ego-browser | 已实测 CLI 0.6.5.30、指南 v2.3.1（最低指南 `>=2.3.0`）；`createProfile(name)` 需 ego-lite ≥ 0.6.4.22 | 真实运行时 `profiles()` 返回 `{id, name, isDefault}`；`createProfile(name)` 返回 `{id, name}`（旧版缺失时返回 `profile_create_unsupported`）；`createTaskSpace(name,{profileId})`；截图返回 PNG 路径；多标签 `task.tabs()/task.page(label)`；要求本机已安装并登录 |
 | Go | 1.26+（构建/运行 sidecar） | 仅打包/开发需要；最终用户机器不需要 Go |
 | Rust | 1.100.1（构建桌面端） | 仅源码构建需要；安装包不含 Rust |
 | 浏览器/ego 扩展 | 由本机 ego-lite 提供 | Windows/macOS 遵循 ego-lite 支持矩阵 |
