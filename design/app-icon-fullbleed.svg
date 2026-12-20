@@ -1,0 +1,64 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="76 76 872 872" role="img" aria-label="EgoLite MCP app icon (full-bleed crop for UI/small tiles)">
+  <title>EgoLite MCP — 方案 2 Remote Window（远程之窗）· 调整版</title>
+  <desc>Full-bleed browser window icon carrying the white Ego-Lite mark, with the remote endpoint ring inside the window's bottom-right corner.</desc>
+  <defs>
+    <linearGradient id="bg2" x1="76" y1="76" x2="948" y2="948" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#3366e2"/>
+      <stop offset="0.5" stop-color="#204493"/>
+      <stop offset="1" stop-color="#122a66"/>
+    </linearGradient>
+    <radialGradient id="glow2" cx="450" cy="470" r="580" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#7ab3ff" stop-opacity="0.34"/>
+      <stop offset="0.58" stop-color="#4f8bff" stop-opacity="0.1"/>
+      <stop offset="1" stop-color="#4f8bff" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="mark2" x1="228" y1="428" x2="684" y2="708" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="0.62" stop-color="#f4f9ff"/>
+      <stop offset="1" stop-color="#cfe2ff"/>
+    </linearGradient>
+    <linearGradient id="node2" x1="744" y1="744" x2="892" y2="892" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#38bdf8"/>
+      <stop offset="0.55" stop-color="#2563eb"/>
+      <stop offset="1" stop-color="#204493"/>
+    </linearGradient>
+    <filter id="shadow2" x="-40%" y="-40%" width="180%" height="190%">
+      <feDropShadow dx="0" dy="12" stdDeviation="16" flood-color="#061537" flood-opacity="0.38"/>
+    </filter>
+    <clipPath id="tile2">
+      <rect x="76" y="76" width="872" height="872" rx="204"/>
+    </clipPath>
+  </defs>
+  <g clip-path="url(#tile2)">
+    <!-- Full-bleed browser window background -->
+    <rect x="76" y="76" width="872" height="872" fill="url(#bg2)"/>
+    <rect x="76" y="76" width="872" height="872" fill="url(#glow2)"/>
+    <path d="M76 570 L570 76 L790 76 L76 880 Z" fill="#ffffff" opacity="0.055"/>
+    <!-- Window top bar -->
+    <rect x="76" y="76" width="872" height="150" fill="#ffffff" opacity="0.085"/>
+    <rect x="76" y="225" width="872" height="3" fill="#ffffff" opacity="0.18"/>
+    <circle cx="152" cy="151" r="15" fill="#ffffff" opacity="0.96"/>
+    <circle cx="198" cy="151" r="15" fill="#ffffff" opacity="0.64"/>
+    <circle cx="244" cy="151" r="15" fill="#ffffff" opacity="0.38"/>
+    <!-- URL pill -->
+    <rect x="306" y="127" width="542" height="48" rx="24" fill="#ffffff" opacity="0.16"/>
+    <circle cx="342" cy="151" r="10" fill="#38bdf8" opacity="0.95"/>
+    <rect x="366" y="143" width="220" height="16" rx="8" fill="#ffffff" opacity="0.55"/>
+    <rect x="604" y="143" width="96" height="16" rx="8" fill="#ffffff" opacity="0.28"/>
+    <!-- Ego-Lite mark -->
+    <g transform="translate(228.00 342.19) scale(28.5)">
+      <path fill="url(#mark2)" d="M10.0834 3C11.418 3 12.5 5.20414 12.5 7.92309C12.5 10.642 11.418 12.8462 10.0834 12.8462C9.36914 12.8462 8.72734 12.215 8.28492 11.2116C7.41534 12.215 6.15378 12.8462 4.74999 12.8462C2.12664 12.8461 0 10.642 0 7.92309C0 5.20415 2.12664 3 4.74999 3C6.15378 3 7.41534 3.63115 8.28492 4.63459C8.72734 3.63116 9.36914 3 10.0834 3ZM14.75 3C15.4404 3 16 5.20414 16 7.92309C16 10.642 15.4404 12.8462 14.75 12.8462C14.0596 12.8461 13.5 10.642 13.5 7.92309C13.5 5.20415 14.0596 3.00001 14.75 3ZM8.28498 4.63459C7.90062 5.50635 7.66674 6.65908 7.66674 7.92309C7.66674 9.18709 7.90062 10.3398 8.28498 11.2116C9.04043 10.3398 9.50004 9.18708 9.50005 7.92309C9.50005 6.65909 9.04043 5.50635 8.28498 4.63459Z"/>
+    </g>
+    <!-- Remote endpoint ring inside the window's bottom-right corner -->
+    <g filter="url(#shadow2)">
+      <circle cx="818" cy="818" r="98" fill="#ffffff"/>
+    </g>
+    <circle cx="818" cy="818" r="74" fill="url(#node2)"/>
+    <circle cx="818" cy="818" r="74" fill="none" stroke="#ffffff" stroke-opacity="0.35" stroke-width="4"/>
+    <circle cx="818" cy="818" r="31" fill="#ffffff"/>
+    <circle cx="818" cy="818" r="15" fill="#38bdf8"/>
+    <!-- Inner rim -->
+    <rect x="76" y="76" width="872" height="872" rx="204" fill="none" stroke="#ffffff" stroke-opacity="0.16" stroke-width="6"/>
+  </g>
+</svg>

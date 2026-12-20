@@ -227,6 +227,7 @@ SMOKE="$APP/Contents/Resources/egosmoke"
 BUILD_INFO="$APP/Contents/Resources/build-info.txt"
 PLIST="$APP/Contents/Info.plist"
 README="$APP/Contents/Resources/README.txt"
+APP_ICON="$APP/Contents/Resources/EgoLiteMCP.icns"
 
 for pair in "desktop:$GUI" "sidecar:$SIDECAR" "egosmoke:$SMOKE" "build-info:$BUILD_INFO" "Info.plist:$PLIST"; do
   role=${pair%%:*}; path=${pair#*:}
@@ -277,18 +278,25 @@ for pair in "desktop:$GUI" "sidecar:$SIDECAR" "egosmoke:$SMOKE"; do
   ARCHS_SET="$archs"
 done
 
-PLIST_VERSION=""; PLIST_BUILD=""; PLIST_MIN_OS=""; PLIST_EXEC=""; PLIST_BUNDLE=""
+PLIST_VERSION=""; PLIST_BUILD=""; PLIST_MIN_OS=""; PLIST_EXEC=""; PLIST_BUNDLE=""; PLIST_ICON=""
 if [ -f "$PLIST" ]; then
   PLIST_VERSION=$(plist_get "$PLIST" CFBundleShortVersionString || true)
   PLIST_BUILD=$(plist_get "$PLIST" CFBundleVersion || true)
   PLIST_MIN_OS=$(plist_get "$PLIST" LSMinimumSystemVersion || true)
   PLIST_EXEC=$(plist_get "$PLIST" CFBundleExecutable || true)
   PLIST_BUNDLE=$(plist_get "$PLIST" CFBundleIdentifier || true)
-  log "info_plist short_version=$PLIST_VERSION build=$PLIST_BUILD min_os=$PLIST_MIN_OS exec=$PLIST_EXEC bundle=$PLIST_BUNDLE"
+  PLIST_ICON=$(plist_get "$PLIST" CFBundleIconFile || true)
+  log "info_plist short_version=$PLIST_VERSION build=$PLIST_BUILD min_os=$PLIST_MIN_OS exec=$PLIST_EXEC bundle=$PLIST_BUNDLE icon=$PLIST_ICON"
   if [ -n "$BI_VERSION" ] && [ "$PLIST_VERSION" = "$BI_VERSION" ]; then pass "static.version_matches_build_info=$PLIST_VERSION"; else fail "static.version_matches_build_info plist=$PLIST_VERSION build_info=$BI_VERSION"; fi
   if [ "$PLIST_EXEC" = "EgoLiteMCP" ]; then pass "static.plist_executable=EgoLiteMCP"; else fail "static.plist_executable=${PLIST_EXEC:-missing}"; fi
   if [ -n "$PLIST_BUNDLE" ]; then pass "static.plist_bundle_id=$PLIST_BUNDLE"; else fail "static.plist_bundle_id missing"; fi
   if [ -n "$PLIST_MIN_OS" ]; then pass "static.plist_min_os=$PLIST_MIN_OS"; else fail "static.plist_min_os missing"; fi
+  if [ "$PLIST_ICON" = "EgoLiteMCP" ]; then pass "static.plist_icon_file=$PLIST_ICON"; else fail "static.plist_icon_file=${PLIST_ICON:-missing}"; fi
+fi
+if [ -s "$APP_ICON" ] && [ "$(head -c 4 "$APP_ICON" 2>/dev/null || true)" = "icns" ]; then
+  pass "static.app_icon=EgoLiteMCP.icns"
+else
+  fail "static.app_icon missing_or_invalid=$APP_ICON"
 fi
 if [ -n "$EXPECT_VERSION" ]; then
   if [ "$BI_VERSION" = "$EXPECT_VERSION" ]; then pass "static.expected_version=$EXPECT_VERSION"; else fail "static.expected_version want=$EXPECT_VERSION got=$BI_VERSION"; fi

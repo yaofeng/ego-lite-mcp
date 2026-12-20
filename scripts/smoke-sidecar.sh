@@ -202,6 +202,14 @@ if [ "$MODE" = "app" ]; then
       echo "STATIC FAIL Info.plist missing required keys/executable name"
       STATIC_FAIL=1
     fi
+    ICNS="$APP/Contents/Resources/EgoLiteMCP.icns"
+    if grep -q 'CFBundleIconFile' "$APP/Contents/Info.plist" && [ -s "$ICNS" ] \
+       && [ "$(head -c 4 "$ICNS" 2>/dev/null || true)" = "icns" ]; then
+      echo "STATIC PASS role=app_icon format=icns"
+    else
+      echo "STATIC FAIL app bundle missing CFBundleIconFile or Contents/Resources/EgoLiteMCP.icns"
+      STATIC_FAIL=1
+    fi
     if [ -n "$BUILD_VERSION" ] && ! grep -q "<string>${BUILD_VERSION}</string>" "$APP/Contents/Info.plist"; then
       echo "STATIC FAIL Info.plist version does not match build-info.txt version=$BUILD_VERSION"
       STATIC_FAIL=1

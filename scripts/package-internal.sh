@@ -207,6 +207,7 @@ INFO
     cp "$ROOT/build/sidecar-linux-amd64/egosmoke" "$CHK/Contents/Resources/egosmoke"
     cp "$ROOT/build/sidecar-linux-amd64/build-info.txt" "$CHK/Contents/Resources/build-info.txt"
     sed "s/0\.1\.0-internal\.2/${VERSION}/g" packaging/macos/Info.plist > "$CHK/Contents/Info.plist"
+    cp packaging/icons/EgoLiteMCP.icns "$CHK/Contents/Resources/EgoLiteMCP.icns"
     sed "s/0\.1\.0-internal\.2/${VERSION}/g" packaging/macos/README.txt > "$CHK/Contents/Resources/README.txt"
     chmod +x "$CHK/Contents/MacOS/EgoLiteMCP" "$CHK/Contents/Resources/egomcp" "$CHK/Contents/Resources/egosmoke"
     smoke_one linux-install-layout x86_64 "$ROOT/build/fakeego-linux" --app "$CHK"

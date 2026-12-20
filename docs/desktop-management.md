@@ -43,6 +43,7 @@ EGOMCP_EGO_BROWSER_PATH="$PWD/bin/fakeego" \
 | `desktop/src/model/{app,keys,settings,audit,sessions}.rs` | 平台无关状态模型：四个工作区、请求构造（与真实 Go IPC 参数一致）、结果解析、错误展示、审批倒计时 |
 | `desktop/src/views/{overview,keys,settings,history,sessions,approval}.rs` | GPUI 四个工作区与审批确认框 |
 | `desktop/src/app.rs` | 窗口/托盘、单实例锁、状态轮询、事件转发（按 seq 去重排序）、操作请求派发与“执行结果”横幅、sidecar 崩溃提示与“重新启动服务” |
+| `desktop/src/brand.rs` | 确认后的 Remote Window 应用图标内嵌 PNG（侧栏 32px、托盘 32px）与解码辅助；`packaging/icons/` 存 `.icns`/`.ico` 与说明，`design/app-icon*.svg` 为源文件 |
 | `desktop/tests/real_sidecar_workspaces.rs` | 启动真实 `bin/egomcp`，用界面同一套模型请求/应用函数跑完四个工作区 |
 
 ### 四个工作区与真实 IPC 方法
@@ -154,6 +155,16 @@ EGOMCP_EGO_BROWSER_PATH="$PWD/bin/fakeego" \
 
 桌面端已按定稿方案 1 改版：208px 侧栏 + 66px 页头 + 概览/API Key 与接入端/监听与权限/活动历史与会话四工作区、会话详情子页、620px 居中授权模态框；支持“跟随系统 / 浅色 / 深色”三态并持久化到 `desktop-ui.json`（默认跟随系统）。语义主题令牌、对比度门槛、外观观察者、审批框事件处理（主题切换保留草稿/焦点/倒计时；远程关闭会话或撤销 Key 取消审批时自动关框并清除等待提示）与验收工具见 `docs/desktop-theme.md` 与 `docs/acceptance/desktop-theme.md`。
 
+
+## 应用图标与品牌标识（2026-12-20）
+
+- **最终图标**：用户确认的方案 2「Remote Window / 远程之窗」调整版——全窗口蓝色浏览器卡片（顶部红绿灯/地址栏）、白色 Ego-Lite 官方三镜片路径、窗口内部右下角远程圆环。源文件：`design/app-icon.svg`（1024 透明留白，macOS）与 `design/app-icon-fullbleed.svg`（裁切 76..948，Windows/侧栏/托盘）。
+- **APP 图标**：
+  - macOS：`packaging/icons/EgoLiteMCP.icns` + `Info.plist` `CFBundleIconFile=EgoLiteMCP`；`scripts/build-macos.sh` / `scripts/package-internal.sh` 复制到 `Contents/Resources/EgoLiteMCP.icns`；`smoke-sidecar.sh` / `verify-platform.sh` 静态校验 plist 键与 `icns` 魔数，缺失或非法即失败。
+  - Windows：`packaging/icons/EgoLiteMCP.ico` 由 `desktop/build.rs` 生成 `.rc` 资源并经 `embed-resource` 链接进 `EgoLiteMCP.exe`（`cargo:rustc-link-arg-bins`），在 Windows 构建与 Linux `llvm-rc` 交叉检查中均验证生成 `MSVC .res`。
+- **主界面左上角图标**：`desktop/src/views/shell.rs` 品牌位改为 `gpui::img(brand::sidebar_icon_image())` 32×32 全彩内嵌 PNG（`desktop/assets/app-icon-128.png`，2x 清晰），替换原渐变大写 `E`；不依赖 GPUI AssetSource，离屏验收驱动同样渲染。亮/暗主题下均显示同一图标。
+- **托盘图标**：`desktop/src/app.rs::build_tray_icon` 改为 `brand::tray_icon_rgba()` 解码 `desktop/assets/tray-icon-32.png` 后交给 `tray_icon::Icon::from_rgba`，替换原手绘蓝底白 `E` 圆标。
+- **验证**：`cargo test`（新增 `brand::tests` 校验内嵌 PNG 尺寸与 `.icns`/`.ico` 格式/来源）、`scripts/test-package-scripts.sh`（新增缺图标静态失败回归）、`cargo check --target x86_64-pc-windows-msvc`（真实 `llvm-rc` 编译图标资源）；资产清单与生成说明见 `packaging/icons/README.md`。真机 Dock/资源管理器/托盘视觉与新版侧栏截图仍按 Task 21 真机验收清单复核。
 
 ## PPY-44 GUI 交互修复（通知中心 / 监听联动 / 实时历史 / 布局）
 

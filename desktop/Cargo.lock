@@ -1233,6 +1233,7 @@ version = "0.1.0-internal.2"
 dependencies = [
  "async-channel",
  "base64",
+ "embed-resource",
  "gpui",
  "gpui_platform",
  "image",

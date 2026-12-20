@@ -97,6 +97,7 @@ make_app() {
   cp "$sidecar" "$dir/Contents/Resources/egomcp"
   cp "$smoke" "$dir/Contents/Resources/egosmoke"
   cp packaging/macos/Info.plist "$dir/Contents/Info.plist"
+  cp packaging/icons/EgoLiteMCP.icns "$dir/Contents/Resources/EgoLiteMCP.icns"
   cp packaging/macos/README.txt "$dir/Contents/Resources/README.txt"
   cat > "$dir/Contents/Resources/build-info.txt" <<INFO
 version=0.1.0-internal.2
@@ -140,6 +141,16 @@ set -e
 expect_contains "$OUT" "STATIC FAIL" "mismatch"
 expect_contains "$OUT" "status=fail" "mismatch"
 pass "static validation rejects arch/build-info mismatch"
+
+# --- 3b. missing app icon must fail static validation -----------------------
+NOICONAPP=$(make_app noicon "$TMP/foreign-egomcp" "$TMP/foreign-egomcp" "$TMP/foreign-egosmoke" "$FOREIGN_ARCH")
+rm -f "$NOICONAPP/Contents/Resources/EgoLiteMCP.icns"
+set +e
+OUT=$(scripts/smoke-sidecar.sh --app "$NOICONAPP" --expected-arch "$FOREIGN_ARCH" 2>&1); RC=$?
+set -e
+[ "$RC" -ne 0 ] || fail "missing app icon must fail static validation: $OUT"
+expect_contains "$OUT" "STATIC FAIL app bundle missing CFBundleIconFile" "noicon"
+pass "static validation rejects app bundle without EgoLiteMCP.icns"
 
 # --- 4. host-runnable package: desktop resolution + egosmoke pass -----------
 HAPP=$(make_app host "$DESKTOP" "$TMP/host-egomcp" "$TMP/host-egosmoke" "$HOST_ARCH")

@@ -1471,29 +1471,8 @@ pub(crate) fn build_tray(command_tx: async_channel::Sender<TrayCommand>) -> Resu
 }
 
 fn build_tray_icon() -> Result<tray_icon::Icon, String> {
-    const SIZE: u32 = 32;
-    let mut rgba = vec![0u8; (SIZE * SIZE * 4) as usize];
-    for y in 0..SIZE {
-        for x in 0..SIZE {
-            let dx = x as i32 - 15;
-            let dy = y as i32 - 15;
-            if dx * dx + dy * dy > 14 * 14 {
-                continue;
-            }
-            let off = ((y * SIZE + x) * 4) as usize;
-            let letter = (9..=22).contains(&x) && (8..=11).contains(&y)
-                || (9..=12).contains(&x) && (8..=23).contains(&y)
-                || (19..=22).contains(&x) && (8..=23).contains(&y)
-                || (9..=22).contains(&x) && (20..=23).contains(&y);
-            let color: [u8; 4] = if letter {
-                [255, 255, 255, 255]
-            } else {
-                [37, 99, 235, 255]
-            };
-            rgba[off..off + 4].copy_from_slice(&color);
-        }
-    }
-    tray_icon::Icon::from_rgba(rgba, SIZE, SIZE).map_err(|e| format!("icon: {e:?}"))
+    let (width, height, rgba) = crate::brand::tray_icon_rgba()?;
+    tray_icon::Icon::from_rgba(rgba, width, height).map_err(|e| format!("icon: {e:?}"))
 }
 
 pub(crate) fn wire_status_loop(

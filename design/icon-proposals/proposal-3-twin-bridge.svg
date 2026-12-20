@@ -1,0 +1,63 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" role="img" aria-label="EgoLite MCP icon proposal 3: Twin Bridge">
+  <title>EgoLite MCP — 方案 3 Twin Bridge（双端桥接）</title>
+  <desc>The white Ego-Lite mark linked bidirectionally to a remote terminal node.</desc>
+  <defs>
+    <linearGradient id="bg3" x1="76" y1="76" x2="948" y2="948" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#3f5fe8"/>
+      <stop offset="0.46" stop-color="#2348b8"/>
+      <stop offset="1" stop-color="#0e7876"/>
+    </linearGradient>
+    <radialGradient id="glow3a" cx="300" cy="330" r="520" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#9bb8ff" stop-opacity="0.42"/>
+      <stop offset="1" stop-color="#9bb8ff" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glow3b" cx="840" cy="760" r="440" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#2dd4bf" stop-opacity="0.42"/>
+      <stop offset="1" stop-color="#2dd4bf" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="lens3" x1="170" y1="395" x2="550" y2="629" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="0.6" stop-color="#f2f8ff"/>
+      <stop offset="1" stop-color="#d2e6ff"/>
+    </linearGradient>
+    <linearGradient id="term3" x1="710" y1="424" x2="886" y2="600" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="1" stop-color="#dce9ff"/>
+    </linearGradient>
+    <linearGradient id="arrow3" x1="560" y1="474" x2="704" y2="550" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="0.5" stop-color="#a5f3fc"/>
+      <stop offset="1" stop-color="#5eead4"/>
+    </linearGradient>
+    <filter id="shadow3" x="-40%" y="-40%" width="180%" height="190%">
+      <feDropShadow dx="0" dy="16" stdDeviation="20" flood-color="#081a3d" flood-opacity="0.32"/>
+    </filter>
+    <clipPath id="tile3">
+      <rect x="76" y="76" width="872" height="872" rx="204"/>
+    </clipPath>
+  </defs>
+  <g clip-path="url(#tile3)">
+    <rect x="76" y="76" width="872" height="872" fill="url(#bg3)"/>
+    <rect x="76" y="76" width="872" height="872" fill="url(#glow3a)"/>
+    <rect x="76" y="76" width="872" height="872" fill="url(#glow3b)"/>
+    <!-- Ego-Lite mark (local browser side) -->
+    <g transform="translate(170.00 323.83) scale(23.75)">
+      <path fill="url(#lens3)" d="M10.0834 3C11.418 3 12.5 5.20414 12.5 7.92309C12.5 10.642 11.418 12.8462 10.0834 12.8462C9.36914 12.8462 8.72734 12.215 8.28492 11.2116C7.41534 12.215 6.15378 12.8462 4.74999 12.8462C2.12664 12.8461 0 10.642 0 7.92309C0 5.20415 2.12664 3 4.74999 3C6.15378 3 7.41534 3.63115 8.28492 4.63459C8.72734 3.63116 9.36914 3 10.0834 3ZM14.75 3C15.4404 3 16 5.20414 16 7.92309C16 10.642 15.4404 12.8462 14.75 12.8462C14.0596 12.8461 13.5 10.642 13.5 7.92309C13.5 5.20415 14.0596 3.00001 14.75 3ZM8.28498 4.63459C7.90062 5.50635 7.66674 6.65908 7.66674 7.92309C7.66674 9.18709 7.90062 10.3398 8.28498 11.2116C9.04043 10.3398 9.50004 9.18708 9.50005 7.92309C9.50005 6.65909 9.04043 5.50635 8.28498 4.63459Z"/>
+    </g>
+    <!-- Bidirectional stream arrows -->
+    <g filter="url(#shadow3)">
+      <path d="M576 474 H682" fill="none" stroke="url(#arrow3)" stroke-width="22" stroke-linecap="round"/>
+      <polygon points="676,450 706,474 676,498" fill="url(#arrow3)"/>
+      <path d="M692 550 H586" fill="none" stroke="url(#arrow3)" stroke-width="22" stroke-linecap="round"/>
+      <polygon points="592,526 562,550 592,574" fill="url(#arrow3)"/>
+    </g>
+    <!-- Remote terminal node -->
+    <g filter="url(#shadow3)">
+      <rect x="710" y="424" width="176" height="176" rx="46" fill="url(#term3)"/>
+    </g>
+    <path d="M756 466 L800 512 L756 558" fill="none" stroke="#1c3fa8" stroke-width="22" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M814 558 H850" fill="none" stroke="#0e8a86" stroke-width="22" stroke-linecap="round"/>
+    <rect x="76" y="76" width="872" height="872" rx="204" fill="none" stroke="#ffffff" stroke-opacity="0.16" stroke-width="6"/>
+  </g>
+</svg>
