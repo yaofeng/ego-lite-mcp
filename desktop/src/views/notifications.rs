@@ -3,7 +3,7 @@
 
 use gpui::{AnyElement, Context, FontWeight, IntoElement, div, prelude::*, px, rgb};
 
-use super::{badge, card_bg, faint, heading, muted, named_id, secondary_button, selectable_chip};
+use super::{badge, card_bg, faint, heading, muted, named_id};
 use crate::app::AppView;
 use crate::model::AppModel;
 use crate::notifications::{NotificationItem, NotificationLevel};
@@ -137,6 +137,9 @@ pub(crate) fn render_drawer(
     if !view.notifications_open {
         return div().into_any_element();
     }
+    view.record_icon_hint("notifications-mark-all-read", "全部标记已读");
+    view.record_icon_hint("notifications-clear", "清空历史");
+    view.record_icon_hint("notifications-close", "关闭消息中心");
     let offset = model.utc_offset_seconds();
     let filter = view.notification_filter;
     let unread = model.notifications.unread_count();
@@ -193,74 +196,141 @@ pub(crate) fn render_drawer(
                             .child(format!("未读 {unread}")),
                     ),
             )
-            .child(view.record_control_flex_none(
-                "notifications-close",
+            .child(
                 div()
-                    .id("notifications-close")
-                    .w(px(26.0))
-                    .h(px(26.0))
-                    .rounded(px(8.0))
-                    .bg(rgb(theme.surface_alt))
-                    .text_color(rgb(theme.text_muted))
-                    .text_size(px(13.0))
                     .flex()
+                    .flex_row()
                     .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .on_click(cx.listener(|view, _, _, cx| {
-                        view.close_notifications_drawer(cx)
-                    }))
-                    .child("×"),
-            )),
+                    .gap(px(4.0))
+                    .flex_none()
+                    .child(view.record_control_flex_none(
+                        "notifications-mark-all-read",
+                        super::icon_button(
+                            "notifications-mark-all-read",
+                            "☑",
+                            "全部标记已读",
+                            theme,
+                        )
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            view.mark_all_notifications_read(cx)
+                        })),
+                    ))
+                    .child(view.record_control_flex_none(
+                        "notifications-clear",
+                        super::icon_button("notifications-clear", "⌫", "清空历史", theme)
+                            .on_click(cx.listener(|view, _, _, cx| view.clear_notifications(cx))),
+                    ))
+                    .child(view.record_control_flex_none(
+                        "notifications-close",
+                        super::icon_button("notifications-close", "×", "关闭消息中心", theme)
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.close_notifications_drawer(cx)
+                            })),
+                    )),
+            ),
     );
 
-    drawer = drawer.child(
-        div()
-            .px(px(16.0))
-            .pt(px(10.0))
+    // Coloured, right-aligned status filter chips (wrap stays right-aligned).
+    let filter_specs = [
+        (
+            "notifications-filter-all",
+            "全部",
+            "≡",
+            theme.text_muted,
+            theme.surface_alt,
+            None,
+        ),
+        (
+            "notifications-filter-success",
+            "成功",
+            "✓",
+            theme.success,
+            theme.success_soft,
+            Some(NotificationLevel::Success),
+        ),
+        (
+            "notifications-filter-info",
+            "信息",
+            "ⓘ",
+            theme.accent,
+            theme.accent_soft,
+            Some(NotificationLevel::Info),
+        ),
+        (
+            "notifications-filter-warning",
+            "警告",
+            "⚠",
+            theme.warning,
+            theme.warning_soft,
+            Some(NotificationLevel::Warning),
+        ),
+        (
+            "notifications-filter-error",
+            "错误",
+            "✕",
+            theme.danger,
+            theme.danger_soft,
+            Some(NotificationLevel::Error),
+        ),
+    ];
+    let mut filters = div()
+        .w_full()
+        .min_w(px(0.0))
+        .px(px(16.0))
+        .py(px(10.0))
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .justify_end()
+        .gap(px(6.0));
+    for (id, label, icon, color, soft_bg, level) in filter_specs {
+        let selected = filter == level;
+        let text_color = if selected {
+            if level.is_none() {
+                theme.text
+            } else {
+                color
+            }
+        } else {
+            theme.text_muted
+        };
+        let chip = div()
+            .id(id)
+            .flex_none()
+            .px(px(9.0))
+            .py(px(5.0))
+            .bg(rgb(if selected { soft_bg } else { theme.surface }))
+            .border_1()
+            .border_color(rgb(if selected { color } else { theme.border }))
+            .rounded(px(9.0))
+            .cursor_pointer()
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(8.0))
-            .child(view.record_control_flex_none(
-                "notifications-mark-all-read",
-                secondary_button("notifications-mark-all-read", "全部标记已读", theme)
-                    .on_click(cx.listener(|view, _, _, cx| {
-                        view.mark_all_notifications_read(cx)
-                    })),
-            ))
-            .child(view.record_control_flex_none(
-                "notifications-clear",
-                secondary_button("notifications-clear", "清空历史", theme)
-                    .on_click(cx.listener(|view, _, _, cx| view.clear_notifications(cx))),
-            )),
-    );
-
-    let mut filters = div().px(px(16.0)).py(px(10.0)).flex().flex_row().flex_wrap().gap(px(6.0));
-    filters = filters.child(view.record_control_flex_none(
-        "notifications-filter-all",
-        selectable_chip(
-            "notifications-filter-all",
-            "全部",
-            filter.is_none(),
-            theme,
-            cx.listener(|view, _, _, cx| view.set_notification_filter(cx, None)),
-        ),
-    ));
-    for level in NotificationLevel::ALL {
-        let selected = filter == Some(level);
-        filters = filters.child(view.record_control_flex_none(
-            format!("notifications-filter-{}", level.id()),
-            selectable_chip(
-                format!("notifications-filter-{}", level.id()),
-                level.label(),
-                selected,
-                theme,
-                cx.listener(move |view, _, _, cx| {
-                    view.set_notification_filter(cx, Some(level))
-                }),
-            ),
-        ));
+            .gap(px(4.0))
+            .on_click(cx.listener(move |view, _, _, cx| {
+                view.set_notification_filter(cx, level)
+            }))
+            .child(
+                div()
+                    .flex_none()
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(color))
+                    .child(icon),
+            )
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .font_weight(if selected {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .text_color(rgb(text_color))
+                    .child(label),
+            );
+        filters = filters.child(view.record_control_flex_none(id, chip));
     }
     drawer = drawer.child(filters);
 

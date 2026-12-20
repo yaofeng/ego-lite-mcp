@@ -2178,6 +2178,232 @@ class Runner:
             finally:
                 d.quit()
 
+    def run_settings_layout(self, fixture, stress):
+        """Settings 「监听模式与接入配置」 layout: uniform mode cards, aligned
+        listen fields row, full-row external URL, equal-width whitelist fields,
+        and reachability at narrow widths."""
+        cases = [
+            (1280, 800, fixture, "normal"),
+            (1100, 800, fixture, "normal"),
+            (900, 800, fixture, "normal"),
+            (760, 800, fixture, "normal"),
+            (720, 800, fixture, "normal"),
+            (720, 720, fixture, "normal"),
+            (1280, 800, stress, "stress"),
+            (900, 800, stress, "stress"),
+            (720, 800, stress, "stress"),
+        ]
+        modes = ["loopback", "vpn", "reverse_proxy", "dev_plaintext"]
+        for W, H, fx, kind in cases:
+            tag = "settings-layout-%s-%dx%d" % (kind, W, H)
+            d, _ = self.start_fixture(fx, "settings", tag, width=W, height=H)
+            try:
+                d.theme("light")
+                st = d.state()
+                lay = d.layout()
+                cb = lay.get("control_bounds") or {}
+                prefix = "settings.layout.%s.%dx%d" % (kind, W, H)
+                cards = [cb.get("net-mode-" + m) for m in modes]
+                self.check(prefix + ".mode_cards_uniform_height",
+                           all(cards) and max(c["h"] for c in cards) - min(c["h"] for c in cards) <= 0.5
+                           and all(100.0 <= c["h"] <= 130.0 for c in cards)
+                           and all(c["x0"] >= 208.0 and c["x1"] <= W - 6.0 + 0.5 for c in cards),
+                           {"cards": cards})
+                if all(cards):
+                    if W >= 1100:
+                        self.check(prefix + ".mode_cards_single_row",
+                                   all(abs(c["y0"] - cards[0]["y0"]) <= 0.5 for c in cards),
+                                   {"cards": cards})
+                    else:
+                        self.check(prefix + ".mode_cards_2x2",
+                                   abs(cards[0]["y0"] - cards[1]["y0"]) <= 0.5
+                                   and abs(cards[2]["y0"] - cards[3]["y0"]) <= 0.5
+                                   and cards[2]["y0"] > cards[0]["y0"] + 1.0
+                                   and abs(cards[0]["x0"] - cards[2]["x0"]) <= 0.5
+                                   and abs(cards[1]["x0"] - cards[3]["x0"]) <= 0.5,
+                                   {"cards": cards})
+                row = cb.get("settings-listen-row")
+                host = cb.get("field-settings-host")
+                port = cb.get("field-settings-port")
+                ext = cb.get("field-settings-external-url")
+                wh = cb.get("settings-whitelist-row")
+                hosts = cb.get("field-settings-allowed-hosts")
+                origins = cb.get("field-settings-allowed-origins")
+                chips = [cb.get(k) for k in
+                         ("settings-host-loopback", "settings-host-v4-any",
+                          "settings-host-v6-any")]
+                self.check(prefix + ".external_url_own_full_row",
+                           bool(row) and bool(ext)
+                           and abs(row["x0"] - ext["x0"]) <= 0.5
+                           and abs(row["x1"] - ext["x1"]) <= 0.5
+                           and ext["y0"] > row["y1"] - 0.5,
+                           {"row": row, "external": ext})
+                self.check(prefix + ".listen_row_columns_aligned",
+                           bool(row) and bool(host) and bool(port)
+                           and all(chips)
+                           and abs(host["y0"] - port["y0"]) <= 0.5
+                           and abs(host["y1"] - port["y1"]) <= 0.5
+                           and host["x1"] <= port["x0"] - 4.0
+                           and abs(host["x0"] - row["x0"]) <= 0.5
+                           and chips[-1]["x1"] >= row["x1"] - 2.0
+                           and (port["x1"] <= chips[0]["x0"] - 4.0
+                                or chips[0]["y0"] >= port["y1"] + 2.0),
+                           {"row": row, "host": host, "port": port, "chips": chips})
+                wrapped_whitelist = bool(hosts) and bool(origins) and origins["y0"] > hosts["y1"] + 1.0
+                if wrapped_whitelist:
+                    self.check(prefix + ".whitelist_fields_wrap_aligned",
+                               bool(wh) and abs(hosts["x0"] - wh["x0"]) <= 0.5
+                               and abs(origins["x0"] - wh["x0"]) <= 0.5
+                               and hosts["x1"] >= wh["x1"] - 2.0
+                               and origins["x1"] >= wh["x1"] - 2.0
+                               and abs(hosts["h"] - origins["h"]) <= 0.5,
+                               {"row": wh, "hosts": hosts, "origins": origins})
+                else:
+                    self.check(prefix + ".whitelist_fields_equal_side_by_side",
+                               bool(wh) and bool(hosts) and bool(origins)
+                               and abs(hosts["y0"] - origins["y0"]) <= 0.5
+                               and abs(hosts["w"] - origins["w"]) <= 1.0
+                               and abs(hosts["h"] - origins["h"]) <= 0.5
+                               and abs(hosts["x0"] - wh["x0"]) <= 0.5
+                               and abs(origins["x1"] - wh["x1"]) <= 0.5
+                               and hosts["x1"] <= origins["x0"] - 4.0,
+                               {"row": wh, "hosts": hosts, "origins": origins})
+                # All listen/config fields must be reachable by scrolling.
+                targets = [
+                    "field-settings-host", "field-settings-port",
+                    "settings-host-loopback", "settings-host-v6-any",
+                    "field-settings-external-url",
+                    "field-settings-allowed-hosts",
+                    "field-settings-allowed-origins",
+                ]
+                reachable = True
+                missing = []
+                for ctrl in targets:
+                    visible = False
+                    for _ in range(24):
+                        b = ((d.layout().get("control_bounds") or {}).get(ctrl))
+                        if b and b["y0"] >= 66.0 - 0.5 and b["y1"] <= H - 6.0 + 0.5 and b["w"] > 0:
+                            visible = True
+                            break
+                        d.scroll(W - 80, H - 80, -200)
+                    if not visible:
+                        reachable = False
+                        missing.append(ctrl)
+                self.check(prefix + ".all_fields_reachable", reachable,
+                           {"missing": missing})
+            finally:
+                d.quit()
+
+    def run_overview_icon_actions(self, fixture):
+        """Overview hero compact icon-only actions: inline copy next to the
+        URL, top-right refresh/doctor/pause group with tooltips/aria hints,
+        and pause/resume icon hint switching."""
+        fix = json.loads(Path(fixture).read_text(encoding="utf-8"))
+        expected = {
+            "ov-copy-url": "复制接入地址",
+            "ov-refresh": "刷新状态",
+            "ov-doctor": "运行 Doctor 诊断",
+            "ov-pause": "暂停服务",
+        }
+        for W, H in [(1280, 800), (720, 800), (760, 800), (800, 800)]:
+            tag = "overview-actions-%dx%d" % (W, H)
+            d, _ = self.start_fixture(fixture, "overview", tag, width=W, height=H)
+            try:
+                d.theme("light")
+                st = d.state()
+                layout = d.layout()
+                cb = layout.get("control_bounds") or {}
+                hints = (st.get("theme") or {}).get("icon_hints") or {}
+                prefix = "overview.actions.%dx%d" % (W, H)
+                for ctrl, label in expected.items():
+                    b = cb.get(ctrl)
+                    self.check(prefix + ".icon_button." + ctrl,
+                               bool(b) and 20.0 <= b["w"] <= 32.0 and 20.0 <= b["h"] <= 32.0
+                               and b["x0"] >= 208.0 and b["x1"] <= W - 6.0 + 0.5
+                               and b["y0"] >= 66.0 and b["y1"] <= H - 6.0 + 0.5
+                               and hints.get(ctrl) == label,
+                               {"bounds": b, "hint": hints.get(ctrl)})
+                url_b = cb.get("overview-url")
+                copy_b = cb.get("ov-copy-url")
+                self.check(prefix + ".copy_inline_right_of_url",
+                           bool(url_b) and bool(copy_b)
+                           and copy_b["x0"] >= url_b["x1"] - 0.5
+                           and copy_b["x0"] - url_b["x1"] <= 14.0
+                           and abs((copy_b["y0"] + copy_b["y1"]) / 2.0
+                                   - (url_b["y0"] + url_b["y1"]) / 2.0) <= 10.0,
+                           {"url": url_b, "copy": copy_b})
+                action_bounds = [cb.get(k) for k in ("ov-refresh", "ov-doctor", "ov-pause")]
+                self.check(prefix + ".action_group_top_right",
+                           all(action_bounds)
+                           and abs(action_bounds[0]["y0"] - action_bounds[1]["y0"]) <= 0.5
+                           and abs(action_bounds[1]["y0"] - action_bounds[2]["y0"]) <= 0.5
+                           and action_bounds[0]["x1"] <= action_bounds[1]["x0"]
+                           and action_bounds[1]["x1"] <= action_bounds[2]["x0"]
+                           and action_bounds[2]["x1"] >= W - 22.0 - 30.0
+                           and action_bounds[2]["x1"] <= W - 22.0 - 8.0,
+                           {"actions": action_bounds})
+                # Refresh and Doctor clicks stay functional.
+                for ctrl, kind in (("ov-refresh", "Status"), ("ov-doctor", "Doctor")):
+                    before = d.state()["model_meta"]["next_request_seq"]
+                    res, _ = self.click_recorded(d, ctrl, prefix + ".click_" + ctrl, W, H)
+                    after = d.state()
+                    reqs = self.requests_after(after, before)
+                    self.check(prefix + ".click_" + ctrl + "_sends_request",
+                               res is not None and any(r.get("kind") == kind for r in reqs),
+                               {"requests": [r.get("kind") for r in reqs]})
+                # Pause click switches icon hint to resume; resume switches back.
+                before = d.state()["model_meta"]["next_request_seq"]
+                self.click_recorded(d, "ov-pause", prefix + ".click_pause", W, H)
+                st = d.state()
+                pause_req = next((r for r in self.requests_after(st, before)
+                                  if r.get("kind") == "Pause"), None)
+                self.check(prefix + ".pause_click_request",
+                           bool(pause_req) and (pause_req.get("params") or {}).get("paused") is True,
+                           {"request": pause_req})
+                if pause_req:
+                    status = json.loads(json.dumps(fix["status"]))
+                    status["paused"] = True
+                    d.respond(pause_req["seq"], status)
+                    d.tick(9000)
+                    st = d.state()
+                    hints = (st.get("theme") or {}).get("icon_hints") or {}
+                    self.check(prefix + ".pause_hint_switches_to_resume",
+                               hints.get("ov-pause") == "恢复服务",
+                               {"hints": hints})
+                    before2 = st["model_meta"]["next_request_seq"]
+                    self.click_recorded(d, "ov-pause", prefix + ".click_resume", W, H)
+                    st2 = d.state()
+                    resume_req = next((r for r in self.requests_after(st2, before2)
+                                       if r.get("kind") == "Pause"), None)
+                    self.check(prefix + ".resume_click_request",
+                               bool(resume_req) and (resume_req.get("params") or {}).get("paused") is False,
+                               {"request": resume_req})
+                    if resume_req:
+                        status2 = json.loads(json.dumps(fix["status"]))
+                        status2["paused"] = False
+                        d.respond(resume_req["seq"], status2)
+                        d.tick(9000)
+                        st3 = d.state()
+                        hints3 = (st3.get("theme") or {}).get("icon_hints") or {}
+                        self.check(prefix + ".resume_hint_switches_back_to_pause",
+                                   hints3.get("ov-pause") == "暂停服务",
+                                   {"hints": hints3})
+                # Copy inline icon keeps existing clipboard + notice behavior.
+                d.tick(9000)
+                before3 = d.state()["model_meta"]["next_request_seq"]
+                self.click_recorded(d, "ov-copy-url", prefix + ".click_copy", W, H)
+                st = d.state()
+                url = fix["settings"]["url"]
+                self.check(prefix + ".copy_click_behavior_unchanged",
+                           st.get("clipboard") == url
+                           and st.get("clipboard_notice") == "已复制接入 URL：" + url
+                           and st["model_meta"]["next_request_seq"] == before3,
+                           {"clipboard": st.get("clipboard"),
+                            "notice": st.get("clipboard_notice"),
+                            "seq": st["model_meta"]["next_request_seq"]})
+            finally:
+                d.quit()
+
     def run_ppy44_features(self, fixture):
         """PPY-44 feature coverage: notification center/TTL/persistence,
         drawer overlay occlusion, listen-mode linkage/external_url, multi-select
@@ -2241,6 +2467,39 @@ class Runner:
             self.check("ppy44.notifications.drawer_opens",
                        (s.get("theme") or {}).get("notifications_open") is True,
                        {"theme": s.get("theme")})
+            cb = d.layout().get("control_bounds") or {}
+            hints = (s.get("theme") or {}).get("icon_hints") or {}
+            title_btns = {k: cb.get(k) for k in
+                          ("notifications-mark-all-read", "notifications-clear",
+                           "notifications-close")}
+            self.check("ppy44.notifications.titlebar_icon_buttons",
+                       all(bool(b) and 20.0 <= b["w"] <= 32.0 and 20.0 <= b["h"] <= 32.0
+                           for b in title_btns.values())
+                       and abs(title_btns["notifications-mark-all-read"]["y0"]
+                               - title_btns["notifications-clear"]["y0"]) <= 0.5
+                       and abs(title_btns["notifications-clear"]["y0"]
+                               - title_btns["notifications-close"]["y0"]) <= 0.5
+                       and title_btns["notifications-mark-all-read"]["x1"]
+                       <= title_btns["notifications-clear"]["x0"]
+                       and title_btns["notifications-clear"]["x1"]
+                       <= title_btns["notifications-close"]["x0"]
+                       and title_btns["notifications-close"]["x1"] >= 1280 - 16 - 2
+                       and hints.get("notifications-mark-all-read") == "全部标记已读"
+                       and hints.get("notifications-clear") == "清空历史",
+                       {"buttons": title_btns, "hints": hints})
+            chips = {k: cb.get("notifications-filter-" + k) for k in
+                     ("all", "success", "info", "warning", "error")}
+            self.check("ppy44.notifications.filter_row_right_aligned",
+                       all(bool(b) and b["y0"] >= title_btns["notifications-close"]["y1"]
+                           and b["x0"] >= 1280 - 380 + 16
+                           and b["x1"] <= 1280 - 16 + 0.5
+                           for b in chips.values())
+                       and all(abs(chips[k]["y0"] - chips["all"]["y0"]) <= 0.5
+                               for k in chips)
+                       and chips["all"]["x0"] <= chips["success"]["x0"] <= chips["info"]["x0"]
+                       <= chips["warning"]["x0"] <= chips["error"]["x0"]
+                       and chips["error"]["x1"] >= 1280 - 16 - 2,
+                       {"chips": chips, "close": title_btns["notifications-close"]})
             self.click_recorded(d, "notifications-filter-error",
                                 "ppy44.notifications.filter_error_chip")
             s = d.state()
@@ -2285,6 +2544,37 @@ class Runner:
                            s["notifications"])
         finally:
             d.quit()
+
+        # ---- Notification drawer layout at narrow widths ----
+        for W, H in ((720, 800), (760, 800)):
+            d, _ = self.start_fixture(fixture, "overview", "ppy44-drawer-%dx%d" % (W, H),
+                                      width=W, height=H)
+            try:
+                d.theme("light")
+                self.click_header_control(d, "notifications-bell", W, H,
+                                          "ppy44.notifications.narrow_%dx%d.bell" % (W, H))
+                st = d.state()
+                cb = d.layout().get("control_bounds") or {}
+                prefix = "ppy44.notifications.narrow_%dx%d" % (W, H)
+                self.check(prefix + ".drawer_open",
+                           (st.get("theme") or {}).get("notifications_open") is True,
+                           {"theme": st.get("theme")})
+                for ctrl in ("notifications-mark-all-read", "notifications-clear",
+                             "notifications-close"):
+                    b = cb.get(ctrl)
+                    self.check(prefix + ".titlebar_button." + ctrl,
+                               bool(b) and 20.0 <= b["w"] <= 32.0 and 20.0 <= b["h"] <= 32.0
+                               and b["x0"] >= W - 380 and b["x1"] <= W - 6 + 0.5,
+                               {"bounds": b})
+                chips = {k: cb.get("notifications-filter-" + k) for k in
+                         ("all", "success", "info", "warning", "error")}
+                self.check(prefix + ".filter_row_right_aligned",
+                           all(bool(b) and b["x0"] >= W - 380 + 16 - 0.5
+                               and b["x1"] <= W - 16 + 0.5 for b in chips.values())
+                           and chips["error"]["x1"] >= W - 16 - 2,
+                           {"chips": chips})
+            finally:
+                d.quit()
 
         # ---- Settings: mode linkage, external_url, chain placeholder ----
         d, _ = self.start_fixture(fixture, "settings", "ppy44-settings")
@@ -2668,6 +2958,9 @@ def main():
                 runner.run_overview_responsive_layouts(fixture, stress)
             else:
                 runner.check("responsive.fixture_exists", False, {"path": str(stress)})
+            runner.run_overview_icon_actions(fixture)
+            if stress.is_file():
+                runner.run_settings_layout(fixture, stress)
             runner.run_runtime_phase()
     except Exception as e:
         runner.check("suite.completed_without_exception", False, {"exception": repr(e)})

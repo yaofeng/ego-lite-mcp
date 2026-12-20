@@ -5,7 +5,7 @@
 use gpui::{Context, FontWeight, IntoElement, div, prelude::*, px, rgb};
 
 use super::{
-    card_bg, checkbox_row, error_box, faint, info_box, labeled_field, risk_badge,
+    card_bg, checkbox_row, error_box, faint, info_box, risk_badge,
     secondary_button, selectable_chip, subheading,
 };
 use crate::app::AppView;
@@ -30,12 +30,39 @@ fn display_list_value(value: &str) -> String {
     }
 }
 
+/// Unified settings field: label + input with consistent vertical spacing,
+/// full-width input, and recorded bounds (`field-{key}`) for acceptance.
+fn settings_field(
+    label: &str,
+    view: &AppView,
+    model: &AppModel,
+    theme: &Theme,
+    id: TextFieldId,
+    placeholder: &str,
+    cx: &mut Context<AppView>,
+) -> impl IntoElement {
+    div()
+        .w_full()
+        .min_w(px(0.0))
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .child(faint(label, theme))
+        .child(view.record_control_in_wrapper(
+            format!("field-{}", id.key()),
+            div().w_full().min_w(px(0.0)).flex().flex_col(),
+            super::text_field(view, model, theme, id, placeholder, cx).w_full(),
+        ))
+}
+
 pub(crate) fn render(
     view: &AppView,
     model: &AppModel,
     theme: &Theme,
     cx: &mut Context<AppView>,
+    window_width: f32,
 ) -> impl IntoElement {
+    let two_by_two_modes = window_width < 1100.0;
     let settings = &model.settings;
     let form = &settings.form;
     let preview = form.url_preview();
@@ -70,8 +97,9 @@ pub(crate) fn render(
         config = config.child(error_box(err, theme));
     }
 
-    // Mode cards with constraint summaries.
-    let mut modes = div().flex().flex_row().flex_wrap().gap(px(8.0)).w_full();
+    // Mode cards with constraint summaries (uniform height, 4x1 on wide
+    // screens and 2x2 below 1100px).
+    let mut mode_cards: Vec<gpui::AnyElement> = Vec::with_capacity(NETWORK_MODES.len());
     for mode in NETWORK_MODES {
         let selected = form.network_mode == mode;
         let s = network_mode_summary(mode);
@@ -86,11 +114,13 @@ pub(crate) fn render(
             .id(super::named_id("net-mode", mode))
             .w_full()
             .min_w(px(0.0))
+            .h(px(116.0))
             .p(px(10.0))
             .bg(rgb(bg))
             .border_1()
             .border_color(rgb(border))
             .rounded(px(10.0))
+            .overflow_hidden()
             .cursor_pointer()
             .on_click(cx.listener(move |view, _, _, cx| view.set_network_mode(cx, &m)))
             .flex()
@@ -122,6 +152,7 @@ pub(crate) fn render(
                     .min_w(px(0.0))
                     .text_size(px(11.0))
                     .text_color(rgb(theme.text_faint))
+                    .line_clamp(2)
                     .child(s.allowed_addresses),
             )
             .child(
@@ -130,14 +161,51 @@ pub(crate) fn render(
                     .min_w(px(0.0))
                     .text_size(px(11.0))
                     .text_color(rgb(theme.text_faint))
+                    .line_clamp(2)
                     .child(s.transport),
             );
-        modes = modes.child(view.record_control_in_wrapper(
-            format!("net-mode-{mode}"),
-            div().flex_1().min_w(px(170.0)).flex().flex_col(),
-            card,
-        ));
+        let min_card_w = if two_by_two_modes { 140.0 } else { 170.0 };
+        mode_cards.push(
+            view.record_control_in_wrapper(
+                format!("net-mode-{mode}"),
+                div().flex_1().min_w(px(min_card_w)).flex().flex_col(),
+                card,
+            )
+            .into_any_element(),
+        );
     }
+    let modes = if two_by_two_modes {
+        let mut iter = mode_cards.into_iter();
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .gap(px(8.0))
+                    .child(iter.next().expect("loopback card"))
+                    .child(iter.next().expect("vpn card")),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .gap(px(8.0))
+                    .child(iter.next().expect("reverse_proxy card"))
+                    .child(iter.next().expect("dev_plaintext card")),
+            )
+    } else {
+        let mut row = div().w_full().flex().flex_row().gap(px(8.0));
+        for card in mode_cards {
+            row = row.child(card);
+        }
+        row
+    };
     config = config.child(modes);
 
     // Selected mode details + risk.
@@ -266,42 +334,65 @@ pub(crate) fn render(
                     theme,
                 )),
         )
-        .child(
-            div()
+        .child({
+            let listen_row = div()
+                .w_full()
+                .min_w(px(0.0))
                 .flex()
                 .flex_row()
                 .flex_wrap()
-                .gap(px(12.0))
                 .items_end()
-                .child(labeled_field(
-                    "监听地址（IP）",
-                    view,
-                    model,
-                    theme,
-                    TextFieldId::SettingsHost,
-                    "127.0.0.1",
-                    cx,
-                ))
-                .child(labeled_field(
-                    "监听端口",
-                    view,
-                    model,
-                    theme,
-                    TextFieldId::SettingsPort,
-                    "38471",
-                    cx,
-                ))
+                .gap(px(12.0))
                 .child(
                     div()
+                        .flex_grow(1.2)
+                        .min_w(px(170.0))
                         .flex()
                         .flex_col()
-                        .gap(px(5.0))
+                        .child(settings_field(
+                            "监听地址（IP）",
+                            view,
+                            model,
+                            theme,
+                            TextFieldId::SettingsHost,
+                            "127.0.0.1",
+                            cx,
+                        )),
+                )
+                .child(
+                    div()
+                        .flex_grow(0.8)
+                        .min_w(px(140.0))
+                        .flex()
+                        .flex_col()
+                        .child(settings_field(
+                            "监听端口",
+                            view,
+                            model,
+                            theme,
+                            TextFieldId::SettingsPort,
+                            "38471",
+                            cx,
+                        )),
+                )
+                .child(
+                    div()
+                        .flex_grow(2.0)
+                        .min_w(px(280.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.0))
                         .child(faint("快捷监听地址", theme))
                         .child(
                             div()
+                                .w_full()
+                                .min_w(px(0.0))
+                                .min_h(px(33.0))
                                 .flex()
                                 .flex_row()
                                 .flex_wrap()
+                                .items_center()
+                                .justify_between()
                                 .gap(px(6.0))
                                 .child(view.record_control_flex_none(
                                     "settings-host-loopback",
@@ -334,9 +425,14 @@ pub(crate) fn render(
                                     ),
                                 )),
                         ),
-                ),
-        )
-        .child(labeled_field(
+                );
+            view.record_control_in_wrapper(
+                "settings-listen-row",
+                div().w_full().min_w(px(0.0)).flex().flex_col(),
+                listen_row,
+            )
+        })
+        .child(settings_field(
             "外部接入 URL（反向代理必填 HTTPS，其他模式可选）",
             view,
             model,
@@ -364,14 +460,20 @@ pub(crate) fn render(
     let host_suggestion = preview.host_suggestion.clone();
     let origin_suggestion = preview.origin_suggestion.clone();
     let has_suggestion = host_suggestion.is_some() || origin_suggestion.is_some();
-    config = config
+    let whitelist_row = div()
+        .w_full()
+        .min_w(px(0.0))
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .gap(px(12.0))
         .child(
             div()
+                .flex_1()
+                .min_w(px(260.0))
                 .flex()
-                .flex_row()
-                .flex_wrap()
-                .gap(px(12.0))
-                .child(labeled_field(
+                .flex_col()
+                .child(settings_field(
                     "allowed_hosts（可选，逗号或换行分隔）",
                     view,
                     model,
@@ -379,8 +481,15 @@ pub(crate) fn render(
                     TextFieldId::SettingsAllowedHosts,
                     "mcp.example.test",
                     cx,
-                ))
-                .child(labeled_field(
+                )),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(260.0))
+                .flex()
+                .flex_col()
+                .child(settings_field(
                     "allowed_origins（可选，逗号或换行分隔）",
                     view,
                     model,
@@ -390,6 +499,11 @@ pub(crate) fn render(
                     cx,
                 )),
         );
+    config = config.child(view.record_control_in_wrapper(
+        "settings-whitelist-row",
+        div().w_full().min_w(px(0.0)).flex().flex_col(),
+        whitelist_row,
+    ));
     if has_suggestion {
         let suggestion_text = format!(
             "URL 建议：Host {} · Origin {}",
@@ -452,9 +566,11 @@ pub(crate) fn render(
 
     // Data policy card (unchanged behavior, trimmed layout).
     let shot_row = div()
+        .flex_1()
+        .min_w(px(300.0))
         .flex()
         .flex_col()
-        .gap(px(5.0))
+        .gap(px(8.0))
         .child(faint("截图存储策略", theme))
         .child(
             div()
@@ -488,27 +604,36 @@ pub(crate) fn render(
         .p(px(15.0))
         .flex()
         .flex_col()
-        .gap(px(10.0))
+        .gap(px(12.0))
         .child(subheading("保留期、截图策略与文件根目录", theme))
         .child(
             div()
+                .w_full()
+                .min_w(px(0.0))
                 .flex()
                 .flex_row()
                 .flex_wrap()
                 .items_end()
                 .gap(px(12.0))
-                .child(labeled_field(
-                    "审计/持久截图保留天数（1..365）",
-                    view,
-                    model,
-                    theme,
-                    TextFieldId::SettingsRetention,
-                    "30",
-                    cx,
-                ))
+                .child(
+                    div()
+                        .flex_grow(0.8)
+                        .min_w(px(220.0))
+                        .flex()
+                        .flex_col()
+                        .child(settings_field(
+                            "审计/持久截图保留天数（1..365）",
+                            view,
+                            model,
+                            theme,
+                            TextFieldId::SettingsRetention,
+                            "30",
+                            cx,
+                        )),
+                )
                 .child(shot_row),
         )
-        .child(labeled_field(
+        .child(settings_field(
             "上传根目录（每行/逗号分隔，绝对路径）",
             view,
             model,
@@ -517,7 +642,7 @@ pub(crate) fn render(
             "/path/to/uploads",
             cx,
         ))
-        .child(labeled_field(
+        .child(settings_field(
             "下载根目录（绝对路径）",
             view,
             model,
@@ -528,37 +653,60 @@ pub(crate) fn render(
         ))
         .child(
             div()
+                .w_full()
+                .min_w(px(0.0))
                 .flex()
                 .flex_row()
                 .flex_wrap()
                 .gap(px(12.0))
-                .child(labeled_field(
-                    "最大上传字节",
-                    view,
-                    model,
-                    theme,
-                    TextFieldId::SettingsMaxUpload,
-                    "104857600",
-                    cx,
-                ))
-                .child(labeled_field(
-                    "单文件下载上限",
-                    view,
-                    model,
-                    theme,
-                    TextFieldId::SettingsMaxDownloadFile,
-                    "104857600",
-                    cx,
-                ))
-                .child(labeled_field(
-                    "每会话下载上限",
-                    view,
-                    model,
-                    theme,
-                    TextFieldId::SettingsMaxDownloadSession,
-                    "524288000",
-                    cx,
-                )),
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(180.0))
+                        .flex()
+                        .flex_col()
+                        .child(settings_field(
+                            "最大上传字节",
+                            view,
+                            model,
+                            theme,
+                            TextFieldId::SettingsMaxUpload,
+                            "104857600",
+                            cx,
+                        )),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(180.0))
+                        .flex()
+                        .flex_col()
+                        .child(settings_field(
+                            "单文件下载上限",
+                            view,
+                            model,
+                            theme,
+                            TextFieldId::SettingsMaxDownloadFile,
+                            "104857600",
+                            cx,
+                        )),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(180.0))
+                        .flex()
+                        .flex_col()
+                        .child(settings_field(
+                            "每会话下载上限",
+                            view,
+                            model,
+                            theme,
+                            TextFieldId::SettingsMaxDownloadSession,
+                            "524288000",
+                            cx,
+                        )),
+                ),
         );
     content = content.child(data);
 

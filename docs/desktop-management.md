@@ -193,3 +193,21 @@ EGOMCP_EGO_BROWSER_PATH="$PWD/bin/fakeego" \
 - **R-01/R-03**：概览页在窗口宽度 <925px 时指标卡改为 2×2 布局；`≥925px` 保持单行 4 卡（900–924px 临界宽度也使用 2×2，避免第 4 张卡辅助文案被截断）。卡片内数值与辅助文案受 `min_w(0) + truncate` 约束，文案不再溢出卡片边框，720/760/800px 下全部卡片位于窗口内。`run_overview_responsive_layouts` 补充 720/720×720/760/800/899/900/924/925 × normal/stress 的验收断言（卡片、数值、辅助文案均在卡片/窗口内，窄窗 2×2、宽窗单行）。
 - **R-02**：活动历史请求记录行时间戳恢复自然宽度 + `whitespace_nowrap`（单行不折行）；工具名列宽自适应（1280 宽屏最大 220px、窄窗 160px，长工具名如 `resume_request` 在桌面端完整显示）。
 - **N-01**：审批模态框 `approval-reject`、`approval-cancel`（及 `approval-close-expired`）均注册 `control_bounds`，补充验收断言。
+
+## 概览「服务已就绪」卡片图标操作（2026-12-20）
+
+- 概览页 Hero 卡片的 4 个操作改为 26×26 小型纯图标按钮（`views::icon_button`），均带 GPUI `.tooltip(...)` 悬停提示与 `.role(Button).aria_label(...)` 无障碍标签：
+  - **复制**（`ov-copy-url`，图标 `❐`）：紧邻 MCP 接入地址右侧 inline 显示，tooltip/aria-label 为「复制接入地址」，点击/剪贴板/空 URL 告警逻辑不变。
+  - **刷新状态**（`ov-refresh`，`↻`，tooltip「刷新状态」）、**运行 Doctor 诊断**（`ov-doctor`，`✚`，tooltip「运行 Doctor 诊断」）、**暂停/恢复服务**（`ov-pause`，运行中 `‖`「暂停服务」，暂停后 `▶`「恢复服务」；sidecar 停止时显示 `ov-restart` `⟳`「重新启动服务」）作为紧凑操作组固定在卡片右上角。
+- 状态摘要、风险提示与 URL 显示逻辑保持不变；窄窗口下操作组不溢出且 4 个按钮均在窗口内可点击。
+- 验收：验收驱动 `theme.icon_hints` 暴露图标按钮的 tooltip/aria-label 元数据，`control_bounds` 记录 `overview-url` 及 4 个按钮；`scripts/ui-theme-acceptance.py` 新增 `run_overview_icon_actions`（1280/720/760/800 宽度，检查尺寸、位置 inline/右上角、点击行为与暂停/恢复提示切换）。
+
+## 消息中心抽屉与设置页布局优化（2026-12-20）
+
+- **消息中心抽屉**：
+  - 「全部标记已读」（`☑`）与「清空历史」（`⌫`）改为 26×26 小型纯图标按钮，与关闭按钮（`×`）一起位于抽屉标题栏右侧（关闭按钮最右），保留 tooltip / aria-label 与原有点击行为，移除原第二行操作栏。
+  - 状态筛选「全部（中性灰 `≡`）/ 成功（绿 `✓`）/ 信息（蓝 `ⓘ`）/ 警告（琥珀 `⚠`）/ 错误（红 `✕`）」在文字前显示对应颜色图标，选中态使用对应强调色；整行右对齐（`justify_end + flex_wrap`，换行时仍右对齐）。
+- **设置页「监听模式与接入配置」**：
+  - 4 个监听模式卡片统一固定高度（116px、统一内边距、说明最多 2 行 `line_clamp`），宽屏 `≥1100px` 4 列单行、`<1100px` 2×2 折行；同一行等高、底边对齐，选中边框不撑高卡片，文字不贴底/不溢出。
+  - 新增统一 `settings_field`（标签 + 8px 间距 + 全宽输入框，记录 `field-*` bounds）。监听地址 / 监听端口 / 快捷监听地址同一行按比例分配列宽（快捷 chips 两端对齐铺满列宽）；外部接入 URL 独占整行；`allowed_hosts` 与 `allowed_origins` 并排等宽（`≥900px`）并在窄窗（`<900px`）自动折为等宽整行；数据策略区同步使用统一字段间距并记录布局。
+  - 验收脚本新增 `run_settings_layout`（1280/1100/900/760/720 × normal/stress，含 720×720），断言模式卡片等高与 4×1/2×2、字段行对齐、外部 URL 整行、白名单等宽/折行、所有字段可滚动可达。

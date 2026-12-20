@@ -15,8 +15,8 @@ pub mod settings;
 pub mod shell;
 
 use gpui::{
-    ClickEvent, Context, Div, ElementId, FontWeight, KeyDownEvent, MouseButton, Rgba,
-    SharedString, Stateful, div, prelude::*, px, rgb,
+    ClickEvent, Context, Div, ElementId, FontWeight, KeyDownEvent, MouseButton, Render, Rgba,
+    SharedString, Stateful, Window, div, prelude::*, px, rgb,
 };
 
 use crate::app::AppView;
@@ -255,7 +255,7 @@ pub(crate) fn text_field(
     id: TextFieldId,
     placeholder: &str,
     cx: &mut Context<AppView>,
-) -> impl IntoElement {
+) -> Stateful<Div> {
     let value = model.field_text(id);
     let focused = view.focused_field == Some(id);
     let focus = view.field_focus(id);
@@ -415,6 +415,63 @@ pub(crate) fn avatar(theme: &Theme, name: &str) -> Div {
         .child(initials)
 }
 
+/// Compact tooltip content used by icon-only action buttons.
+pub(crate) struct TooltipView {
+    label: SharedString,
+    theme: Theme,
+}
+
+impl Render for TooltipView {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px(px(8.0))
+            .py(px(4.0))
+            .bg(rgb(self.theme.text))
+            .text_color(rgb(self.theme.bg))
+            .text_size(px(11.0))
+            .font_weight(FontWeight::MEDIUM)
+            .rounded(px(6.0))
+            .child(self.label.clone())
+    }
+}
+
+/// Small icon-only action button (26x26) with hover tooltip and aria-label.
+pub(crate) fn icon_button(
+    id: impl Into<ElementId>,
+    icon: &'static str,
+    label: impl Into<SharedString>,
+    theme: &Theme,
+) -> Stateful<Div> {
+    let label: SharedString = label.into();
+    let tip_label = label.clone();
+    let tip_theme = theme.clone();
+    div()
+        .id(id)
+        .flex_none()
+        .w(px(26.0))
+        .h(px(26.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(rgb(theme.surface_alt))
+        .text_color(rgb(theme.text_muted))
+        .text_size(px(13.0))
+        .font_weight(FontWeight::SEMIBOLD)
+        .border_1()
+        .border_color(rgb(theme.border))
+        .rounded(px(7.0))
+        .cursor_pointer()
+        .hover(|style| style.bg(rgb(theme.hover)).text_color(rgb(theme.text)))
+        .tooltip(move |_window, cx| {
+            let label = tip_label.clone();
+            let theme = tip_theme.clone();
+            cx.new(|_| TooltipView { label, theme }).into()
+        })
+        .aria_label(label)
+        .role(gpui::Role::Button)
+        .child(icon)
+}
+
 pub(crate) fn render_workspace(
     view: &AppView,
     model: &AppModel,
@@ -428,7 +485,7 @@ pub(crate) fn render_workspace(
         }
         crate::model::Workspace::Keys => keys::render(view, model, theme, cx).into_any_element(),
         crate::model::Workspace::Settings => {
-            settings::render(view, model, theme, cx).into_any_element()
+            settings::render(view, model, theme, cx, window_width).into_any_element()
         }
         crate::model::Workspace::History => {
             if model.sessions.detail_open {

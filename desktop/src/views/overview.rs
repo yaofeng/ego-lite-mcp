@@ -193,21 +193,60 @@ pub(crate) fn render(
     }
 
     // ---- Hero status card (98px) ----
-    let mut hero = div()
-        .min_h(px(98.0))
-        .w_full()
-        .px(px(18.0))
-        .py(px(14.0))
-        .bg(rgb(theme.surface))
-        .border_1()
-        .border_color(rgb(theme.border))
-        .rounded(px(14.0))
+    view.record_icon_hint("ov-copy-url", "复制接入地址");
+    view.record_icon_hint("ov-refresh", "刷新状态");
+    view.record_icon_hint("ov-doctor", "运行 Doctor 诊断");
+
+    let mut actions = div()
+        .flex()
+        .flex_row()
+        .flex_none()
+        .items_center()
+        .gap(px(4.0))
+        .self_start();
+    actions = actions
+        .child(view.record_control_flex_none(
+            "ov-refresh",
+            super::icon_button("ov-refresh", "↻", "刷新状态", theme)
+                .on_click(cx.listener(|view, _, _, cx| view.refresh_overview(cx))),
+        ))
+        .child(view.record_control_flex_none(
+            "ov-doctor",
+            super::icon_button("ov-doctor", "✚", "运行 Doctor 诊断", theme)
+                .on_click(cx.listener(|view, _, _, cx| view.run_doctor(cx))),
+        ));
+    if stopped {
+        view.record_icon_hint("ov-restart", "重新启动服务");
+        actions = actions.child(view.record_control_flex_none(
+            "ov-restart",
+            super::icon_button("ov-restart", "⟳", "重新启动服务", theme)
+                .on_click(cx.listener(|view, _, _, cx| view.restart_sidecar(cx))),
+        ));
+    } else if paused {
+        view.record_icon_hint("ov-pause", "恢复服务");
+        actions = actions.child(view.record_control_flex_none(
+            "ov-pause",
+            super::icon_button("ov-pause", "▶", "恢复服务", theme)
+                .on_click(cx.listener(|view, _, _, cx| view.toggle_pause(cx))),
+        ));
+    } else {
+        view.record_icon_hint("ov-pause", "暂停服务");
+        actions = actions.child(view.record_control_flex_none(
+            "ov-pause",
+            super::icon_button("ov-pause", "‖", "暂停服务", theme)
+                .on_click(cx.listener(|view, _, _, cx| view.toggle_pause(cx))),
+        ));
+    }
+
+    let mut hero_main = div()
+        .flex_1()
+        .min_w(px(0.0))
         .flex()
         .flex_row()
         .flex_wrap()
         .items_center()
         .gap(px(16.0));
-    hero = hero.child(
+    hero_main = hero_main.child(
         div()
             .w(px(200.0))
             .flex_none()
@@ -247,9 +286,9 @@ pub(crate) fn render(
                 theme,
             )),
     );
-    hero = hero
+    hero_main = hero_main
         .child(div().w(px(1.0)).flex_none().h(px(56.0)).bg(rgb(theme.border)));
-    hero = hero.child(
+    hero_main = hero_main.child(
         div()
             .flex_1()
             .min_w(px(180.0))
@@ -259,14 +298,18 @@ pub(crate) fn render(
             .child(faint("MCP 接入地址", theme))
             .child(
                 div()
+                    .w_full()
+                    .min_w(px(0.0))
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(px(8.0))
-                    .child(
+                    .gap(px(6.0))
+                    .child(view.record_control_in_wrapper(
+                        "overview-url",
+                        div().flex_1().min_w(px(0.0)).flex().flex_col(),
                         div()
                             .id("overview-url")
-                            .flex_1()
+                            .w_full()
                             .min_w(px(0.0))
                             .truncate()
                             .text_size(px(15.0))
@@ -278,58 +321,31 @@ pub(crate) fn render(
                             } else {
                                 url.clone()
                             }),
-                    )
-                    .child(
-                        secondary_button("ov-copy-url", "复制", theme)
-                            .flex_none()
+                    ))
+                    .child(view.record_control_flex_none(
+                        "ov-copy-url",
+                        super::icon_button("ov-copy-url", "❐", "复制接入地址", theme)
                             .on_click(cx.listener(|view, _, _, cx| view.copy_url(cx))),
-                    ),
+                    )),
             )
-            .child(
-                faint(format!("{} · {}", risk.title, risk.body), theme).truncate(),
-            ),
+            .child(faint(format!("{} · {}", risk.title, risk.body), theme).truncate()),
     );
-    let mut actions = div().flex().flex_row().flex_none().items_center().gap(px(8.0));
-    actions = actions
-        .child(
-            secondary_button("ov-refresh", "刷新", theme)
-                .flex_none()
-                .on_click(cx.listener(|view, _, _, cx| view.refresh_overview(cx))),
-        )
-        .child(
-            secondary_button("ov-doctor", "Doctor", theme)
-                .flex_none()
-                .on_click(cx.listener(|view, _, _, cx| view.run_doctor(cx))),
-        );
-    if stopped {
-        actions = actions.child(
-            view.record_control_flex_none(
-                "ov-restart",
-                secondary_button("ov-restart", "重新启动服务", theme)
-                    .flex_none()
-                    .on_click(cx.listener(|view, _, _, cx| view.restart_sidecar(cx))),
-            ),
-        );
-    } else if paused {
-        actions = actions.child(
-            view.record_control_flex_none(
-                "ov-pause",
-                super::button("ov-pause", "恢复服务", theme)
-                    .flex_none()
-                    .on_click(cx.listener(|view, _, _, cx| view.toggle_pause(cx))),
-            ),
-        );
-    } else {
-        actions = actions.child(
-            view.record_control_flex_none(
-                "ov-pause",
-                secondary_button("ov-pause", "暂停服务", theme)
-                    .flex_none()
-                    .on_click(cx.listener(|view, _, _, cx| view.toggle_pause(cx))),
-            ),
-        );
-    }
-    hero = hero.child(actions);
+
+    let hero = div()
+        .min_h(px(98.0))
+        .w_full()
+        .px(px(18.0))
+        .py(px(14.0))
+        .bg(rgb(theme.surface))
+        .border_1()
+        .border_color(rgb(theme.border))
+        .rounded(px(14.0))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(12.0))
+        .child(hero_main)
+        .child(actions);
     content = content.child(hero);
 
     // ---- Metric cards ----

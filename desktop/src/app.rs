@@ -144,6 +144,10 @@ pub(crate) struct AppView {
     pending_row_reveal: Option<PendingRowReveal>,
     #[cfg(feature = "acceptance")]
     pub(crate) control_bounds: Rc<RefCell<HashMap<String, Bounds<gpui::Pixels>>>>,
+    /// Acceptance-only metadata map for icon buttons: control id → label used
+    /// for both tooltip and aria-label.
+    #[cfg(feature = "acceptance")]
+    pub(crate) icon_hints: Rc<RefCell<HashMap<String, String>>>,
     #[cfg(feature = "acceptance")]
     simulated_system_appearance: Option<SystemAppearance>,
     #[cfg(feature = "acceptance")]
@@ -199,6 +203,8 @@ impl AppView {
             pending_row_reveal: None,
             #[cfg(feature = "acceptance")]
             control_bounds: Rc::new(RefCell::new(HashMap::new())),
+            #[cfg(feature = "acceptance")]
+            icon_hints: Rc::new(RefCell::new(HashMap::new())),
             #[cfg(feature = "acceptance")]
             simulated_system_appearance: None,
             #[cfg(feature = "acceptance")]
@@ -272,6 +278,21 @@ impl AppView {
     #[allow(dead_code)]
     pub(crate) fn system_mode(&self) -> ThemeMode {
         self.theme_state.system_mode
+    }
+
+    /// Record the tooltip/aria label of an icon-only action button for
+    /// acceptance assertions (no-op in production builds).
+    pub(crate) fn record_icon_hint(
+        &self,
+        #[cfg_attr(not(feature = "acceptance"), allow(unused_variables))] id: &str,
+        #[cfg_attr(not(feature = "acceptance"), allow(unused_variables))] label: &str,
+    ) {
+        #[cfg(feature = "acceptance")]
+        {
+            self.icon_hints
+                .borrow_mut()
+                .insert(id.to_string(), label.to_string());
+        }
     }
 
     /// Record the painted bounds of a named control in acceptance builds.

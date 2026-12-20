@@ -959,6 +959,7 @@ pub fn run_cli() {
 fn window_theme_json(window: &WindowHandle<AppView>, cx: &mut VisualTestAppContext) -> Value {
     window
         .read_with(cx, |view, _cx| {
+            let icon_hints = view.icon_hints.borrow().clone();
             json!({
                 "preference": view.theme_preference().as_str(),
                 "mode": view.theme_mode().as_str(),
@@ -966,6 +967,7 @@ fn window_theme_json(window: &WindowHandle<AppView>, cx: &mut VisualTestAppConte
                 "focused_field": view.focused_field.map(|f| f.key()),
                 "notifications_open": view.notifications_open,
                 "notification_filter": view.notification_filter.map(|l| l.id()),
+                "icon_hints": icon_hints,
                 "appearance_notifications": view.appearance_notifications,
                 "appearance_observer_registered": view.appearance_observer_registered(),
                 "render_count": view.render_count,
