@@ -9,6 +9,7 @@ pub mod history;
 pub mod keys;
 pub mod notifications;
 pub mod overview;
+pub mod profile_picker;
 pub mod session_detail;
 pub mod sessions;
 pub mod settings;
@@ -279,8 +280,8 @@ pub(crate) fn text_field(
                 view.focus_field(id, window, cx);
             }),
         )
-        .on_key_down(cx.listener(move |view, event: &KeyDownEvent, _window, cx| {
-            view.on_field_key(id, event, cx);
+        .on_key_down(cx.listener(move |view, event: &KeyDownEvent, window, cx| {
+            view.on_field_key(id, event, window, cx);
         }))
         .min_w(px(120.0))
         .px(px(10.0))

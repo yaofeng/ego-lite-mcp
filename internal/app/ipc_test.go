@@ -87,6 +87,39 @@ func (s *stubEgo) RunOp(ctx context.Context, op string, args map[string]any, tim
 		}
 		b, _ := json.Marshal(map[string]any{"profiles": list})
 		return ego.OpResult{Data: b}, nil
+	case "profile_create":
+		var p struct {
+			Name string `json:"name"`
+		}
+		rawArgs, _ := json.Marshal(args)
+		_ = json.Unmarshal(rawArgs, &p)
+		name := strings.TrimSpace(p.Name)
+		if name == "" {
+			return ego.OpResult{}, &ego.OpError{Code: "invalid_params", Message: "profile name is required"}
+		}
+		s.mu.Lock()
+		if s.profiles == nil {
+			s.profiles = []string{"Default"}
+		}
+		if s.profilesData != nil {
+			var wrapped struct {
+				Profiles []map[string]any `json:"profiles"`
+			}
+			if json.Unmarshal(s.profilesData, &wrapped) == nil && wrapped.Profiles != nil {
+				list := make([]string, 0, len(wrapped.Profiles))
+				for _, item := range wrapped.Profiles {
+					if id, ok := item["id"].(string); ok {
+						list = append(list, id)
+					}
+				}
+				s.profiles = list
+				s.profilesData = nil
+			}
+		}
+		s.profiles = append(s.profiles, name)
+		s.mu.Unlock()
+		b, _ := json.Marshal(map[string]any{"id": name, "name": name})
+		return ego.OpResult{Data: b}, nil
 	case "screenshot":
 		return ego.OpResult{Data: json.RawMessage(`{"data_base64":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="}`)}, nil
 	case "session_create":

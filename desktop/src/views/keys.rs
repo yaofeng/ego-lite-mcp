@@ -5,11 +5,11 @@
 use gpui::{Context, FontWeight, IntoElement, div, prelude::*, px, rgb};
 
 use super::{
-    card_bg, checkbox_row, danger_button, error_box, faint, labeled_field, muted, named_id,
-    secondary_button, selectable_chip, status_pill, subheading, button,
+    button, card_bg, checkbox_row, danger_button, error_box, faint, labeled_field, muted, named_id,
+    profile_picker, secondary_button, status_pill, subheading,
 };
 use crate::app::AppView;
-use crate::model::{ADVANCED_CAPS, AppModel, StatusTone, TextFieldId};
+use crate::model::{ADVANCED_CAPS, AppModel, ProfileField, StatusTone, TextFieldId};
 use crate::theme::Theme;
 
 pub(crate) fn render(
@@ -125,31 +125,17 @@ pub(crate) fn render(
                         "例如 desktop-key",
                         cx,
                     ))
-                    .child(labeled_field(
-                        "绑定 Profile（运行时 ID）",
+                    .child(profile_picker::field(
                         view,
                         model,
                         theme,
-                        TextFieldId::KeyProfile,
+                        ProfileField::Create,
+                        "绑定 Profile",
                         "Default",
+                        TextFieldId::KeyProfile,
                         cx,
                     )),
             );
-        if !keys.profiles.is_empty() {
-            let mut chips = div().flex().flex_row().gap(px(6.0));
-            for p in &keys.profiles {
-                let pid = p.id.clone();
-                let selected = keys.wizard.profile == p.id;
-                chips = chips.child(selectable_chip(
-                    named_id("wizard-profile", &p.id),
-                    p.id.clone(),
-                    selected,
-                    theme,
-                    cx.listener(move |view, _, _, cx| view.set_wizard_profile(cx, &pid)),
-                ));
-            }
-            wizard = wizard.child(chips);
-        }
         wizard = wizard.child(labeled_field(
             "允许域名（可选，逗号/换行分隔，留空不限）",
             view,
@@ -222,10 +208,11 @@ pub(crate) fn render(
                 .flex()
                 .flex_row()
                 .gap(px(8.0))
-                .child(
+                .child(view.record_control(
+                    "keys-create-submit",
                     button("keys-create-submit", "创建 Key", theme)
-                        .on_click(cx.listener(|view, _, _, cx| view.create_key(cx))),
-                )
+                        .on_click(cx.listener(|view, _, window, cx| view.create_key(window, cx))),
+                ))
                 .child(
                     secondary_button("keys-create-cancel", "取消", theme)
                         .on_click(cx.listener(|view, _, _, cx| view.toggle_key_wizard(cx))),
@@ -402,13 +389,14 @@ pub(crate) fn render(
                     .flex_row()
                     .flex_wrap()
                     .gap(px(12.0))
-                    .child(labeled_field(
-                        "Profile",
+                    .child(profile_picker::field(
                         view,
                         model,
                         theme,
-                        TextFieldId::KeyEditProfile,
+                        ProfileField::Edit,
+                        "Profile",
                         "Default",
+                        TextFieldId::KeyEditProfile,
                         cx,
                     ))
                     .child(labeled_field(
@@ -484,7 +472,7 @@ pub(crate) fn render(
             view.record_control(
                 "key-save-edit",
                 button("key-save-edit", "保存权限", theme)
-                    .on_click(cx.listener(|view, _, _, cx| view.save_key_edit(cx))),
+                    .on_click(cx.listener(|view, _, window, cx| view.save_key_edit(window, cx))),
             ),
         );
         content = content.child(

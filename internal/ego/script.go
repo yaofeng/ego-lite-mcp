@@ -305,6 +305,43 @@ const scriptTemplate = `// Fixed EgoLite MCP adapter template. Arguments arrive 
         data = { profiles: list };
         break;
       }
+      case 'profile_create': {
+        const name = String(args.name ?? '').trim();
+        if (!name) {
+          const e = new Error('profile name is required');
+          e.code = 'invalid_params';
+          throw e;
+        }
+        let createProfileFn = null;
+        if (typeof globalThis.createProfile === 'function') {
+          createProfileFn = globalThis.createProfile.bind(globalThis);
+        } else if (globalThis.ego && typeof globalThis.ego.createProfile === 'function') {
+          createProfileFn = globalThis.ego.createProfile.bind(globalThis.ego);
+        }
+        if (!createProfileFn) {
+          const e = new Error('createProfile is not supported by this ego-lite runtime');
+          e.code = 'profile_create_unsupported';
+          throw e;
+        }
+        const created = await createProfileFn(name);
+        let id = '';
+        let outName = name;
+        if (created && typeof created === 'object') {
+          id = String(created.id ?? created.profileId ?? '').trim();
+          if (created.name !== undefined && created.name !== null && String(created.name).trim() !== '') {
+            outName = String(created.name).trim();
+          }
+        } else if (typeof created === 'string') {
+          id = created.trim();
+        }
+        if (!id) {
+          const e = new Error('createProfile returned no profile id');
+          e.code = 'upstream_protocol_error';
+          throw e;
+        }
+        data = { id, name: outName };
+        break;
+      }
       default: {
         const task = await taskByName(args.space_name);
         switch (op) {
