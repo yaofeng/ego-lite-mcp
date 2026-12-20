@@ -490,7 +490,7 @@ pub(crate) fn render_workspace(
         }
         crate::model::Workspace::History => {
             if model.sessions.detail_open {
-                session_detail::render(view, model, theme, cx).into_any_element()
+                session_detail::render(view, model, theme, cx, window_width).into_any_element()
             } else {
                 history::render(view, model, theme, cx, window_width).into_any_element()
             }

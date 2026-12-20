@@ -1024,6 +1024,9 @@ fn window_theme_json(window: &WindowHandle<AppView>, cx: &mut VisualTestAppConte
                 "audit_filter_panel_open": view.audit_filter_panel_open,
                 "audit_status_menu_open": view.audit_status_menu_open,
                 "audit_decision_menu_open": view.audit_decision_menu_open,
+                "session_confirm": view.session_confirm.map(|a| a.as_str()),
+                "session_overlay": view.session_overlay.map(|o| o.as_str()),
+                "audit_detail_expanded": view.audit_detail_expanded.borrow().iter().cloned().collect::<Vec<_>>(),
                 "icon_hints": icon_hints,
                 "appearance_notifications": view.appearance_notifications,
                 "appearance_observer_registered": view.appearance_observer_registered(),
@@ -1042,6 +1045,9 @@ fn window_layout_json(window: &WindowHandle<AppView>, cx: &mut VisualTestAppCont
             let audit_offset = view.audit_scroll.offset();
             let audit_max = view.audit_scroll.max_offset();
             let audit_viewport = view.audit_scroll.bounds();
+            let detail_offset = view.session_detail_scroll.offset();
+            let detail_max = view.session_detail_scroll.max_offset();
+            let detail_viewport = view.session_detail_scroll.bounds();
             let controls = view.control_bounds.borrow();
             let control_bounds: serde_json::Map<String, Value> = controls.iter().map(|(id, bounds)| {
                 (id.clone(), json!({
@@ -1066,6 +1072,14 @@ fn window_layout_json(window: &WindowHandle<AppView>, cx: &mut VisualTestAppCont
                     "bottom": audit_viewport.bottom().as_f32(),
                     "width": audit_viewport.size.width.as_f32(),
                     "height": audit_viewport.size.height.as_f32(),
+                },
+                "detail_scroll": {
+                    "x": detail_offset.x.as_f32(), "y": detail_offset.y.as_f32(),
+                    "max_x": detail_max.x.as_f32(), "max_y": detail_max.y.as_f32(),
+                    "left": detail_viewport.origin.x.as_f32(), "top": detail_viewport.origin.y.as_f32(),
+                    "bottom": detail_viewport.bottom().as_f32(),
+                    "width": detail_viewport.size.width.as_f32(),
+                    "height": detail_viewport.size.height.as_f32(),
                 },
                 "control_bounds": control_bounds,
             })
