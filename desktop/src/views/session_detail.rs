@@ -196,7 +196,170 @@ fn render_audit_item(
     } else {
         row.tool.clone()
     };
-    let mut card = div()
+    let mut body = div()
+        .flex_1()
+        .min_w(px(0.0))
+        .flex()
+        .flex_col()
+        .gap(px(4.0))
+        .child(
+            div()
+                .w_full()
+                .min_w(px(0.0))
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .child(
+                    div()
+                        .w_full()
+                        .min_w(px(0.0))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(view.record_control_in_wrapper(
+                            format!("session-audit-tool-{}", row.id),
+                            div().flex_1().min_w(px(72.0)),
+                            div()
+                                .w_full()
+                                .min_w(px(0.0))
+                                .truncate()
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .font_family(crate::theme::mono_font_family())
+                                .text_color(rgb(theme.text))
+                                .child(tool),
+                        ))
+                        .child(status_pill(row_status_label(row), tone, theme).flex_none())
+                        .child(faint(format!("{} ms", row.duration_ms), theme).flex_none()),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .min_w(px(0.0))
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(faint(time_label, theme).flex_none())
+                        .when(!row.decision.is_empty(), |d| {
+                            d.child(
+                                faint(format!("decision={}", row.decision), theme)
+                                    .flex_none(),
+                            )
+                        }),
+                ),
+        )
+        .child(
+            div()
+                .w_full()
+                .min_w(px(0.0))
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.0))
+                .child(faint(format!("id {}", row.id), theme))
+                .child(faint(
+                    format!(
+                        "Key {}",
+                        if row.key_name.is_empty() {
+                            if row.key_id.is_empty() {
+                                "—"
+                            } else {
+                                &row.key_id
+                            }
+                        } else {
+                            &row.key_name
+                        }
+                    ),
+                    theme,
+                ))
+                .child(faint(
+                    format!(
+                        "会话 {}",
+                        if row.browser_session_id.is_empty() {
+                            "—"
+                        } else {
+                            &row.browser_session_id
+                        }
+                    ),
+                    theme,
+                ))
+                .when(!row.remote_addr.is_empty(), |d| {
+                    d.child(faint(format!("远端 {}", row.remote_addr), theme))
+                })
+                .when(
+                    !row.transport_mode.is_empty() || !row.protocol_version.is_empty(),
+                    |d| {
+                        d.child(faint(
+                            format!(
+                                "协议 {} / {}",
+                                if row.transport_mode.is_empty() {
+                                    "—"
+                                } else {
+                                    &row.transport_mode
+                                },
+                                if row.protocol_version.is_empty() {
+                                    "—"
+                                } else {
+                                    &row.protocol_version
+                                }
+                            ),
+                            theme,
+                        ))
+                    },
+                ),
+        )
+        .when(!row.error_code.is_empty(), |d| {
+            d.child(
+                div()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .text_size(px(10.5))
+                    .font_family(crate::theme::mono_font_family())
+                    .text_color(rgb(theme.danger))
+                    .truncate()
+                    .child(format!("error_code={}", row.error_code)),
+            )
+        })
+        .child(
+            div()
+                .w_full()
+                .min_w(px(0.0))
+                .p(px(6.0))
+                .bg(rgb(theme.mono_bg))
+                .rounded(px(6.0))
+                .text_size(px(10.0))
+                .font_family(crate::theme::mono_font_family())
+                .text_color(rgb(theme.text_muted))
+                .child(format!(
+                    "params: {}",
+                    if row.params_redacted.is_empty() {
+                        "{}"
+                    } else {
+                        &row.params_redacted
+                    }
+                )),
+        )
+        .when(!row.result_summary.is_empty(), |d| {
+            d.child(
+                faint(format!("result: {}", row.result_summary), theme)
+                    .w_full()
+                    .min_w(px(0.0)),
+            )
+        });
+    if row.has_screenshot() {
+        body = body.child(view.record_control_flex_none(
+            "session-audit-shot",
+            secondary_button("session-audit-shot", "加载截图预览", theme)
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    view.audit_screenshot(cx, &shot_id);
+                })),
+        ));
+    }
+    div()
         .w_full()
         .min_w(px(0.0))
         .p(px(10.0))
@@ -233,155 +396,7 @@ fn render_audit_item(
                         .bg(rgb(theme.border)),
                 ),
         )
-        .child(
-            div()
-                .flex_1()
-                .min_w(px(0.0))
-                .flex()
-                .flex_col()
-                .gap(px(4.0))
-                .child(
-                    div()
-                        .w_full()
-                        .min_w(px(0.0))
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(6.0))
-                        .child(
-                            div()
-                                .min_w(px(0.0))
-                                .truncate()
-                                .text_size(px(12.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .font_family(crate::theme::mono_font_family())
-                                .text_color(rgb(theme.text))
-                                .child(tool),
-                        )
-                        .child(status_pill(row_status_label(row), tone, theme).flex_none())
-                        .when(!row.decision.is_empty(), |d| {
-                            d.child(
-                                faint(
-                                    format!("decision={}", row.decision),
-                                    theme,
-                                )
-                                .flex_none(),
-                            )
-                        })
-                        .child(div().flex_1().min_w(px(0.0)))
-                        .child(
-                            faint(format!("{time_label} · {} ms", row.duration_ms), theme)
-                                .flex_none(),
-                        ),
-                )
-                .child(
-                    div()
-                        .w_full()
-                        .min_w(px(0.0))
-                        .flex()
-                        .flex_row()
-                        .flex_wrap()
-                        .items_center()
-                        .gap(px(6.0))
-                        .child(faint(format!("id {}", row.id), theme))
-                        .child(faint(
-                            format!(
-                                "Key {}",
-                                if row.key_name.is_empty() {
-                                    if row.key_id.is_empty() { "—" } else { &row.key_id }
-                                } else {
-                                    &row.key_name
-                                }
-                            ),
-                            theme,
-                        ))
-                        .child(faint(
-                            format!(
-                                "会话 {}",
-                                if row.browser_session_id.is_empty() {
-                                    "—"
-                                } else {
-                                    &row.browser_session_id
-                                }
-                            ),
-                            theme,
-                        ))
-                        .when(!row.remote_addr.is_empty(), |d| {
-                            d.child(faint(format!("远端 {}", row.remote_addr), theme))
-                        })
-                        .when(!row.transport_mode.is_empty() || !row.protocol_version.is_empty(), |d| {
-                            d.child(faint(
-                                format!(
-                                    "协议 {} / {}",
-                                    if row.transport_mode.is_empty() {
-                                        "—"
-                                    } else {
-                                        &row.transport_mode
-                                    },
-                                    if row.protocol_version.is_empty() {
-                                        "—"
-                                    } else {
-                                        &row.protocol_version
-                                    }
-                                ),
-                                theme,
-                            ))
-                        }),
-                )
-                .when(!row.error_code.is_empty(), |d| {
-                    d.child(
-                        div()
-                            .w_full()
-                            .min_w(px(0.0))
-                            .text_size(px(10.5))
-                            .font_family(crate::theme::mono_font_family())
-                            .text_color(rgb(theme.danger))
-                            .truncate()
-                            .child(format!("error_code={}", row.error_code)),
-                    )
-                })
-                .child(
-                    div()
-                        .w_full()
-                        .min_w(px(0.0))
-                        .p(px(6.0))
-                        .bg(rgb(theme.mono_bg))
-                        .rounded(px(6.0))
-                        .text_size(px(10.0))
-                        .font_family(crate::theme::mono_font_family())
-                        .text_color(rgb(theme.text_muted))
-                        .child(format!(
-                            "params: {}",
-                            if row.params_redacted.is_empty() {
-                                "{}"
-                            } else {
-                                &row.params_redacted
-                            }
-                        )),
-                )
-                .when(!row.result_summary.is_empty(), |d| {
-                    d.child(
-                        faint(
-                            format!("result: {}", row.result_summary),
-                            theme,
-                        )
-                        .w_full()
-                        .min_w(px(0.0)),
-                    )
-                }),
-        );
-    if row.has_screenshot() {
-        card = card.child(
-            div().flex_none().child(view.record_control_flex_none(
-                "session-audit-shot",
-                secondary_button("session-audit-shot", "加载截图预览", theme)
-                    .on_click(cx.listener(move |view, _, _, cx| {
-                        view.audit_screenshot(cx, &shot_id);
-                    })),
-            )),
-        );
-    }
-    card
+        .child(body)
 }
 
 fn format_rfc3339_from_unix(secs: i64) -> String {
@@ -817,8 +832,8 @@ pub(crate) fn render(
     if !narrow {
         action_bar = action_bar.child(
             div()
-                .flex_none()
-                .max_w(px(180.0))
+                .flex_1()
+                .min_w(px(0.0))
                 .truncate()
                 .text_size(px(11.0))
                 .font_weight(FontWeight::SEMIBOLD)
@@ -865,7 +880,9 @@ pub(crate) fn render(
                 ),
         ));
     }
-    action_bar = action_bar.child(div().flex_1().min_w(px(0.0)));
+    if narrow {
+        action_bar = action_bar.child(div().flex_1().min_w(px(0.0)));
+    }
     action_bar = action_bar.child(view.record_control_flex_none(
         "session-in-flight-count",
         faint(format!("{in_flight} 个在途调用"), theme)

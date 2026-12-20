@@ -1162,24 +1162,46 @@ fn audit_protocol_tag(row: &AuditRecord) -> String {
     }
 }
 
-fn audit_kv(label: &str, value: String, mono: bool, theme: &Theme) -> impl IntoElement {
+fn audit_kv(
+    view: &AppView,
+    row_id: &str,
+    key: &'static str,
+    label: &str,
+    value: String,
+    mono: bool,
+    theme: &Theme,
+) -> impl IntoElement {
+    let hint_key = format!("audit-detail-kv-hint-{row_id}-{key}");
+    view.record_icon_hint(&hint_key, &value);
+    let full_value = value.clone();
+    let tip_theme = theme.clone();
+    let value_el = div()
+        .id(named_id("audit-detail-kv-value", &format!("{row_id}-{key}")))
+        .min_w(px(0.0))
+        .w_full()
+        .truncate()
+        .text_size(px(11.0))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(rgb(theme.text))
+        .when(mono, |d| d.font_family(crate::theme::mono_font_family()))
+        .tooltip(move |_window, cx| {
+            let label: gpui::SharedString = full_value.clone().into();
+            let theme = tip_theme.clone();
+            cx.new(|_| super::TooltipView { label, theme }).into()
+        })
+        .child(value);
     div()
         .flex()
         .flex_col()
         .gap(px(1.0))
-        .min_w(px(96.0))
+        .min_w(px(150.0))
         .flex_1()
         .child(faint(label, theme))
-        .child(
-            div()
-                .min_w(px(0.0))
-                .truncate()
-                .text_size(px(11.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(theme.text))
-                .when(mono, |d| d.font_family(crate::theme::mono_font_family()))
-                .child(value),
-        )
+        .child(view.record_control_in_wrapper(
+            format!("audit-detail-kv-{row_id}-{key}"),
+            div().w_full().min_w(px(0.0)).flex().flex_col(),
+            value_el,
+        ))
 }
 
 fn audit_sep(theme: &Theme) -> Div {
@@ -1228,6 +1250,18 @@ fn render_detail_text_block(
     } else {
         theme.border
     };
+    let text_box = div()
+        .w_full()
+        .min_w(px(0.0))
+        .p(px(8.0))
+        .bg(rgb(theme.mono_bg))
+        .border_1()
+        .border_color(rgb(border))
+        .rounded(px(7.0))
+        .text_size(px(10.5))
+        .font_family(crate::theme::mono_font_family())
+        .text_color(text_color)
+        .child(shown);
     let mut block = div()
         .w_full()
         .min_w(px(0.0))
@@ -1235,20 +1269,11 @@ fn render_detail_text_block(
         .flex_col()
         .gap(px(3.0))
         .child(faint(label, theme))
-        .child(
-            div()
-                .w_full()
-                .min_w(px(0.0))
-                .p(px(8.0))
-                .bg(rgb(theme.mono_bg))
-                .border_1()
-                .border_color(rgb(border))
-                .rounded(px(7.0))
-                .text_size(px(10.5))
-                .font_family(crate::theme::mono_font_family())
-                .text_color(text_color)
-                .child(shown),
-        );
+        .child(view.record_control_in_wrapper(
+            format!("audit-detail-text-{row_id}-{field}"),
+            div().w_full().min_w(px(0.0)).flex().flex_col(),
+            text_box,
+        ));
     if is_long {
         let k = key.clone();
         let btn_id = named_id("audit-detail-toggle", &format!("{row_id}-{field}"));
@@ -1270,8 +1295,9 @@ fn render_detail_text_block(
                 view.audit_toggle_detail_section(cx, &k);
             }))
             .child(if expanded { "收起" } else { "展开全文" });
-        block = block.child(view.record_control_flex_none(
+        block = block.child(view.record_control_in_wrapper(
             format!("audit-detail-toggle-{row_id}-{field}"),
+            div().w_full().min_w(px(0.0)).flex().flex_row().items_center(),
             btn,
         ));
     }
@@ -1698,7 +1724,7 @@ pub(crate) fn render_detail(
     } else if row.key_id.is_empty() {
         row.key_name.clone()
     } else {
-        format!("{} · {}", row.key_name, ov::short_token(&row.key_id))
+        format!("{} ({})", row.key_name, row.key_id)
     };
     let session_text = if row.browser_session_id.is_empty() {
         "—".to_string()
@@ -1711,6 +1737,7 @@ pub(crate) fn render_detail(
         audit_duration_label(row.duration_ms)
     );
     let mut detail = div()
+        .id(named_id("audit-detail-inner", &row.id))
         .w_full()
         .min_w(px(0.0))
         .px(px(12.0))
@@ -1721,6 +1748,10 @@ pub(crate) fn render_detail(
         .flex()
         .flex_col()
         .gap(px(8.0))
+        .on_click(cx.listener(|_view, _event: &ClickEvent, _window, cx| {
+            // Read-only detail content must not bubble to the row toggle.
+            cx.stop_propagation();
+        }))
         .child(
             div()
                 .w_full()
@@ -1729,15 +1760,42 @@ pub(crate) fn render_detail(
                 .flex_row()
                 .flex_wrap()
                 .gap(px(10.0))
-                .child(audit_kv("请求 ID", row.id.clone(), true, theme))
                 .child(audit_kv(
+                    view,
+                    &row.id,
+                    "request_id",
+                    "请求 ID",
+                    row.id.clone(),
+                    true,
+                    theme,
+                ))
+                .child(audit_kv(
+                    view,
+                    &row.id,
+                    "remote",
                     "远端地址",
                     format!("{remote} · {proto}"),
                     true,
                     theme,
                 ))
-                .child(audit_kv("Key / 会话", format!("{key_text} · {session_text}"), true, theme))
-                .child(audit_kv("时间 / 耗时", time_text, true, theme)),
+                .child(audit_kv(
+                    view,
+                    &row.id,
+                    "key_session",
+                    "Key / 会话",
+                    format!("{key_text} · 会话 {session_text}"),
+                    true,
+                    theme,
+                ))
+                .child(audit_kv(
+                    view,
+                    &row.id,
+                    "time",
+                    "时间 / 耗时",
+                    time_text,
+                    true,
+                    theme,
+                )),
         );
     if !row.mcp_method.is_empty() || !row.decision.is_empty() || !row.profile.is_empty() {
         detail = detail.child(
@@ -1749,6 +1807,9 @@ pub(crate) fn render_detail(
                 .flex_wrap()
                 .gap(px(10.0))
                 .child(audit_kv(
+                    view,
+                    &row.id,
+                    "method_decision",
                     "方法 / 决策",
                     format!(
                         "{} · {}",
@@ -1759,6 +1820,9 @@ pub(crate) fn render_detail(
                     theme,
                 ))
                 .child(audit_kv(
+                    view,
+                    &row.id,
+                    "protocol",
                     "协议 / 传输",
                     if row.transport_mode.is_empty() && row.protocol_version.is_empty() {
                         "—".to_string()
@@ -1769,12 +1833,18 @@ pub(crate) fn render_detail(
                     theme,
                 ))
                 .child(audit_kv(
+                    view,
+                    &row.id,
+                    "profile",
                     "Profile",
                     if row.profile.is_empty() { "—".to_string() } else { row.profile.clone() },
                     false,
                     theme,
                 ))
                 .child(audit_kv(
+                    view,
+                    &row.id,
+                    "status",
                     "状态",
                     format!(
                         "{}（{}）",
