@@ -1509,6 +1509,40 @@ impl AppModel {
         })
     }
 
+    /// Error currently rendered inline inside the active workspace view.
+    pub fn workspace_error(&self) -> Option<&str> {
+        match self.workspace {
+            Workspace::Overview => self.overview.error.as_deref(),
+            Workspace::Keys => self.keys.error.as_deref(),
+            Workspace::Settings => self.settings.error.as_deref(),
+            Workspace::History => self
+                .sessions
+                .error
+                .as_deref()
+                .or(self.audit.error.as_deref()),
+        }
+    }
+
+    /// Text for the global error banner, or None when the active workspace
+    /// already renders the same error inline (prevents duplicate banners).
+    pub fn global_error_banner(&self) -> Option<String> {
+        let inline = self.workspace_error();
+        if let Some(action) = &self.last_action {
+            if self.last_error.is_some() {
+                let bare = action.strip_prefix("操作失败：").unwrap_or(action.as_str());
+                if inline == Some(bare) || inline == Some(action.as_str()) {
+                    return None;
+                }
+                return Some(format!("执行结果：{action}"));
+            }
+            return None;
+        }
+        self.last_error
+            .as_ref()
+            .filter(|err| inline != Some(err.as_str()))
+            .cloned()
+    }
+
     /// Record a local validation/error failure as the latest user feedback.
     /// Bumps the sequence guard so late responses from earlier requests cannot
     /// overwrite it.
@@ -3502,6 +3536,83 @@ mod tests {
         model.apply_response(&issued, Ok(profile_list_value()));
         assert_eq!(model.keys.profile_load, ProfileLoadState::Loaded);
         assert_eq!(model.keys.error, None);
+    }
+
+    #[test]
+    fn test_submit_from_open_dropdown_opens_confirm_once() {
+        use crate::model::keys::{ProfileCreateDialogState, ProfileField};
+        let mut model = AppModel::default();
+        seed_profiles(&mut model);
+        model.keys.wizard.name = "click-probe-key".into();
+        model.keys.wizard.profile = "OpenClickNew".into();
+        model.keys.on_profile_text_changed(ProfileField::Create);
+        model.keys.open_profile_dropdown(ProfileField::Create);
+        assert!(model.keys.profile_dropdown.is_some());
+        assert!(model.take_queued_requests().is_empty());
+
+        // One submit action (the visible Create Key click) closes the dropdown
+        // and opens the confirmation instead of requiring a second click.
+        model.submit_key_create();
+        let dlg = model.keys.profile_dialog.as_ref().expect("confirm opens in one action");
+        assert_eq!(dlg.state, ProfileCreateDialogState::Confirm);
+        assert_eq!(dlg.input, "OpenClickNew");
+        assert!(model.keys.profile_dropdown.is_none());
+        assert!(model.take_queued_requests().is_empty());
+
+        // With an existing Profile the same click closes the dropdown and sends.
+        let mut valid = AppModel::default();
+        seed_profiles(&mut valid);
+        valid.keys.wizard.name = "valid-key".into();
+        valid.keys.wizard.profile = "Work".into();
+        valid.keys.open_profile_dropdown(ProfileField::Create);
+        assert!(valid.keys.profile_dropdown.is_some());
+        valid.submit_key_create();
+        assert!(valid.keys.profile_dropdown.is_none());
+        let q = valid.take_queued_requests();
+        assert_eq!(q.len(), 1);
+        assert_eq!(q[0].method, "keys.create");
+        assert_eq!(q[0].params["profile"], "Work");
+    }
+
+    #[test]
+    fn test_profile_created_key_failure_suppresses_duplicate_global_banner() {
+        use crate::model::keys::PROFILE_CREATED_KEY_FAILED_TEXT;
+        let mut model = AppModel::default();
+        model.workspace = Workspace::Keys;
+        seed_profiles(&mut model);
+        model.keys.wizard.name = "savefail-key".into();
+        model.keys.wizard.profile = "SaveFailProfile".into();
+        model.keys.wizard.allowed_domains = "http://example.com".into();
+        model.submit_key_create();
+        let create_spec = model.start_profile_create().expect("create spec");
+        let issued = model.issue_request(create_spec);
+        model.apply_response(&issued, Ok(json!({"id": "p-fail", "name": "SaveFailProfile"})));
+        let queued = model.take_queued_requests();
+        let key_spec = queued.into_iter().find(|s| s.method == "keys.create").expect("keys.create continuation");
+        let issued_key = model.issue_request(key_spec);
+        model.apply_response(&issued_key, Err(remote_error("invalid_domain", "bad domain")));
+
+        assert_eq!(model.keys.error.as_deref(), Some(PROFILE_CREATED_KEY_FAILED_TEXT));
+        assert_eq!(model.last_error.as_deref(), Some(PROFILE_CREATED_KEY_FAILED_TEXT));
+        assert_eq!(model.workspace_error(), Some(PROFILE_CREATED_KEY_FAILED_TEXT));
+        assert_eq!(
+            model.global_error_banner(),
+            None,
+            "error is already displayed inline in Keys workspace"
+        );
+
+        // Generic Keys errors use the same dedupe.
+        model.apply_result(
+            RequestKind::KeyCreate,
+            Err(remote_error("store_unavailable", "disk full")),
+        );
+        assert_eq!(model.global_error_banner(), None);
+
+        // An error with no inline counter-part still uses the global banner.
+        let mut other = AppModel::default();
+        other.workspace = Workspace::Overview;
+        other.note_sidecar_restart_failed("boom");
+        assert!(other.global_error_banner().is_some());
     }
 
     #[test]

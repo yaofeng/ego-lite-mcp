@@ -211,10 +211,11 @@ pub(crate) fn render(
                 .flex()
                 .flex_row()
                 .gap(px(8.0))
-                .child(
+                .child(view.record_control(
+                    "keys-create-submit",
                     button("keys-create-submit", "创建 Key", theme)
                         .on_click(cx.listener(|view, _, window, cx| view.create_key(window, cx))),
-                )
+                ))
                 .child(
                     secondary_button("keys-create-cancel", "取消", theme)
                         .on_click(cx.listener(|view, _, _, cx| view.toggle_key_wizard(cx))),

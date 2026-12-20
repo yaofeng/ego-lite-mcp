@@ -125,6 +125,9 @@ pub(crate) struct AppView {
     pub(crate) focused_field: Option<TextFieldId>,
     root_focus: FocusHandle,
     profile_dialog_return_focus: Option<TextFieldId>,
+    profile_field_bounds: Rc<RefCell<HashMap<ProfileField, Bounds<gpui::Pixels>>>>,
+    profile_dropdown_bounds: Rc<RefCell<HashMap<ProfileField, Bounds<gpui::Pixels>>>>,
+    profile_overlay_notify_pending: bool,
     field_focus: HashMap<TextFieldId, FocusHandle>,
     theme_state: ThemeState,
     appearance_sub: Option<Subscription>,
@@ -177,6 +180,9 @@ impl AppView {
             focused_field: None,
             root_focus: cx.focus_handle(),
             profile_dialog_return_focus: None,
+            profile_field_bounds: Rc::new(RefCell::new(HashMap::new())),
+            profile_dropdown_bounds: Rc::new(RefCell::new(HashMap::new())),
+            profile_overlay_notify_pending: false,
             field_focus,
             theme_state: ThemeState::new(prefs.theme, SystemAppearance::Light),
             appearance_sub: None,
@@ -457,6 +463,80 @@ impl AppView {
 
     pub(crate) fn field_focus(&self, id: TextFieldId) -> FocusHandle {
         self.field_focus.get(&id).cloned().expect("focus handle")
+    }
+
+    /// Record the painted bounds of a Profile input in all builds so the
+    /// dropdown can be positioned as an overlay without shifting layout.
+    pub(crate) fn track_profile_field_bounds(
+        &self,
+        field: ProfileField,
+        element: impl IntoElement,
+    ) -> impl IntoElement {
+        let bounds = self.profile_field_bounds.clone();
+        div()
+            .on_children_prepainted(move |children, _window, _cx| {
+                if let Some(b) = children.first() {
+                    bounds.borrow_mut().insert(field, *b);
+                }
+            })
+            .child(element)
+    }
+
+    pub(crate) fn on_root_mouse_down(
+        &mut self,
+        event: &gpui::MouseDownEvent,
+        cx: &mut Context<Self>,
+    ) {
+        let field = match self.model.borrow().keys.profile_dropdown.as_ref() {
+            Some(dd) => dd.field,
+            None => return,
+        };
+        let in_field = self
+            .profile_field_bounds
+            .borrow()
+            .get(&field)
+            .is_some_and(|b| b.contains(&event.position));
+        let in_panel = self
+            .profile_dropdown_bounds
+            .borrow()
+            .get(&field)
+            .is_some_and(|b| b.contains(&event.position));
+        if !in_field && !in_panel {
+            self.model.borrow_mut().keys.close_profile_dropdown();
+            cx.notify();
+        }
+    }
+
+    fn render_profile_dropdown_overlay(
+        &mut self,
+        model: &AppModel,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        if model.keys.profile_dialog.is_some() {
+            return None;
+        }
+        let field = model.keys.profile_dropdown.as_ref()?.field;
+        let field_bounds = self.profile_field_bounds.borrow().get(&field).copied()?;
+        let width = field_bounds.size.width.as_f32().max(280.0);
+        let left = field_bounds.left().as_f32();
+        let top = field_bounds.bottom().as_f32() + 4.0;
+        let dropdown_bounds = self.profile_dropdown_bounds.clone();
+        let panel = views::profile_picker::dropdown_panel(self, model, theme, field, cx);
+        Some(
+            div()
+                .absolute()
+                .left(px(left))
+                .top(px(top))
+                .w(px(width))
+                .on_children_prepainted(move |children, _window, _cx| {
+                    if let Some(b) = children.first() {
+                        dropdown_bounds.borrow_mut().insert(field, *b);
+                    }
+                })
+                .child(panel)
+                .into_any_element(),
+        )
     }
 
     pub(crate) fn focus_field(
@@ -842,11 +922,6 @@ impl AppView {
         cx.notify();
     }
 
-    pub(crate) fn close_profile_dropdown(&mut self, cx: &mut Context<Self>) {
-        self.model.borrow_mut().keys.close_profile_dropdown();
-        cx.notify();
-    }
-
     pub(crate) fn retry_profiles_load(&mut self, cx: &mut Context<Self>) {
         self.model.borrow_mut().retry_profiles_load();
         self.flush_model_requests(cx);
@@ -1185,16 +1260,27 @@ impl Render for AppView {
         let model = self.snapshot();
         let theme = self.theme_state.theme.clone();
         let stopped = !model.sidecar_running && model.sidecar_line.contains("已停止");
+        // A programmatically-opened dropdown may render before its anchor
+        // field has been painted once; request one follow-up frame to anchor it.
+        let overlay_missing_bounds = model.keys.profile_dropdown.as_ref().is_some_and(|dd| {
+            !self.profile_field_bounds.borrow().contains_key(&dd.field)
+        });
+        if overlay_missing_bounds {
+            if !self.profile_overlay_notify_pending {
+                self.profile_overlay_notify_pending = true;
+                cx.notify();
+            }
+        } else {
+            self.profile_overlay_notify_pending = false;
+        }
 
         let mut banners = div().flex().flex_col().gap(px(8.0)).px(px(22.0)).pt(px(10.0));
-        if let Some(action) = &model.last_action {
-            if model.last_error.is_some() {
-                banners = banners.child(views::error_box(&format!("执行结果：{action}"), &theme));
-            } else {
+        if let Some(err) = model.global_error_banner() {
+            banners = banners.child(views::error_box(&err, &theme));
+        } else if model.last_error.is_none() {
+            if let Some(action) = &model.last_action {
                 banners = banners.child(views::ok_box(&format!("执行结果：{action}"), &theme));
             }
-        } else if let Some(err) = &model.last_error {
-            banners = banners.child(views::error_box(err, &theme));
         }
         if let Some(notice) = &model.clipboard_notice {
             banners = banners.child(views::info_box(notice, &theme));
@@ -1221,6 +1307,8 @@ impl Render for AppView {
             .child(banners)
             .child(workspace_scroll);
 
+        let profile_dropdown_overlay =
+            self.render_profile_dropdown_overlay(&model, &theme, cx);
         let approval_modal = if model.sessions.dialog.is_some() {
             Some(
                 views::approval::render_dialog(self, &model, &theme, cx).into_any_element(),
@@ -1249,11 +1337,17 @@ impl Render for AppView {
             .font_family(theme::ui_font_family())
             .text_size(px(12.0))
             .track_focus(&root_focus)
+            .capture_any_mouse_down(cx.listener(
+                |view, event: &gpui::MouseDownEvent, _window, cx| {
+                    view.on_root_mouse_down(event, cx);
+                },
+            ))
             .on_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
                 view.on_global_key(event, window, cx);
             }))
             .child(views::shell::sidebar(self, &model, &theme, cx))
             .child(content_area)
+            .when_some(profile_dropdown_overlay, |el, overlay| el.child(overlay))
             .when_some(approval_modal, |el, modal| el.child(modal))
             .when_some(profile_modal, |el, modal| el.child(modal))
             .when(stopped, |el| el)

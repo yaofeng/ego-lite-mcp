@@ -15,10 +15,10 @@ use super::{
 };
 use crate::app::AppView;
 use crate::model::{
-    AppModel, ProfileCreateDialogState, ProfileField, ProfileLoadState, TextFieldId,
-    PROFILE_DIALOG_CONFIRM_HINT, PROFILE_DIALOG_TITLE_CREATE, PROFILE_DIALOG_TITLE_FAILED,
-    PROFILE_EMPTY_TEXT, PROFILE_LOAD_FAILED_TEXT, PROFILE_LOADING_TEXT, PROFILE_NO_MATCH_TEXT,
-    PROFILE_UNSUPPORTED_TEXT,
+    AppModel, PROFILE_DIALOG_CONFIRM_HINT, PROFILE_DIALOG_TITLE_CREATE,
+    PROFILE_DIALOG_TITLE_FAILED, PROFILE_EMPTY_TEXT, PROFILE_LOAD_FAILED_TEXT,
+    PROFILE_LOADING_TEXT, PROFILE_NO_MATCH_TEXT, PROFILE_UNSUPPORTED_TEXT,
+    ProfileCreateDialogState, ProfileField, ProfileLoadState, TextFieldId,
 };
 use crate::theme::Theme;
 
@@ -40,62 +40,72 @@ pub(crate) fn field(
     id: TextFieldId,
     cx: &mut Context<AppView>,
 ) -> AnyElement {
-    let keys = &model.keys;
-    let open = keys
-        .profile_dropdown
-        .as_ref()
-        .filter(|d| d.field == field)
-        .cloned();
-    let ok = open.is_some();
     let wrapper_id = named_id("profile-field", field.key());
-    let mut wrapper = div()
+    let inner = div()
         .id(wrapper_id)
         .flex()
         .flex_col()
         .gap(px(5.0))
         .min_w(px(280.0))
-        .relative()
         .child(faint(label, theme))
         .child(text_field(view, model, theme, id, placeholder, cx))
         .child(faint("输入名称或 Profile ID", theme));
-    if ok {
-        wrapper = wrapper.on_mouse_down_out(cx.listener(
-            |view, _: &gpui::MouseDownEvent, _window, cx| {
-                view.close_profile_dropdown(cx);
-            },
-        ));
+    view.track_profile_field_bounds(field, inner)
+        .into_any_element()
+}
+
+pub(crate) fn dropdown_panel(
+    view: &AppView,
+    model: &AppModel,
+    theme: &Theme,
+    field: ProfileField,
+    cx: &mut Context<AppView>,
+) -> AnyElement {
+    let keys = &model.keys;
+    let Some(dd) = keys
+        .profile_dropdown
+        .as_ref()
+        .filter(|d| d.field == field)
+        .cloned()
+    else {
+        return div().into_any_element();
+    };
+    let panel_id = named_id("profile-dropdown", field.key());
+    let mut panel = div()
+        .id(panel_id)
+        .w_full()
+        .p(px(6.0))
+        .bg(rgb(theme.surface))
+        .border_1()
+        .border_color(rgb(theme.border_strong))
+        .rounded(px(10.0))
+        .flex()
+        .flex_col()
+        .gap(px(4.0));
+    if let Some(hint) = &dd.hint {
+        panel = panel.child(
+            div()
+                .px(px(6.0))
+                .py(px(3.0))
+                .text_size(px(11.0))
+                .text_color(rgb(theme.warning))
+                .child(hint.clone()),
+        );
     }
-    if let Some(dd) = open {
-        let panel_id = named_id("profile-dropdown", field.key());
-        let mut panel = div()
-            .id(panel_id)
-            .w_full()
-            .p(px(6.0))
-            .bg(rgb(theme.surface))
-            .border_1()
-            .border_color(rgb(theme.border_strong))
-            .rounded(px(10.0))
-            .flex()
-            .flex_col()
-            .gap(px(4.0));
-        if let Some(hint) = &dd.hint {
+    match &keys.profile_load {
+        ProfileLoadState::Loading => {
             panel = panel.child(
                 div()
                     .px(px(6.0))
-                    .py(px(3.0))
-                    .text_size(px(11.0))
-                    .text_color(rgb(theme.warning))
-                    .child(hint.clone()),
+                    .py(px(6.0))
+                    .child(muted(PROFILE_LOADING_TEXT, theme)),
             );
         }
-        match &keys.profile_load {
-            ProfileLoadState::Loading => {
-                panel = panel.child(div().px(px(6.0)).py(px(6.0)).child(muted(PROFILE_LOADING_TEXT, theme)));
-            }
-            ProfileLoadState::Failed(reason) => {
-                let retry_id = named_id("profile-retry-load", field.key());
-                let retry_control_id = format!("profile-retry-load-{}", field.key());
-                panel = panel.child(
+        ProfileLoadState::Failed(reason) => {
+            let retry_id = named_id("profile-retry-load", field.key());
+            let retry_control_id = format!("profile-retry-load-{}", field.key());
+            panel =
+                panel.child(
                     div()
                         .p(px(6.0))
                         .flex()
@@ -105,99 +115,90 @@ pub(crate) fn field(
                         .child(faint(reason.clone(), theme))
                         .child(view.record_control(
                             retry_control_id,
-                            secondary_button(retry_id, "重试加载", theme)
-                                .on_click(cx.listener(|view, _, _, cx| view.retry_profiles_load(cx))),
+                            secondary_button(retry_id, "重试加载", theme).on_click(
+                                cx.listener(|view, _, _, cx| view.retry_profiles_load(cx)),
+                            ),
                         )),
                 );
-            }
-            ProfileLoadState::Idle | ProfileLoadState::Loaded => {
-                if keys.profiles.is_empty() {
+        }
+        ProfileLoadState::Idle | ProfileLoadState::Loaded => {
+            if keys.profiles.is_empty() {
+                panel = panel.child(
+                    div()
+                        .px(px(6.0))
+                        .py(px(6.0))
+                        .child(muted(PROFILE_EMPTY_TEXT, theme)),
+                );
+            } else {
+                let options = keys.dropdown_profile_options(field);
+                if options.is_empty() {
                     panel = panel.child(
                         div()
                             .px(px(6.0))
                             .py(px(6.0))
-                            .child(muted(PROFILE_EMPTY_TEXT, theme)),
+                            .child(muted(PROFILE_NO_MATCH_TEXT, theme)),
                     );
                 } else {
-                    let options = keys.dropdown_profile_options(field);
-                    if options.is_empty() {
-                        panel = panel.child(
-                            div()
-                                .px(px(6.0))
-                                .py(px(6.0))
-                                .child(muted(PROFILE_NO_MATCH_TEXT, theme)),
+                    let list_id = named_id("profile-options", field.key());
+                    let mut list = div()
+                        .id(list_id)
+                        .max_h(px(260.0))
+                        .overflow_y_scroll()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0));
+                    let current_text = keys.profile_text(field).trim().to_lowercase();
+                    let selected_id = keys.profile_selected_id(field).map(str::to_string);
+                    for (idx, option) in options.iter().enumerate() {
+                        let pid = option.profile.id.clone();
+                        let active = dd.active_index == Some(idx);
+                        let selected = selected_id.as_deref() == Some(pid.as_str())
+                            || current_text == option.display_label.to_lowercase();
+                        let bg = if active || selected {
+                            theme.accent_soft
+                        } else {
+                            theme.surface
+                        };
+                        let row_id = named_id(
+                            &format!("profile-option-{}", field.key()),
+                            &option.profile.id,
                         );
-                    } else {
-                        let list_id = named_id("profile-options", field.key());
-                        let mut list = div()
-                            .id(list_id)
-                            .max_h(px(260.0))
-                            .overflow_y_scroll()
+                        let mut main = div().flex().flex_row().items_center().gap(px(6.0)).child(
+                            div()
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(theme.text))
+                                .child(profile_name(&option.profile)),
+                        );
+                        if option.profile.is_default {
+                            main = main.child(badge("默认", theme.accent, theme.accent_soft));
+                        }
+                        let mut row = div()
+                            .id(row_id)
+                            .p(px(8.0))
+                            .rounded(px(8.0))
+                            .bg(rgb(bg))
+                            .cursor_pointer()
                             .flex()
                             .flex_col()
-                            .gap(px(2.0));
-                        let current_text = keys.profile_text(field).trim().to_lowercase();
-                        let selected_id = keys.profile_selected_id(field).map(str::to_string);
-                        for (idx, option) in options.iter().enumerate() {
-                            let pid = option.profile.id.clone();
-                            let active = dd.active_index == Some(idx);
-                            let selected = selected_id.as_deref() == Some(pid.as_str())
-                                || current_text == option.display_label.to_lowercase();
-                            let bg = if active || selected {
-                                theme.accent_soft
-                            } else {
-                                theme.surface
-                            };
-                            let row_id = named_id(
-                                &format!("profile-option-{}", field.key()),
-                                &option.profile.id,
-                            );
-                            let mut main = div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(6.0))
-                                .child(
-                                    div()
-                                        .text_size(px(12.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(theme.text))
-                                        .child(profile_name(&option.profile)),
-                                );
-                            if option.profile.is_default {
-                                main = main.child(badge("默认", theme.accent, theme.accent_soft));
-                            }
-                            let mut row = div()
-                                .id(row_id)
-                                .p(px(8.0))
-                                .rounded(px(8.0))
-                                .bg(rgb(bg))
-                                .cursor_pointer()
-                                .flex()
-                                .flex_col()
-                                .gap(px(2.0))
-                                .on_click(cx.listener(move |view, _, _, cx| {
-                                    view.select_profile_option(cx, field, &pid);
-                                }))
-                                .child(main);
-                            if option.duplicate_name {
-                                row = row.child(faint(option.profile.id.clone(), theme));
-                            }
-                            let control_id = format!(
-                                "profile-option-{}-{}",
-                                field.key(),
-                                option.profile.id
-                            );
-                            list = list.child(view.record_control(control_id, row));
+                            .gap(px(2.0))
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                view.select_profile_option(cx, field, &pid);
+                            }))
+                            .child(main);
+                        if option.duplicate_name {
+                            row = row.child(faint(option.profile.id.clone(), theme));
                         }
-                        panel = panel.child(list);
+                        let control_id =
+                            format!("profile-option-{}-{}", field.key(), option.profile.id);
+                        list = list.child(view.record_control(control_id, row));
                     }
+                    panel = panel.child(list);
                 }
             }
         }
-        wrapper = wrapper.child(panel);
     }
-    wrapper.into_any_element()
+    panel.into_any_element()
 }
 
 pub(crate) fn render_dialog(
@@ -288,14 +289,17 @@ pub(crate) fn render_dialog(
                 "profile-dialog-cancel",
                 secondary_button(named_id("profile-dialog", "cancel"), "取消", theme)
                     .opacity(if busy { 0.6 } else { 1.0 })
-                    .on_click(cx.listener(|view, _, window, cx| view.profile_dialog_cancel(window, cx))),
+                    .on_click(
+                        cx.listener(|view, _, window, cx| view.profile_dialog_cancel(window, cx)),
+                    ),
             )
             .into_any_element(),
         ProfileCreateDialogState::Unsupported => view
             .record_control(
                 "profile-dialog-close",
-                secondary_button("profile-dialog-close", "关闭", theme)
-                    .on_click(cx.listener(|view, _, window, cx| view.profile_dialog_cancel(window, cx))),
+                secondary_button("profile-dialog-close", "关闭", theme).on_click(
+                    cx.listener(|view, _, window, cx| view.profile_dialog_cancel(window, cx)),
+                ),
             )
             .into_any_element(),
     };
@@ -303,8 +307,9 @@ pub(crate) fn render_dialog(
         ProfileCreateDialogState::Confirm => view
             .record_control(
                 "profile-dialog-confirm",
-                approval_primary_button("profile-dialog-confirm", "新建并继续", theme)
-                    .on_click(cx.listener(|view, _, window, cx| view.profile_dialog_primary(window, cx))),
+                approval_primary_button("profile-dialog-confirm", "新建并继续", theme).on_click(
+                    cx.listener(|view, _, window, cx| view.profile_dialog_primary(window, cx)),
+                ),
             )
             .into_any_element(),
         ProfileCreateDialogState::Creating => div()
@@ -322,15 +327,18 @@ pub(crate) fn render_dialog(
         ProfileCreateDialogState::Failed(_) => view
             .record_control(
                 "profile-dialog-retry",
-                approval_primary_button("profile-dialog-retry", "重试创建", theme)
-                    .on_click(cx.listener(|view, _, window, cx| view.profile_dialog_primary(window, cx))),
+                approval_primary_button("profile-dialog-retry", "重试创建", theme).on_click(
+                    cx.listener(|view, _, window, cx| view.profile_dialog_primary(window, cx)),
+                ),
             )
             .into_any_element(),
         ProfileCreateDialogState::Unsupported => view
             .record_control(
                 "profile-dialog-refresh",
                 approval_primary_button("profile-dialog-refresh", "刷新 Profile 列表", theme)
-                    .on_click(cx.listener(|view, _, window, cx| view.profile_dialog_primary(window, cx))),
+                    .on_click(
+                        cx.listener(|view, _, window, cx| view.profile_dialog_primary(window, cx)),
+                    ),
             )
             .into_any_element(),
     };
