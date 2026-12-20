@@ -176,3 +176,9 @@ EGOMCP_EGO_BROWSER_PATH="$PWD/bin/fakeego" \
 - **T-01**：`acceptance` 驱动宽度下限由 800 调整为 600；`ui-theme-acceptance.py` 新增 PPY-44 功能用例（通知 TTL/持久化/抽屉阻断、模式联动/external_url、多选筛选/500、`audit.updated` 后台刷新）与 720/759/760/900/1000 响应式布局用例。
 - **T-02**：`audit-list`、审计下拉/查询/清除/选项、模式卡片、抽屉按钮/chips、toast 关闭、设置建议按钮/快捷地址/勾选框、审批按钮、会话选择等控件均记录 bounds。
 - **T-03**：Go 测试 `freeAddr` 改为 `0.0.0.0:0` 探测端口并对 wildcard 绑定做重试，降低并行测试端口竞争。
+
+## PPY-44 回归复测修复（R-01 / R-02 / N-01）
+
+- **R-01**：概览页在窗口宽度 <900px 时指标卡改为 2×2 布局；`>900px` 保持单行 4 卡。卡片内数值与辅助文案受 `min_w(0) + truncate` 约束，文案不再溢出卡片边框，720/760/800px 下全部卡片位于窗口内。`run_overview_responsive_layouts` 补充 720/720×720/760/800/900 × normal/stress 的验收断言（卡片、数值、辅助文案均在卡片/窗口内，窄窗 2×2、宽窗单行）。
+- **R-02**：活动历史请求记录行时间戳恢复自然宽度 + `whitespace_nowrap`（单行不折行）；工具名列宽自适应（1280 宽屏最大 220px、窄窗 160px，长工具名如 `resume_request` 在桌面端完整显示）。
+- **N-01**：审批模态框 `approval-reject`、`approval-cancel`（及 `approval-close-expired`）均注册 `control_bounds`，补充验收断言。

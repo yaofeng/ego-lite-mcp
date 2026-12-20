@@ -371,6 +371,7 @@ pub(crate) fn render(
 
     // ---- Workspace: scheme B (left/right) or scheme A (stacked) ----
     let min_list_h = if wide { 220.0 } else { 0.0 };
+    let tool_max_w = if window_width >= 1000.0 { 220.0 } else { 160.0 };
     let records_panel = render_records(
         view,
         model,
@@ -380,6 +381,7 @@ pub(crate) fn render(
         offset,
         min_list_h,
         if wide { px(11.0) } else { px(8.0) },
+        tool_max_w,
     );
     let sessions_panel = super::sessions::render(view, model, theme, cx, wide);
     let mut workspace = div()
@@ -452,6 +454,7 @@ fn render_records(
     offset: i64,
     min_list_h: f32,
     card_pad: gpui::Pixels,
+    tool_max_w: f32,
 ) -> gpui::AnyElement {
     let audit = &model.audit;
     let mut list = div()
@@ -546,26 +549,30 @@ fn render_records(
                     .flex_wrap()
                     .items_center()
                     .gap(px(6.0))
-                    .child(
+                    .child(view.record_control_in_wrapper(
+                        format!("audit-row-time-{}", row.id),
+                        div().flex_none(),
                         div()
-                            .w(px(48.0))
                             .flex_none()
+                            .whitespace_nowrap()
                             .text_size(px(10.5))
                             .font_family(crate::theme::mono_font_family())
                             .text_color(rgb(theme.text_muted))
                             .child(ov::format_local_hms(&ts_to_rfc3339(row.ts), offset)),
-                    )
-                    .child(
+                    ))
+                    .child(view.record_control_in_wrapper(
+                        format!("audit-row-tool-{}", row.id),
+                        div().flex_none().max_w(px(tool_max_w)),
                         div()
-                            .w(px(84.0))
                             .flex_none()
+                            .max_w(px(tool_max_w))
                             .text_size(px(11.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .font_family(crate::theme::mono_font_family())
                             .text_color(rgb(theme.text))
                             .truncate()
                             .child(tool_label),
-                    )
+                    ))
                     .child(
                         div()
                             .flex_1()

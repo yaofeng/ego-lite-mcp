@@ -2104,6 +2104,74 @@ class Runner:
                          (bounds["y0"] + bounds["y1"]) / 2.0)
         return result, bounds
 
+
+    def run_overview_responsive_layouts(self, fixture, stress):
+        """R-01: overview metric cards must wrap to 2x2 below 900px and keep
+        values/helpers inside their card borders at 720-800px."""
+        cases = [
+            (720, 800, fixture, "normal"),
+            (720, 720, fixture, "normal"),
+            (760, 800, fixture, "normal"),
+            (800, 800, fixture, "normal"),
+            (900, 800, fixture, "normal"),
+            (720, 800, stress, "stress"),
+            (760, 800, stress, "stress"),
+            (800, 800, stress, "stress"),
+        ]
+        keys = ["sessions", "approvals", "calls", "avg"]
+        for W, H, fx, kind in cases:
+            tag = "overview-responsive-%s-%dx%d" % (kind, W, H)
+            d, _ = self.start_fixture(fx, "overview", tag, width=W, height=H)
+            try:
+                d.theme("light")
+                st = d.state()
+                layout = d.layout()
+                controls = layout.get("control_bounds") or {}
+                prefix = "responsive.overview.%s.%dx%d" % (kind, W, H)
+                self.check(prefix + ".window_size_honored",
+                           st.get("window_size") == {"width": W, "height": H}
+                           and st.get("workspace") == "Overview",
+                           {"window_size": st.get("window_size"), "workspace": st.get("workspace")})
+                cards = {}
+                for key in keys:
+                    c = controls.get("overview-metric-" + key)
+                    v = controls.get("overview-metric-" + key + "-value")
+                    h = controls.get("overview-metric-" + key + "-helper")
+                    cards[key] = c
+                    self.check(prefix + ".card_in_window." + key,
+                               bool(c) and c["x0"] >= 208.0 - 0.5
+                               and c["x1"] <= W - 6.0 + 0.5
+                               and c["y0"] >= 66.0 - 0.5
+                               and c["y1"] <= H - 6.0 + 0.5
+                               and c["w"] >= 100.0,
+                               {"bounds": c})
+                    for name, box in (("value", v), ("helper", h)):
+                        self.check(prefix + ".%s_inside_card.%s" % (name, key),
+                                   bool(box) and bool(c)
+                                   and box["x0"] >= c["x0"] - 0.5
+                                   and box["x1"] <= c["x1"] + 0.5
+                                   and box["y0"] >= c["y0"] - 0.5
+                                   and box["y1"] <= c["y1"] + 0.5,
+                                   {"bounds": box, "card": c})
+                if all(cards.get(k) for k in keys):
+                    if W < 900:
+                        self.check(prefix + ".cards_wrap_2x2",
+                                   abs(cards["sessions"]["y0"] - cards["approvals"]["y0"]) <= 0.5
+                                   and abs(cards["calls"]["y0"] - cards["avg"]["y0"]) <= 0.5
+                                   and cards["calls"]["y0"] > cards["sessions"]["y0"] + 1.0
+                                   and abs(cards["sessions"]["x0"] - cards["calls"]["x0"]) <= 0.5
+                                   and abs(cards["approvals"]["x0"] - cards["avg"]["x0"]) <= 0.5,
+                                   {k: cards[k] for k in keys})
+                    else:
+                        self.check(prefix + ".cards_single_row",
+                                   all(abs(cards[k]["y0"] - cards["sessions"]["y0"]) <= 0.5 for k in keys),
+                                   {k: cards[k] for k in keys})
+                out = {k: b for k, b in controls.items()
+                       if b["x1"] > W + 0.5 or b["y1"] > H + 0.5 or b["x0"] < -0.5 or b["y0"] < -0.5}
+                self.check(prefix + ".no_cropped_recorded_controls", not out, {"out_of_window": out})
+            finally:
+                d.quit()
+
     def run_ppy44_features(self, fixture):
         """PPY-44 feature coverage: notification center/TTL/persistence,
         drawer overlay occlusion, listen-mode linkage/external_url, multi-select
@@ -2327,6 +2395,21 @@ class Runner:
         finally:
             d.quit()
 
+        # ---- Approval dialog control bounds (N-01) ----
+        d, _ = self.start_fixture(fixture, "approval-dialog", "ppy44-approval-controls")
+        try:
+            d.theme("light")
+            cb = d.layout().get("control_bounds") or {}
+            for ctrl in ("approval-reject", "approval-cancel", "approval-approve"):
+                b = cb.get(ctrl)
+                self.check("ppy44.approval." + ctrl + ".bounds_recorded",
+                           bool(b) and b["w"] > 0 and b["h"] > 0
+                           and b["x0"] >= 0 and b["x1"] <= 1280.5
+                           and b["y0"] >= 0 and b["y1"] <= 800.5,
+                           {"bounds": b})
+        finally:
+            d.quit()
+
         # ---- Audit: 500 page, multi-select dropdowns, audit.updated refresh ----
         d, _ = self.start_fixture(fixture, "history", "ppy44-audit")
         try:
@@ -2335,6 +2418,15 @@ class Runner:
             self.check("ppy44.audit.page_size_500",
                        s0["audit"]["page"]["page_size"] == 500,
                        {"page_size": s0["audit"]["page"]["page_size"]})
+            cb0 = d.layout().get("control_bounds") or {}
+            time_b = cb0.get("audit-row-time-req_resume_01")
+            tool_b = cb0.get("audit-row-tool-req_resume_01")
+            self.check("ppy44.history.row_timestamp_single_line",
+                       bool(time_b) and time_b["h"] <= 20.0 and time_b["w"] >= 50.0,
+                       {"bounds": time_b})
+            self.check("ppy44.history.row_tool_column_adaptive",
+                       bool(tool_b) and tool_b["w"] >= 90.0 and tool_b["h"] <= 28.0,
+                       {"bounds": tool_b})
             self.check("ppy44.audit.no_pagination_controls",
                        "audit-next" not in (d.layout().get("control_bounds") or {})
                        and "audit-prev" not in (d.layout().get("control_bounds") or {}),
@@ -2485,13 +2577,18 @@ class Runner:
                                bool(first_bound) and bool(al)
                                and first_bound["y0"] >= al["y0"] + al["h"] - 0.5,
                                {"session_row": first_bound, "audit_list": al})
-                self.check(prefix + ".no_cropped_recorded_controls",
-                           all((not b) or (b["x1"] <= W + 0.5 and b["y1"] <= H + 0.5
-                                           and b["x0"] >= 0 and b["y0"] >= 0)
-                               for b in controls.values()),
-                           {"out_of_window": {k: b for k, b in controls.items()
-                                              if b["x1"] > W + 0.5 or b["y1"] > H + 0.5
-                                              or b["x0"] < 0 or b["y0"] < 0}})
+                out = {}
+                for k, b in controls.items():
+                    # Row time/tool cells live inside the scrolling request
+                    # list: they may be below the viewport (scrollable) but
+                    # must stay inside the window horizontally.
+                    scroll_child = k.startswith("audit-row-")
+                    x_bad = b["x1"] > W + 0.5 or b["x0"] < -0.5
+                    y_bad = (not scroll_child) and (b["y1"] > H + 0.5 or b["y0"] < -0.5)
+                    if x_bad or y_bad:
+                        out[k] = b
+                self.check(prefix + ".no_cropped_recorded_controls", not out,
+                           {"out_of_window": out})
             finally:
                 d.quit()
 
@@ -2562,6 +2659,7 @@ def main():
             runner.run_ppy44_features(fixture)
             if stress.is_file():
                 runner.run_responsive_layouts(fixture, stress)
+                runner.run_overview_responsive_layouts(fixture, stress)
             else:
                 runner.check("responsive.fixture_exists", False, {"path": str(stress)})
             runner.run_runtime_phase()

@@ -13,6 +13,8 @@ use crate::model::overview as ov;
 use crate::theme::Theme;
 
 fn in_card(
+    view: &AppView,
+    key: &str,
     label: &str,
     value: String,
     helper: String,
@@ -32,11 +34,51 @@ fn in_card(
         StatusTone::Danger => theme.danger,
         StatusTone::Neutral => theme.text_muted,
     };
-    div()
-        .flex_1()
-        .min_w(px(96.0))
+    let value_row = div()
+        .flex()
+        .flex_row()
+        .items_baseline()
+        .gap(px(4.0))
+        .flex_none()
+        .child(
+            div()
+                .text_size(px(24.0))
+                .font_weight(FontWeight::BOLD)
+                .text_color(rgb(value_color))
+                .child(value),
+        )
+        .child(
+            div()
+                .text_size(px(11.0))
+                .text_color(rgb(theme.text_muted))
+                .child(match label {
+                    "活动会话" => "个",
+                    "待审批" => "项",
+                    "今日调用" => "次",
+                    _ => "ms",
+                }),
+        );
+    let helper_el = view.record_control_in_wrapper(
+        format!("overview-metric-{key}-helper"),
+        div()
+            .flex_1()
+            .min_w(px(0.0))
+            .flex()
+            .flex_row()
+            .justify_end(),
+        div()
+            .min_w(px(0.0))
+            .text_size(px(10.5))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(rgb(helper_color))
+            .truncate()
+            .child(helper),
+    );
+    let card = div()
+        .w_full()
+        .min_w(px(0.0))
         .h(px(78.0))
-        .px(px(14.0))
+        .px(px(12.0))
         .py(px(10.0))
         .bg(rgb(hbg))
         .border_1()
@@ -47,6 +89,8 @@ fn in_card(
         .justify_between()
         .child(
             div()
+                .w_full()
+                .min_w(px(0.0))
                 .flex()
                 .flex_row()
                 .items_center()
@@ -55,6 +99,7 @@ fn in_card(
                     div()
                         .w(px(18.0))
                         .h(px(18.0))
+                        .flex_none()
                         .rounded(px(5.0))
                         .bg(rgb(if highlight { theme.warning_soft } else { theme.surface_alt }))
                         .text_color(rgb(hline))
@@ -69,47 +114,34 @@ fn in_card(
                             _ => "◷",
                         }),
                 )
-                .child(faint(label, theme)),
+                .child(
+                    faint(label, theme)
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .truncate(),
+                ),
         )
         .child(
             div()
+                .w_full()
+                .min_w(px(0.0))
                 .flex()
                 .flex_row()
                 .items_baseline()
                 .justify_between()
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_baseline()
-                        .gap(px(4.0))
-                        .child(
-                            div()
-                                .text_size(px(24.0))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(rgb(value_color))
-                                .child(value),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(11.0))
-                                .text_color(rgb(theme.text_muted))
-                                .child(match label {
-                                    "活动会话" => "个",
-                                    "待审批" => "项",
-                                    "今日调用" => "次",
-                                    _ => "ms",
-                                }),
-                        ),
-                )
-                .child(
-                    div()
-                        .text_size(px(10.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(helper_color))
-                        .child(helper),
-                ),
-        )
+                .gap(px(6.0))
+                .child(view.record_control_in_wrapper(
+                    format!("overview-metric-{key}-value"),
+                    div().flex_none(),
+                    value_row,
+                ))
+                .child(helper_el),
+        );
+    view.record_control_in_wrapper(
+        format!("overview-metric-{key}"),
+        div().flex_1().min_w(px(0.0)).flex().flex_col(),
+        card,
+    )
 }
 
 pub(crate) fn render(
@@ -343,62 +375,98 @@ pub(crate) fn render(
     } else {
         StatusTone::Neutral
     };
-    content = content.child(
+    let card_sessions = in_card(
+        view,
+        "sessions",
+        "活动会话",
+        format!("{}", metrics.active_sessions),
+        conn_helper,
+        conn_tone,
+        false,
+        theme,
+    );
+    let card_approvals = in_card(
+        view,
+        "approvals",
+        "待审批",
+        format!("{}", metrics.pending_approvals),
+        if metrics.pending_approvals > 0 {
+            "需要你处理".into()
+        } else {
+            "暂无待审批".into()
+        },
+        if metrics.pending_approvals > 0 {
+            StatusTone::Warning
+        } else {
+            StatusTone::Neutral
+        },
+        metrics.pending_approvals > 0,
+        theme,
+    );
+    let card_calls = in_card(
+        view,
+        "calls",
+        "今日调用",
+        format!("{}", metrics.today_calls),
+        success_helper,
+        if metrics.today_calls > 0 {
+            StatusTone::Success
+        } else {
+            StatusTone::Neutral
+        },
+        false,
+        theme,
+    );
+    let card_avg = in_card(
+        view,
+        "avg",
+        "平均耗时",
+        avg_value,
+        delta_helper,
+        if metrics.delta_pct.is_some() {
+            StatusTone::Success
+        } else {
+            StatusTone::Neutral
+        },
+        false,
+        theme,
+    );
+    let metric_cards = if narrow {
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(13.0))
+            .w_full()
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap(px(13.0))
+                    .w_full()
+                    .child(card_sessions)
+                    .child(card_approvals),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap(px(13.0))
+                    .w_full()
+                    .child(card_calls)
+                    .child(card_avg),
+            )
+    } else {
         div()
             .flex()
             .flex_row()
-            .flex_wrap()
             .gap(px(13.0))
             .w_full()
-            .child(in_card(
-                "活动会话",
-                format!("{}", metrics.active_sessions),
-                conn_helper,
-                conn_tone,
-                false,
-                theme,
-            ))
-            .child(in_card(
-                "待审批",
-                format!("{}", metrics.pending_approvals),
-                if metrics.pending_approvals > 0 {
-                    "需要你处理".into()
-                } else {
-                    "暂无待审批".into()
-                },
-                if metrics.pending_approvals > 0 {
-                    StatusTone::Warning
-                } else {
-                    StatusTone::Neutral
-                },
-                metrics.pending_approvals > 0,
-                theme,
-            ))
-            .child(in_card(
-                "今日调用",
-                format!("{}", metrics.today_calls),
-                success_helper,
-                if metrics.today_calls > 0 {
-                    StatusTone::Success
-                } else {
-                    StatusTone::Neutral
-                },
-                false,
-                theme,
-            ))
-            .child(in_card(
-                "平均耗时",
-                avg_value,
-                delta_helper,
-                if metrics.delta_pct.is_some() {
-                    StatusTone::Success
-                } else {
-                    StatusTone::Neutral
-                },
-                false,
-                theme,
-            )),
-    );
+            .child(card_sessions)
+            .child(card_approvals)
+            .child(card_calls)
+            .child(card_avg)
+    };
+    content = content.child(metric_cards);
 
     // ---- Main two-column area ----
     let mut left = div().flex_grow(1.9).min_w(px(0.0)).flex().flex_col().gap(px(15.0));
