@@ -346,6 +346,7 @@ pub(crate) fn render(
             .child(
                 div()
                     .w(px(300.0))
+                    .h_full()
                     .flex_none()
                     .min_w(px(260.0))
                     .min_h(px(0.0))
@@ -371,8 +372,8 @@ pub(crate) fn render(
                 div()
                     .w_full()
                     .flex_none()
+                    .h(px(220.0))
                     .min_h(px(142.0))
-                    .max_h(px(260.0))
                     .overflow_hidden()
                     .flex()
                     .flex_col()

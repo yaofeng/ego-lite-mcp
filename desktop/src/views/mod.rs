@@ -282,7 +282,7 @@ pub(crate) fn text_field(
         .on_key_down(cx.listener(move |view, event: &KeyDownEvent, _window, cx| {
             view.on_field_key(id, event, cx);
         }))
-        .min_w(px(160.0))
+        .min_w(px(120.0))
         .px(px(10.0))
         .py(px(7.0))
         .bg(rgb(theme.surface))

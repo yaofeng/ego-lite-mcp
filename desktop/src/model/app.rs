@@ -639,6 +639,12 @@ impl AppModel {
     }
 
     pub fn current_url(&self) -> String {
+        // Once settings are loaded they are authoritative, including an empty
+        // (pending) URL for wildcard / unset reverse_proxy — never fall back
+        // to a stale loopback URL from earlier status polls.
+        if self.settings.loaded {
+            return self.settings.effective_url();
+        }
         let settings_url = self.settings.effective_url();
         if !settings_url.is_empty() {
             return settings_url;
@@ -691,26 +697,28 @@ impl AppModel {
                 let tool = field("tool");
                 let method = field("mcp_method");
                 let status = field("result_status");
-                let label = if !tool.is_empty() {
-                    tool
-                } else if !method.is_empty() {
-                    method
-                } else {
-                    "请求"
-                };
-                let level = match status {
-                    "success" => NotificationLevel::Success,
-                    "error" | "denied" | "timeout" | "interrupted_unknown" => {
-                        NotificationLevel::Error
-                    }
-                    _ => NotificationLevel::Info,
-                };
-                let body = if status.is_empty() {
-                    format!("{label} 已完成")
-                } else {
-                    format!("{label} · {status}")
-                };
-                self.notify(level, "实时请求", body);
+                if method != "ipc" {
+                    let label = if !tool.is_empty() {
+                        tool
+                    } else if !method.is_empty() {
+                        method
+                    } else {
+                        "请求"
+                    };
+                    let level = match status {
+                        "success" => NotificationLevel::Success,
+                        "error" | "denied" | "timeout" | "interrupted_unknown" => {
+                            NotificationLevel::Error
+                        }
+                        _ => NotificationLevel::Info,
+                    };
+                    let body = if status.is_empty() {
+                        format!("{label} 已完成")
+                    } else {
+                        format!("{label} · {status}")
+                    };
+                    self.notify(level, "实时请求", body);
+                }
             }
         }
         accepted
@@ -742,6 +750,7 @@ impl AppModel {
     }
 
     pub fn note_sidecar_restart_failed(&mut self, reason: &str) {
+        self.notifications.resolve_sticky("服务");
         self.sidecar_line = "sidecar: 已停止（重新启动失败）".into();
         self.status_line = format!("重新启动 sidecar 失败：{reason}");
         self.last_error = Some(self.status_line.clone());
@@ -780,6 +789,7 @@ impl AppModel {
                 }
             }
             SidecarState::Stopped { reason } => {
+                self.notifications.resolve_sticky("服务");
                 let already_stopped = self.sidecar_line.contains("已停止");
                 self.sidecar_running = false;
                 self.initial_loaded = false;
@@ -1115,6 +1125,18 @@ impl AppModel {
             seq: 0,
             params: self.audit.refresh_query_params(),
             kind: RequestKind::AuditRefresh,
+        }
+    }
+
+    /// User-initiated manual refresh of the already-applied audit filter
+    /// (does not commit unsubmitted filter draft edits).
+    pub fn audit_manual_refresh_request(&self) -> RequestSpec {
+        RequestSpec {
+            method: "audit.query",
+            origin: RequestOrigin::User,
+            seq: 0,
+            params: self.audit.refresh_query_params(),
+            kind: RequestKind::AuditQuery,
         }
     }
 
@@ -2906,6 +2928,113 @@ mod tests {
         assert_eq!(refresh.params["limit"], 500);
         assert_eq!(refresh.origin, RequestOrigin::Background);
         assert!(reqs.iter().any(|s| s.kind == RequestKind::AuditStats));
+    }
+
+    #[test]
+    fn test_sticky_restart_resolves_on_failure_and_stop() {
+        let mut model = AppModel::default();
+        model.note_sidecar_restarting();
+        assert!(model
+            .notifications
+            .items
+            .iter()
+            .any(|n| n.sticky && n.source == "服务" && !n.dismissed));
+        model.note_sidecar_restart_failed("spawn failed");
+        assert!(
+            !model
+                .notifications
+                .items
+                .iter()
+                .any(|n| n.sticky && n.source == "服务" && !n.dismissed),
+            "restart failure must resolve the sticky toast"
+        );
+        assert_eq!(model.notifications.items[0].level, crate::notifications::NotificationLevel::Error);
+        assert!(model.notifications.items[0].body.contains("spawn failed"));
+
+        let mut stopped = AppModel::default();
+        stopped.sidecar_running = true;
+        stopped.note_sidecar_restarting();
+        stopped.apply_status_poll(
+            SidecarState::Stopped {
+                reason: "exit 1".into(),
+            },
+            Err(SidecarError::NotRunning),
+        );
+        assert!(
+            !stopped
+                .notifications
+                .items
+                .iter()
+                .any(|n| n.sticky && n.source == "服务" && !n.dismissed),
+            "sidecar stop during restart must resolve the sticky toast"
+        );
+        assert!(stopped
+            .notifications
+            .items
+            .iter()
+            .any(|n| n.level == crate::notifications::NotificationLevel::Error));
+    }
+
+    #[test]
+    fn test_pending_settings_url_does_not_fall_back_to_stale_status_url() {
+        let mut model = AppModel::default();
+        model.apply_result(
+            RequestKind::Status,
+            Ok(json!({"version": "0.1.0", "pid": 1, "url": "http://127.0.0.1:38471/mcp"})),
+        );
+        assert_eq!(model.current_url(), "http://127.0.0.1:38471/mcp");
+        model.apply_result(
+            RequestKind::SettingsGet,
+            Ok(json!({
+                "settings": {
+                    "listen_host": "0.0.0.0", "listen_port": 38471,
+                    "network_mode": "vpn", "external_url": ""
+                },
+                "url": "",
+                "local_url": "http://0.0.0.0:38471/mcp",
+                "listen_addr": "0.0.0.0:38471"
+            })),
+        );
+        assert_eq!(model.current_url(), "", "loaded settings with pending URL must win over stale status url");
+        assert_eq!(model.copy_connection_url(), None);
+        assert_eq!(
+            model.notifications.items[0].level,
+            crate::notifications::NotificationLevel::Warning
+        );
+        assert!(model.notifications.items[0].body.contains("未设置可复制的接入 URL"));
+    }
+
+    #[test]
+    fn test_ipc_audit_updated_refreshes_without_realtime_toast() {
+        let mut model = AppModel::default();
+        let ev = Event {
+            v: IPC_VERSION,
+            event: "audit.updated".into(),
+            seq: 1,
+            data: Some(json!({"id": "evt_1", "tool": "key.created", "mcp_method": "ipc", "result_status": "success"})),
+        };
+        assert!(model.push_event(&ev));
+        assert!(model.notifications.items.is_empty(), "IPC audit rows must not raise duplicate realtime toasts");
+        let specs = model.background_specs_for_event(&ev);
+        assert!(specs.iter().any(|s| s.kind == RequestKind::AuditRefresh));
+        assert!(specs.iter().any(|s| s.kind == RequestKind::OverviewRecent));
+    }
+
+    #[test]
+    fn test_manual_history_refresh_uses_applied_filter() {
+        let mut model = AppModel::default();
+        model.audit.filter_form.tool = "click".into();
+        let q = model.audit_query_request();
+        model.apply_response(
+            &q,
+            Ok(json!({"items": [{"id": "r1", "tool": "click", "result_status": "success"}], "total": 1})),
+        );
+        model.audit.filter_form.tool = "unsubmitted-draft".into();
+        let spec = model.audit_manual_refresh_request();
+        assert_eq!(spec.origin, RequestOrigin::User);
+        assert_eq!(spec.kind, RequestKind::AuditQuery);
+        assert_eq!(spec.params["tool"], "click");
+        assert_eq!(spec.params["limit"], 500);
     }
 
 }

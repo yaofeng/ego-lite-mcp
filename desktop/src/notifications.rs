@@ -264,6 +264,14 @@ impl NotificationCenter {
         if loaded.next_id <= max_seen {
             loaded.next_id = max_seen.saturating_add(1);
         }
+        // Sticky "in progress" items belong to the previous run; keep them in
+        // history without surfacing them as active toasts.
+        for item in &mut loaded.items {
+            if item.sticky {
+                item.sticky = false;
+                item.dismissed = true;
+            }
+        }
         loaded.revision = 0;
         loaded
     }
@@ -429,4 +437,19 @@ mod tests {
         let _ = fs::remove_file(&path);
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
+    #[test]
+    fn sticky_items_loaded_from_disk_are_history_only() {
+        let path = temp_path("sticky-reload");
+        let mut center = NotificationCenter::new();
+        center.push_sticky(NotificationLevel::Info, "服务", "sidecar 正在重新启动…", 1_000);
+        center.save(&path).expect("save");
+        let loaded = NotificationCenter::load(&path);
+        assert_eq!(loaded.items.len(), 1);
+        assert!(loaded.toasts(2_000).is_empty(), "restored sticky must not pop up");
+        assert!(loaded.items[0].dismissed);
+        assert!(!loaded.items[0].sticky);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
 }

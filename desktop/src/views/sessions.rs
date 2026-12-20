@@ -22,27 +22,25 @@ pub(crate) fn render(
     let sessions = &model.sessions;
     let now_unix = model.now_unix();
     let pad = if dense { px(12.0) } else { px(16.0) };
-    let mut content = card_bg(theme)
+    let header = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .flex_none()
+        .child(subheading("会话 / 审批", theme))
+        .child(faint(
+            format!(
+                "{} 会话 · {} 待处理",
+                sessions.sessions.len(),
+                sessions.pending_approvals().len()
+            ),
+            theme,
+        ));
+    let mut content = div()
         .flex()
         .flex_col()
-        .gap(px(if dense { 8.0 } else { 10.0 }))
-        .p(pad)
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .child(subheading("会话 / 审批", theme))
-                .child(faint(
-                    format!(
-                        "{} 会话 · {} 待处理",
-                        sessions.sessions.len(),
-                        sessions.pending_approvals().len()
-                    ),
-                    theme,
-                )),
-        );
+        .gap(px(if dense { 8.0 } else { 10.0 }));
     if let Some(err) = &sessions.error {
         content = content.child(error_box(err, theme));
     }
@@ -308,5 +306,24 @@ pub(crate) fn render(
             });
         content = content.child(view.track_row_bounds(&sess.id, row_card));
     }
-    content
+    let scroll_body = div()
+        .id("sessions-scroll")
+        .flex()
+        .flex_1()
+        .min_h(px(0.0))
+        .min_w(px(0.0))
+        .overflow_y_scroll()
+        .child(content)
+        .track_scroll(&view.sessions_scroll);
+    card_bg(theme)
+        .flex_1()
+        .min_h(px(0.0))
+        .min_w(px(0.0))
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .p(pad)
+        .overflow_hidden()
+        .child(header)
+        .child(scroll_body)
 }

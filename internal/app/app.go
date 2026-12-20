@@ -240,7 +240,10 @@ func accessURL(settings config.Settings) string {
 		return ""
 	default:
 		host := strings.TrimSpace(settings.ListenHost)
-		if host == "" || host == "0.0.0.0" || host == "::" {
+		if host == "" {
+			return ""
+		}
+		if ip := net.ParseIP(host); ip != nil && ip.IsUnspecified() {
 			return ""
 		}
 		return localServiceURL(settings)

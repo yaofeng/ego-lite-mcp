@@ -578,12 +578,19 @@ pub(crate) fn render(
             } else {
                 ("进行中", StatusTone::Neutral)
             };
-            let error_summary = if !row.error_code.is_empty() {
+            let is_failure = !row.error_code.trim().is_empty()
+                || matches!(
+                    row.result_status.as_str(),
+                    "error" | "denied" | "timeout" | "interrupted_unknown"
+                );
+            let error_summary = if !is_failure {
+                String::new()
+            } else if !row.error_code.trim().is_empty() {
                 row.error_code.clone()
-            } else if !row.result_summary.is_empty() {
+            } else if !row.result_summary.trim().is_empty() && row.result_summary.trim() != "{}" {
                 truncate_chars(&row.result_summary, 80)
             } else {
-                String::new()
+                "（无错误详情）".to_string()
             };
             let recent_id = row.id.clone();
             let mut item = div()

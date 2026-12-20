@@ -161,7 +161,12 @@ pub fn is_loopback_host(host: &str) -> bool {
 }
 
 pub fn is_wildcard_host(host: &str) -> bool {
-    matches!(host.trim(), "" | "0.0.0.0" | "::")
+    let host = host.trim();
+    matches!(host, "" | "0.0.0.0" | "::")
+        || host
+            .parse::<std::net::IpAddr>()
+            .map(|ip| ip.is_unspecified())
+            .unwrap_or(false)
 }
 
 /// Format host:port for URLs, bracketing IPv6 literals.
@@ -951,6 +956,11 @@ mod tests {
         );
         assert_eq!(
             generated_access_url("127.0.0.1", 38471, "reverse_proxy", ""),
+            ""
+        );
+        assert!(is_wildcard_host("0:0:0:0:0:0:0:0"));
+        assert_eq!(
+            generated_access_url("0:0:0:0:0:0:0:0", 38471, "vpn", ""),
             ""
         );
     }

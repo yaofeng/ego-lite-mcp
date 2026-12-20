@@ -19,6 +19,7 @@ import (
 
 	"github.com/yaofeng/ego-lite-mcp/internal/audit"
 	"github.com/yaofeng/ego-lite-mcp/internal/auth"
+	"github.com/yaofeng/ego-lite-mcp/internal/config"
 	"github.com/yaofeng/ego-lite-mcp/internal/ego"
 	"github.com/yaofeng/ego-lite-mcp/internal/ipc"
 	"github.com/yaofeng/ego-lite-mcp/internal/policy"
@@ -1006,5 +1007,20 @@ func TestAuditUpdatedEventEmittedOnFinalize(t *testing.T) {
 	ev := events[0]
 	if ev["id"] != begun.ID || ev["tool"] != "click" || ev["result_status"] != "success" || ev["session_id"] != "sess_1" {
 		t.Errorf("unexpected audit.updated payload: %v", ev)
+	}
+}
+
+func TestAccessURLTreatsUnspecifiedAddressesAsPending(t *testing.T) {
+	for _, host := range []string{"0.0.0.0", "::", "0:0:0:0:0:0:0:0"} {
+		s := config.Default(t.TempDir())
+		s.NetworkMode = "vpn"
+		s.ListenHost = host
+		s.ListenPort = 38471
+		if got := accessURL(s); got != "" {
+			t.Errorf("accessURL(%q) = %q, want empty", host, got)
+		}
+		if got := localServiceURL(s); !strings.Contains(got, "38471") {
+			t.Errorf("localServiceURL(%q) = %q", host, got)
+		}
 	}
 }

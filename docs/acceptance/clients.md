@@ -49,7 +49,7 @@ claude mcp add --scope user --transport http egolite https://localhost:<proxy_po
   --header "Authorization: Bearer <TOKEN>"
 ```
 
-- **CA 信任实测**：自签临时 CA 签发 `SAN=DNS:localhost, DNS:mcp.localhost, IP:127.0.0.1` 的服务器证书；sidecar `settings.update` 设 `network_mode=reverse_proxy`、`allowed_hosts=["localhost","mcp.localhost"]`、`allowed_origins` 含 `https://localhost:<port>` 与 `https://mcp.localhost:<port>`。
+- **CA 信任实测**：自签临时 CA 签发 `SAN=DNS:localhost, DNS:mcp.localhost, IP:127.0.0.1` 的服务器证书；sidecar `settings.update` 设 `network_mode=reverse_proxy`、`external_url=https://localhost:<proxy_port>/mcp`、`allowed_hosts=["localhost","mcp.localhost"]`、`allowed_origins` 含 `https://localhost:<port>` 与 `https://mcp.localhost:<port>`。
   - 不注入测试 CA：`claude mcp list` 失败，报 `UNABLE_TO_VERIFY_LEAF_SIGNATURE`（`Failed to connect`）。
   - 设置 **`NODE_EXTRA_CA_CERTS=<临时 CA 证书>`** 后：`claude mcp list` 显示 `Connected`，`claude mcp get egolite` 显示 HTTPS URL。
 - **完整流程通过**：`claude -p --output-format stream-json --verbose --mcp-config ... --strict-mcp-config --allowedTools <18 个核心工具>`：

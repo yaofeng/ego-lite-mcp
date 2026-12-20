@@ -132,6 +132,7 @@ pub(crate) struct AppView {
     prefs_path: PathBuf,
     pub(crate) workspace_scroll: ScrollHandle,
     pub(crate) audit_scroll: ScrollHandle,
+    pub(crate) sessions_scroll: ScrollHandle,
     pub(crate) notifications_open: bool,
     pub(crate) notification_filter: Option<NotificationLevel>,
     saved_notification_revision: u64,
@@ -189,6 +190,7 @@ impl AppView {
             prefs_path,
             workspace_scroll: ScrollHandle::new(),
             audit_scroll: ScrollHandle::new(),
+            sessions_scroll: ScrollHandle::new(),
             notifications_open: false,
             notification_filter: None,
             saved_notification_revision: 0,
@@ -485,7 +487,7 @@ impl AppView {
         }
     }
 
-    fn persist_notifications_if_needed(&mut self) {
+    pub(crate) fn persist_notifications_if_needed(&mut self) {
         let (revision, snapshot) = {
             let model = self.model.borrow();
             (model.notifications.revision, model.notifications.clone())
@@ -519,21 +521,25 @@ impl AppView {
 
     pub(crate) fn dismiss_notification(&mut self, cx: &mut Context<Self>, id: u64) {
         self.model.borrow_mut().notifications.dismiss(id);
+        self.persist_notifications_if_needed();
         cx.notify();
     }
 
     pub(crate) fn mark_notification_read(&mut self, cx: &mut Context<Self>, id: u64) {
         self.model.borrow_mut().notifications.mark_read(id);
+        self.persist_notifications_if_needed();
         cx.notify();
     }
 
     pub(crate) fn mark_all_notifications_read(&mut self, cx: &mut Context<Self>) {
         self.model.borrow_mut().notifications.mark_all_read();
+        self.persist_notifications_if_needed();
         cx.notify();
     }
 
     pub(crate) fn clear_notifications(&mut self, cx: &mut Context<Self>) {
         self.model.borrow_mut().notifications.clear();
+        self.persist_notifications_if_needed();
         cx.notify();
     }
 
@@ -672,6 +678,7 @@ impl AppView {
 
     fn fail_local(&mut self, cx: &mut Context<Self>, workspace: Workspace, message: String) {
         self.model.borrow_mut().record_local_failure(workspace, message);
+        self.persist_notifications_if_needed();
         cx.notify();
     }
 
@@ -687,6 +694,7 @@ impl AppView {
                 .await;
             let _ = this.update(cx, |view, cx| {
                 view.model.borrow_mut().apply_response(&spec, result);
+                view.persist_notifications_if_needed();
                 cx.notify();
             });
         })
@@ -751,6 +759,7 @@ impl AppView {
         if let Some(url) = url {
             cx.write_to_clipboard(ClipboardItem::new_string(url));
         }
+        self.persist_notifications_if_needed();
         cx.notify();
     }
 
@@ -819,6 +828,7 @@ impl AppView {
                 .borrow_mut()
                 .note_clipboard("已复制一次性 secret 并清除界面显示，请妥善保存。");
         }
+        self.persist_notifications_if_needed();
         cx.notify();
     }
 
@@ -880,8 +890,18 @@ impl AppView {
     }
 
     pub(crate) fn set_network_mode(&mut self, cx: &mut Context<Self>, mode: &str) {
-        self.model.borrow_mut().settings.apply_network_mode(mode);
-        cx.notify();
+        let changed = {
+            let mut m = self.model.borrow_mut();
+            if m.settings.form.network_mode == mode {
+                false
+            } else {
+                m.settings.apply_network_mode(mode);
+                true
+            }
+        };
+        if changed {
+            cx.notify();
+        }
     }
 
     pub(crate) fn set_listen_host(&mut self, cx: &mut Context<Self>, host: &str) {
@@ -895,6 +915,7 @@ impl AppView {
             self.model
                 .borrow_mut()
                 .notify(NotificationLevel::Info, "监听与权限", "已将 URL 建议加入白名单草稿");
+            self.persist_notifications_if_needed();
         }
         cx.notify();
     }
@@ -991,8 +1012,8 @@ impl AppView {
     /// plus stats and the sessions/approvals lists.
     pub(crate) fn history_refresh(&mut self, cx: &mut Context<Self>) {
         let specs = {
-            let mut m = self.model.borrow_mut();
-            let mut specs = vec![m.audit_query_request()];
+            let m = self.model.borrow();
+            let mut specs = vec![m.audit_manual_refresh_request()];
             specs.push(m.audit_stats_request().background());
             specs.push(AppModel::sessions_list_request().background());
             specs.push(AppModel::approvals_list_request().background());
@@ -1097,6 +1118,8 @@ impl AppView {
             m.audit.select(id);
         }
         self.reset_workspace_scroll();
+        self.audit_scroll.set_offset(point(px(0.0), px(0.0)));
+        self.sessions_scroll.set_offset(point(px(0.0), px(0.0)));
         cx.notify();
     }
 
@@ -1159,6 +1182,7 @@ impl AppView {
                         }
                     };
                     view.send_specs(cx, specs);
+                    view.persist_notifications_if_needed();
                     cx.notify();
                 });
             }
@@ -1168,6 +1192,7 @@ impl AppView {
 
     pub(crate) fn restart_sidecar(&mut self, cx: &mut Context<Self>) {
         self.model.borrow_mut().note_sidecar_restarting();
+        self.persist_notifications_if_needed();
         cx.notify();
         let slot = self.slot.clone();
         cx.spawn(async move |this, cx| {
@@ -1187,6 +1212,7 @@ impl AppView {
                     }
                     Err(err) => view.model.borrow_mut().note_sidecar_restart_failed(&err.to_string()),
                 }
+                view.persist_notifications_if_needed();
                 cx.notify();
             });
         })
@@ -1485,6 +1511,7 @@ pub(crate) fn wire_status_loop(
                     if let Some(specs) = specs {
                         view.send_specs(cx, specs);
                     }
+                    view.persist_notifications_if_needed();
                     cx.notify();
                 });
             });
@@ -1533,7 +1560,7 @@ fn show_window(cx: &mut App) {
     let opening = cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
-            window_min_size: Some(size(px(1100.0), px(720.0))),
+            window_min_size: Some(size(px(720.0), px(720.0))),
             titlebar: Some(titlebar),
             #[cfg(target_os = "macos")]
             app_owns_titlebar_drag: true,
@@ -1559,6 +1586,8 @@ fn begin_quit(cx: &mut App) {
         return;
     }
     cx.global_mut::<QuitState>().quitting = true;
+    let view = cx.global::<AppState>().view.clone();
+    let _ = view.update(cx, |view, _| view.persist_notifications_if_needed());
     let slot = cx.global::<AppState>().sidecar.clone();
     let (done_tx, done_rx) = async_channel::bounded::<()>(1);
     std::thread::spawn(move || {
