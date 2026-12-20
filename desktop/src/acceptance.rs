@@ -174,12 +174,12 @@ fn model_json(m: &AppModel) -> Value {
             "filter_form": {
                 "tool": m.audit.filter_form.tool, "key_id": m.audit.filter_form.key_id,
                 "session_id": m.audit.filter_form.session_id,
-                "status": m.audit.filter_form.status, "decision": m.audit.filter_form.decision,
+                "statuses": m.audit.filter_form.statuses, "decisions": m.audit.filter_form.decisions,
             },
             "filter": {
                 "tool": m.audit.filter.tool, "key_id": m.audit.filter.key_id,
                 "session_id": m.audit.filter.session_id,
-                "status": m.audit.filter.status, "decision": m.audit.filter.decision,
+                "statuses": m.audit.filter.statuses, "decisions": m.audit.filter.decisions,
             },
             "page": {
                 "items": audit_items,
@@ -209,6 +209,8 @@ fn model_json(m: &AppModel) -> Value {
             })),
             "last_result": m.audit.last_result,
             "error": m.audit.error,
+            "new_ids": m.audit.new_ids,
+            "last_refreshed_ms": m.audit.last_refreshed_ms,
         },
         "sessions": {
             "sessions": sessions,

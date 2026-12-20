@@ -154,6 +154,7 @@ pub enum RequestKind {
     AuditQuery,
     AuditNextPage,
     AuditPrevPage,
+    AuditRefresh,
     AuditStats,
     Screenshot { id: String },
     SessionsList,
@@ -188,6 +189,7 @@ impl RequestKind {
             RequestKind::AuditQuery => "AuditQuery",
             RequestKind::AuditNextPage => "AuditNextPage",
             RequestKind::AuditPrevPage => "AuditPrevPage",
+            RequestKind::AuditRefresh => "AuditRefresh",
             RequestKind::AuditStats => "AuditStats",
             RequestKind::Screenshot { .. } => "Screenshot",
             RequestKind::SessionsList => "SessionsList",
@@ -612,6 +614,7 @@ impl AppModel {
             RequestKind::AuditQuery
             | RequestKind::AuditNextPage
             | RequestKind::AuditPrevPage
+            | RequestKind::AuditRefresh
             | RequestKind::AuditStats
             | RequestKind::Screenshot { .. } => "活动历史",
             RequestKind::SessionsList
@@ -937,11 +940,16 @@ impl AppModel {
     /// Called from the 1.5s status loop; every 4th poll returns background
     /// overview queries (~6s cadence).
     pub fn overview_poll_requests(&mut self, now_ms: i64) -> Vec<RequestSpec> {
+        let mut out = Vec::new();
         if self.status_poll_count > 0 && self.status_poll_count % 4 == 0 {
-            Self::overview_refresh_requests(now_ms)
-        } else {
-            Vec::new()
+            out.extend(Self::overview_refresh_requests(now_ms));
         }
+        // Low-frequency fallback refresh for live audit/history state (~12s).
+        if self.status_poll_count > 0 && self.status_poll_count % 8 == 0 {
+            out.push(self.audit_refresh_request());
+            out.push(self.audit_stats_request().background());
+        }
+        out
     }
 
     pub fn status_request() -> RequestSpec {
@@ -1096,6 +1104,18 @@ impl AppModel {
             params: self.audit.prepare_prev()?,
             kind: RequestKind::AuditPrevPage,
         })
+    }
+
+    /// Background refresh of the already-applied audit filter (never the
+    /// unsubmitted filter draft), preserving filters and selected rows.
+    pub fn audit_refresh_request(&self) -> RequestSpec {
+        RequestSpec {
+            method: "audit.query",
+            origin: RequestOrigin::Background,
+            seq: 0,
+            params: self.audit.refresh_query_params(),
+            kind: RequestKind::AuditRefresh,
+        }
     }
 
     pub fn audit_stats_request(&self) -> RequestSpec {
@@ -1273,10 +1293,17 @@ impl AppModel {
         } else if event.event == "settings.updated" || event.event == "service.updated" {
             specs.push(Self::status_request().background());
             specs.push(Self::settings_get_request().background());
+        } else if event.event == "audit.updated" {
+            specs.push(Self::audit_refresh_request(self));
+            specs.push(Self::audit_stats_request(self).background());
         }
         if matches!(
             event.event.as_str(),
-            "session.updated" | "keys.updated" | "service.updated" | "settings.updated"
+            "session.updated"
+                | "keys.updated"
+                | "service.updated"
+                | "settings.updated"
+                | "audit.updated"
         ) || event.event.starts_with("approval.")
         {
             specs.extend(Self::overview_refresh_requests(now_ms));
@@ -1451,6 +1478,7 @@ impl AppModel {
             RequestKind::AuditQuery
             | RequestKind::AuditNextPage
             | RequestKind::AuditPrevPage
+            | RequestKind::AuditRefresh
             | RequestKind::AuditStats
             | RequestKind::Screenshot { .. } => self.audit.set_error(message),
             RequestKind::SessionsList
@@ -1588,6 +1616,8 @@ impl AppModel {
             }
             RequestKind::AuditQuery => {
                 self.audit.apply_page_result(value, PageApplyMode::First)?;
+                let now = self.now_unix_ms();
+                self.audit.mark_refreshed(now);
                 Ok(self.audit.last_result.clone())
             }
             RequestKind::AuditNextPage => {
@@ -1597,6 +1627,12 @@ impl AppModel {
             RequestKind::AuditPrevPage => {
                 self.audit.apply_page_result(value, PageApplyMode::Prev)?;
                 Ok(self.audit.last_result.clone())
+            }
+            RequestKind::AuditRefresh => {
+                self.audit.apply_page_result(value, PageApplyMode::Refresh)?;
+                let now = self.now_unix_ms();
+                self.audit.mark_refreshed(now);
+                Ok(None)
             }
             RequestKind::AuditStats => {
                 self.audit.apply_stats_result(value)?;
@@ -1702,7 +1738,8 @@ impl AppModel {
             RequestKind::SettingsGet | RequestKind::SettingsUpdate => vec!["settings"],
             RequestKind::AuditQuery
             | RequestKind::AuditNextPage
-            | RequestKind::AuditPrevPage => vec!["audit_page"],
+            | RequestKind::AuditPrevPage
+            | RequestKind::AuditRefresh => vec!["audit_page"],
             RequestKind::AuditStats => vec!["audit_stats"],
             RequestKind::Screenshot { .. } => vec!["screenshot"],
             RequestKind::SessionsList | RequestKind::SessionCancel { .. } => {
@@ -1803,6 +1840,7 @@ impl AppModel {
                 let total = value.get("total").and_then(Value::as_u64).unwrap_or(items as u64);
                 Some(format!("已加载活动历史：{items} 条（总计 {total}）"))
             }
+            RequestKind::AuditRefresh => None,
             RequestKind::AuditStats => {
                 let stats = super::audit::AuditStats::from_value(value).ok()?;
                 Some(format!(
@@ -2797,6 +2835,77 @@ mod tests {
             .filter(|n| n.sticky && n.source == "服务" && !n.dismissed)
             .count();
         assert_eq!(sticky_left, 0);
+    }
+
+    #[test]
+    fn test_audit_updated_event_refreshes_applied_filter_and_overview() {
+        let mut model = AppModel::default();
+        model.audit.filter_form.tool = "click".into();
+        model.audit.filter_form.statuses = vec!["success".into()];
+        let q = model.audit_query_request();
+        model.apply_response(
+            &q,
+            Ok(json!({"items": [{"id": "r1", "tool": "click", "result_status": "success", "ts": 10}], "total": 1})),
+        );
+        model.audit.select("r1");
+        let feedback_before = model.last_action.clone();
+        let notifications_before = model.notifications.items.len();
+        // Draft edits not yet queried must not affect the background refresh.
+        model.audit.filter_form.tool = "unsent-draft".into();
+        let ev = Event {
+            v: IPC_VERSION,
+            event: "audit.updated".into(),
+            seq: 1,
+            data: Some(json!({"id": "r2", "tool": "click", "result_status": "success"})),
+        };
+        let specs = model.background_specs_for_event(&ev);
+        let refresh = specs
+            .iter()
+            .find(|s| s.kind == RequestKind::AuditRefresh)
+            .expect("background audit refresh");
+        assert_eq!(refresh.origin, RequestOrigin::Background);
+        assert_eq!(refresh.method, "audit.query");
+        assert_eq!(refresh.params["tool"], "click");
+        assert_eq!(refresh.params["statuses"], json!(["success"]));
+        assert_eq!(refresh.params["limit"], 500);
+        assert!(specs.iter().any(|s| s.kind == RequestKind::AuditStats && s.origin == RequestOrigin::Background));
+        assert!(specs.iter().any(|s| s.kind == RequestKind::OverviewRecent));
+        assert!(specs.iter().all(|s| s.origin == RequestOrigin::Background));
+
+        let refresh_spec = model.issue_request(refresh.clone());
+        model.apply_response(
+            &refresh_spec,
+            Ok(json!({"items": [{"id": "r2", "tool": "click", "result_status": "success", "ts": 11}, {"id": "r1", "tool": "click", "result_status": "success", "ts": 10}], "total": 2})),
+        );
+        assert_eq!(model.audit.page.items.len(), 2);
+        assert_eq!(model.audit.new_ids, vec!["r2".to_string()]);
+        assert_eq!(model.audit.selected_id.as_deref(), Some("r1"));
+        // Background refresh must not change user feedback or raise notifications.
+        assert_eq!(model.last_action, feedback_before);
+        assert_eq!(model.notifications.items.len(), notifications_before);
+        assert_eq!(model.audit.filter_form.tool, "unsent-draft");
+    }
+
+    #[test]
+    fn test_audit_fallback_poll_every_8th_poll() {
+        let mut model = AppModel::default();
+        model.workspace = Workspace::History;
+        let status = json!({"version": "0.1.0", "pid": 1, "url": "http://127.0.0.1:38471/mcp"});
+        let now = 1_797_606_000_000i64;
+        let mut found = None;
+        for i in 0..8 {
+            model.apply_status_poll(SidecarState::Running, Ok(status.clone()));
+            let reqs = model.overview_poll_requests(now);
+            if reqs.iter().any(|s| s.kind == RequestKind::AuditRefresh) {
+                found = Some((i + 1, reqs));
+            }
+        }
+        let (poll, reqs) = found.expect("audit fallback at 8th poll");
+        assert_eq!(poll, 8);
+        let refresh = reqs.iter().find(|s| s.kind == RequestKind::AuditRefresh).unwrap();
+        assert_eq!(refresh.params["limit"], 500);
+        assert_eq!(refresh.origin, RequestOrigin::Background);
+        assert!(reqs.iter().any(|s| s.kind == RequestKind::AuditStats));
     }
 
 }

@@ -1,9 +1,10 @@
 //! Activity history / audit state model (Task 17).
 //!
 //! The filter JSON matches the Go `store.AuditFilter` fields used by the
-//! real sidecar (`key_id`, `tool`, `status`, `decision`, `session_id`,
-//! `from_ms`, `to_ms`, `limit`, `cursor`). Pagination keeps the cursor stack
-//! returned by the sidecar so prev/next requests replay the same cursors.
+//! real sidecar (`key_id`, `tool`, `statuses`, `decisions`, `session_id`,
+//! `from_ms`, `to_ms`, `limit`, `cursor`). The desktop queries up to 500
+//! records in one page; cursor pagination helpers are retained for backend
+//! compatibility/tests.
 
 use std::path::PathBuf;
 
@@ -65,6 +66,9 @@ impl AuditRecord {
     }
 }
 
+pub const AUDIT_STATUS_VALUES: [&str; 4] = ["success", "error", "denied", "timeout"];
+pub const AUDIT_DECISION_VALUES: [&str; 2] = ["allow", "deny"];
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct AuditFilter {
     #[serde(default)]
@@ -72,9 +76,9 @@ pub struct AuditFilter {
     #[serde(default)]
     pub tool: String,
     #[serde(default)]
-    pub status: String,
+    pub statuses: Vec<String>,
     #[serde(default)]
-    pub decision: String,
+    pub decisions: Vec<String>,
     #[serde(default)]
     pub session_id: String,
     #[serde(default)]
@@ -87,8 +91,8 @@ impl AuditFilter {
     pub fn is_empty(&self) -> bool {
         self.key_id.trim().is_empty()
             && self.tool.trim().is_empty()
-            && self.status.trim().is_empty()
-            && self.decision.trim().is_empty()
+            && self.statuses.is_empty()
+            && self.decisions.is_empty()
             && self.session_id.trim().is_empty()
             && self.from_ms == 0
             && self.to_ms == 0
@@ -101,11 +105,11 @@ impl AuditFilter {
         if !self.tool.trim().is_empty() {
             map.insert("tool".into(), json!(self.tool.trim()));
         }
-        if !self.status.trim().is_empty() {
-            map.insert("status".into(), json!(self.status.trim()));
+        if !self.statuses.is_empty() {
+            map.insert("statuses".into(), json!(self.statuses));
         }
-        if !self.decision.trim().is_empty() {
-            map.insert("decision".into(), json!(self.decision.trim()));
+        if !self.decisions.is_empty() {
+            map.insert("decisions".into(), json!(self.decisions));
         }
         if !self.session_id.trim().is_empty() {
             map.insert("session_id".into(), json!(self.session_id.trim()));
@@ -125,8 +129,8 @@ pub struct AuditFilterForm {
     pub tool: String,
     pub key_id: String,
     pub session_id: String,
-    pub status: String,
-    pub decision: String,
+    pub statuses: Vec<String>,
+    pub decisions: Vec<String>,
 }
 
 impl AuditFilterForm {
@@ -134,12 +138,78 @@ impl AuditFilterForm {
         AuditFilter {
             key_id: self.key_id.trim().to_string(),
             tool: self.tool.trim().to_string(),
-            status: self.status.trim().to_string(),
-            decision: self.decision.trim().to_string(),
+            statuses: self.statuses.clone(),
+            decisions: self.decisions.clone(),
             session_id: self.session_id.trim().to_string(),
             from_ms: 0,
             to_ms: 0,
         }
+    }
+
+    fn ordered_after_toggle(current: &[String], value: &str, order: &[&str]) -> Vec<String> {
+        if !order.contains(&value) {
+            return current.to_vec();
+        }
+        let mut next: Vec<String> = current
+            .iter()
+            .filter(|v| v.as_str() != value)
+            .cloned()
+            .collect();
+        if next.len() == current.len() {
+            next.push(value.to_string());
+        }
+        next.sort_by_key(|v| order.iter().position(|o| *o == v).unwrap_or(usize::MAX));
+        next
+    }
+
+    /// Toggle one status option; returns true when the selection changed.
+    pub fn toggle_status(&mut self, value: &str) -> bool {
+        let next = Self::ordered_after_toggle(&self.statuses, value, &AUDIT_STATUS_VALUES);
+        let changed = next != self.statuses;
+        self.statuses = next;
+        changed
+    }
+
+    /// Toggle one decision option; returns true when the selection changed.
+    pub fn toggle_decision(&mut self, value: &str) -> bool {
+        let next = Self::ordered_after_toggle(&self.decisions, value, &AUDIT_DECISION_VALUES);
+        let changed = next != self.decisions;
+        self.decisions = next;
+        changed
+    }
+
+    pub fn clear(&mut self) {
+        self.tool.clear();
+        self.key_id.clear();
+        self.session_id.clear();
+        self.statuses.clear();
+        self.decisions.clear();
+    }
+
+    pub fn status_label(&self) -> String {
+        if self.statuses.is_empty() {
+            "全部状态".to_string()
+        } else {
+            format!("状态 · {}", self.statuses.len())
+        }
+    }
+
+    pub fn decision_label(&self) -> String {
+        if self.decisions.is_empty() {
+            "全部".to_string()
+        } else {
+            format!("决策 · {}", self.decisions.len())
+        }
+    }
+}
+
+pub fn audit_status_label(value: &str) -> &'static str {
+    match value {
+        "success" => "成功",
+        "error" => "错误",
+        "denied" => "拒绝",
+        "timeout" => "超时",
+        _ => "未知",
     }
 }
 
@@ -225,6 +295,9 @@ pub enum PageApplyMode {
     First,
     Next,
     Prev,
+    /// Background refresh of the applied filter; marks newly arrived ids for
+    /// the temporary top-of-list highlight and preserves selection.
+    Refresh,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -251,6 +324,11 @@ pub struct AuditState {
     pub screenshot: Option<ScreenshotPreview>,
     pub last_result: Option<String>,
     pub error: Option<String>,
+    /// Ids that arrived with the latest refresh (briefly highlighted in UI).
+    pub new_ids: Vec<String>,
+    pub new_ids_at_ms: i64,
+    /// Wall-clock time of the latest successful query/refresh.
+    pub last_refreshed_ms: i64,
 }
 
 impl Default for AuditState {
@@ -259,12 +337,15 @@ impl Default for AuditState {
             filter: AuditFilter::default(),
             filter_form: AuditFilterForm::default(),
             page: AuditPageState::default(),
-            page_size: 20,
+            page_size: 500,
             stats: None,
             selected_id: None,
             screenshot: None,
             last_result: None,
             error: None,
+            new_ids: Vec::new(),
+            new_ids_at_ms: 0,
+            last_refreshed_ms: 0,
         }
     }
 }
@@ -299,7 +380,36 @@ impl AuditState {
         self.filter = self.filter_form.to_filter();
         self.page = AuditPageState::default();
         self.error = None;
+        self.new_ids.clear();
+        self.new_ids_at_ms = 0;
         self.query_params(&self.filter, None, self.page_size)
+    }
+
+    /// Params for a background refresh of the already-applied filter (never
+    /// the unsubmitted form draft).
+    pub fn refresh_query_params(&self) -> Value {
+        self.query_params(&self.filter, None, self.page_size)
+    }
+
+    pub fn mark_refreshed(&mut self, now_ms: i64) {
+        self.last_refreshed_ms = now_ms;
+        if !self.new_ids.is_empty() {
+            self.new_ids_at_ms = now_ms;
+        }
+    }
+
+    /// Ids that should currently be highlighted (new arrivals for ~8s).
+    pub fn fresh_ids(&self, now_ms: i64) -> Vec<String> {
+        if self.new_ids.is_empty() {
+            return Vec::new();
+        }
+        if self.new_ids_at_ms == 0
+            || now_ms.saturating_sub(self.new_ids_at_ms) <= 8_000
+        {
+            self.new_ids.clone()
+        } else {
+            Vec::new()
+        }
     }
 
     pub fn prepare_next(&mut self) -> Result<Value, String> {
@@ -345,8 +455,32 @@ impl AuditState {
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
             .map(|s| s.to_string());
+        let previous_ids: std::collections::BTreeSet<String> = self
+            .page
+            .items
+            .iter()
+            .map(|row| row.id.clone())
+            .collect();
+        let had_loaded = self.page.has_loaded;
+        let mut added = Vec::new();
+        if matches!(mode, PageApplyMode::Refresh)
+            || (mode == PageApplyMode::First && had_loaded)
+        {
+            for item in &items {
+                if !previous_ids.contains(&item.id) {
+                    added.push(item.id.clone());
+                }
+            }
+        }
+        self.new_ids = added;
+        self.new_ids_at_ms = 0;
         match mode {
             PageApplyMode::First => {
+                self.page.prev_cursors.clear();
+                self.page.current_cursor = None;
+                self.page.pending_cursor = None;
+            }
+            PageApplyMode::Refresh => {
                 self.page.prev_cursors.clear();
                 self.page.current_cursor = None;
                 self.page.pending_cursor = None;
@@ -471,8 +605,8 @@ mod tests {
         audit.page_size = 2;
         audit.filter_form.tool = "click".into();
         audit.filter_form.key_id = "k1".into();
-        audit.filter_form.status = "success".into();
-        audit.filter_form.decision = "allow".into();
+        audit.filter_form.statuses = vec!["success".into()];
+        audit.filter_form.decisions = vec!["allow".into()];
         audit.filter_form.session_id = "sess_1".into();
 
         // First page request params use the exact snake_case AuditFilter keys
@@ -481,8 +615,8 @@ mod tests {
         assert_eq!(
             first_params,
             json!({
-                "tool": "click", "key_id": "k1", "status": "success",
-                "decision": "allow", "session_id": "sess_1", "limit": 2
+                "tool": "click", "key_id": "k1", "statuses": ["success"],
+                "decisions": ["allow"], "session_id": "sess_1", "limit": 2
             })
         );
         audit
@@ -592,4 +726,93 @@ mod tests {
         assert_eq!(std::fs::read(&preview.path).unwrap(), png);
         let _ = std::fs::remove_file(&preview.path);
     }
+    #[test]
+    fn filter_form_multi_select_toggle_labels_and_clear() {
+        let mut form = AuditFilterForm::default();
+        assert_eq!(form.status_label(), "全部状态");
+        assert_eq!(form.decision_label(), "全部");
+        assert!(form.toggle_status("error"));
+        assert!(form.toggle_status("success"));
+        assert_eq!(form.statuses, vec!["success".to_string(), "error".to_string()]);
+        assert_eq!(form.status_label(), "状态 · 2");
+        assert!(form.toggle_status("success"));
+        assert_eq!(form.statuses, vec!["error".to_string()]);
+        assert_eq!(form.status_label(), "状态 · 1");
+        assert!(form.toggle_decision("deny"));
+        assert!(form.toggle_decision("allow"));
+        assert_eq!(form.decisions, vec!["allow".to_string(), "deny".to_string()]);
+        assert_eq!(form.decision_label(), "决策 · 2");
+        assert!(!form.toggle_status("bogus"));
+        assert!(!form.toggle_decision("bogus"));
+        form.tool = "click".into();
+        form.key_id = "k1".into();
+        form.session_id = "s1".into();
+        let filter = form.to_filter();
+        assert_eq!(filter.statuses, vec!["error".to_string()]);
+        assert_eq!(filter.decisions, vec!["allow".to_string(), "deny".to_string()]);
+        let mut map = Map::new();
+        filter.insert_params(&mut map);
+        assert_eq!(map.get("statuses"), Some(&json!(["error"])));
+        assert_eq!(map.get("decisions"), Some(&json!(["allow", "deny"])));
+        form.clear();
+        assert!(form.statuses.is_empty() && form.decisions.is_empty());
+        assert!(form.tool.is_empty() && form.key_id.is_empty() && form.session_id.is_empty());
+        assert_eq!(form.status_label(), "全部状态");
+        assert_eq!(form.decision_label(), "全部");
+    }
+
+    #[test]
+    fn default_page_size_is_500_and_begin_query_uses_applied_filter() {
+        let mut audit = AuditState::new();
+        assert_eq!(audit.page_size, 500);
+        audit.filter_form.tool = "navigate".into();
+        audit.filter_form.statuses = vec!["success".into(), "error".into()];
+        let params = audit.begin_query();
+        assert_eq!(params["limit"], 500);
+        assert!(params.get("cursor").is_none());
+        assert_eq!(params["tool"], "navigate");
+        assert_eq!(params["statuses"], json!(["success", "error"]));
+    }
+
+    #[test]
+    fn refresh_mode_marks_new_ids_and_preserves_selection_and_filter() {
+        let mut audit = AuditState::new();
+        audit.filter_form.tool = "click".into();
+        audit.filter_form.statuses = vec!["success".into()];
+        let first = audit.begin_query();
+        assert_eq!(first["limit"], 500);
+        audit
+            .apply_page_result(
+                &json!({"items": [row("r2", "click", "success", "allow", 20), row("r1", "click", "success", "allow", 10)], "total": 2}),
+                PageApplyMode::First,
+            )
+            .expect("first");
+        audit.select("r1");
+        // Editing the draft filter must not leak into background refreshes.
+        audit.filter_form.tool = "draft-tool".into();
+        let refresh = audit.refresh_query_params();
+        assert_eq!(refresh["tool"], "click");
+        assert_eq!(refresh["statuses"], json!(["success"]));
+        assert_eq!(refresh["limit"], 500);
+
+        audit
+            .apply_page_result(
+                &json!({"items": [row("r3", "click", "success", "allow", 5), row("r2", "click", "success", "allow", 20), row("r1", "click", "success", "allow", 10)], "total": 3}),
+                PageApplyMode::Refresh,
+            )
+            .expect("refresh");
+        assert_eq!(audit.page.items.len(), 3);
+        assert_eq!(audit.filter.tool, "click");
+        assert_eq!(audit.selected_id.as_deref(), Some("r1"));
+        assert_eq!(audit.new_ids, vec!["r3".to_string()]);
+        assert_eq!(audit.fresh_ids(0), vec!["r3".to_string()]);
+        audit.mark_refreshed(10_000);
+        assert_eq!(audit.last_refreshed_ms, 10_000);
+        assert_eq!(audit.fresh_ids(12_000), vec!["r3".to_string()]);
+        assert!(audit.fresh_ids(20_000).is_empty());
+        // A new user query clears the fresh highlight.
+        let _ = audit.begin_query();
+        assert!(audit.new_ids.is_empty());
+    }
+
 }

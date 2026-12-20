@@ -177,6 +177,7 @@ impl UiFixture {
         let _ = model.sessions.apply_sessions_list(&self.sessions);
         let _ = model.sessions.apply_approvals_list(&self.approvals);
         let _ = model.audit.apply_page_result(&self.audit_page, super::audit::PageApplyMode::First);
+        model.audit.mark_refreshed(self.now_unix.saturating_mul(1000));
         let _ = model.audit.apply_stats_result(&self.audit_stats);
         let _ = model.settings.apply_get_result(&self.settings);
         let _ = model.overview.apply_today_stats(&self.today_stats);
@@ -248,10 +249,18 @@ impl UiFixture {
             model.audit.filter_form.session_id = v.clone();
         }
         if let Some(v) = &d.audit_status {
-            model.audit.filter_form.status = v.clone();
+            model.audit.filter_form.statuses = v
+                .split(',')
+                .map(|part| part.trim().to_string())
+                .filter(|part| !part.is_empty())
+                .collect();
         }
         if let Some(v) = &d.audit_decision {
-            model.audit.filter_form.decision = v.clone();
+            model.audit.filter_form.decisions = v
+                .split(',')
+                .map(|part| part.trim().to_string())
+                .filter(|part| !part.is_empty())
+                .collect();
         }
         if let Some(id) = &d.audit_selected_id {
             model.audit.select(id);
