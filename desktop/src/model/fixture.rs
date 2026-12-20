@@ -29,6 +29,7 @@ pub struct FixtureDrafts {
     pub settings_network_mode: Option<String>,
     pub settings_listen_host: Option<String>,
     pub settings_listen_port: Option<String>,
+    pub settings_external_url: Option<String>,
     pub settings_retention: Option<String>,
     pub settings_upload_roots: Option<String>,
     pub settings_download_root: Option<String>,
@@ -132,6 +133,7 @@ pub fn parse_text_field(key: &str) -> Option<TextFieldId> {
         "key-edit-domains" => TextFieldId::KeyEditDomains,
         "settings-host" => TextFieldId::SettingsHost,
         "settings-port" => TextFieldId::SettingsPort,
+        "settings-external-url" => TextFieldId::SettingsExternalUrl,
         "settings-retention" => TextFieldId::SettingsRetention,
         "settings-upload-roots" => TextFieldId::SettingsUploadRoots,
         "settings-download-root" => TextFieldId::SettingsDownloadRoot,
@@ -220,6 +222,9 @@ impl UiFixture {
         }
         if let Some(v) = &d.settings_listen_port {
             model.settings.form.listen_port = v.clone();
+        }
+        if let Some(v) = &d.settings_external_url {
+            model.settings.form.external_url = v.clone();
         }
         if let Some(v) = &d.settings_retention {
             model.settings.form.retention_days = v.clone();

@@ -31,6 +31,6 @@ pub use sessions::{
     SessionsState, WAITING_DETAIL_NOTICE, WAITING_HIGHLIGHT_LABEL, parse_rfc3339_utc,
 };
 pub use settings::{
-    NETWORK_MODES, NetworkRisk, RiskLevel, Settings, SettingsForm, SettingsState,
-    network_mode_risk,
+    FieldChange, NETWORK_MODES, NetworkModeSummary, NetworkRisk, RiskLevel, Settings,
+    SettingsForm, SettingsState, UrlPreview, network_mode_risk, network_mode_summary,
 };

@@ -50,7 +50,7 @@ const SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
 
 pub(crate) type SharedAppModel = Rc<RefCell<AppModel>>;
 
-const TEXT_FIELDS: [TextFieldId; 18] = [
+const TEXT_FIELDS: [TextFieldId; 19] = [
     TextFieldId::KeyName,
     TextFieldId::KeyProfile,
     TextFieldId::KeyDomains,
@@ -58,6 +58,7 @@ const TEXT_FIELDS: [TextFieldId; 18] = [
     TextFieldId::KeyEditDomains,
     TextFieldId::SettingsHost,
     TextFieldId::SettingsPort,
+    TextFieldId::SettingsExternalUrl,
     TextFieldId::SettingsRetention,
     TextFieldId::SettingsUploadRoots,
     TextFieldId::SettingsDownloadRoot,

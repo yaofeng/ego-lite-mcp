@@ -72,12 +72,218 @@ pub fn network_mode_risk(mode: &str) -> NetworkRisk {
     }
 }
 
+/// One field changed by a network-mode switch, shown in the settings panel
+/// change summary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FieldChange {
+    pub field: &'static str,
+    pub before: String,
+    pub after: String,
+}
+
+/// Live URL/preview derived from the current settings draft.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct UrlPreview {
+    pub local_url: String,
+    pub access_url: String,
+    pub pending: bool,
+    pub host_suggestion: Option<String>,
+    pub origin_suggestion: Option<String>,
+}
+
+/// Constraint summary shown on each network mode card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NetworkModeSummary {
+    pub mode: &'static str,
+    pub title: &'static str,
+    pub allowed_addresses: &'static str,
+    pub transport: &'static str,
+    pub url_source: &'static str,
+    pub host_role: &'static str,
+    pub origin_role: &'static str,
+}
+
+pub fn network_mode_summary(mode: &str) -> NetworkModeSummary {
+    match mode {
+        "loopback" => NetworkModeSummary {
+            mode: "loopback",
+            title: "仅本机回环",
+            allowed_addresses: "仅 127.0.0.1 / ::1 回环地址",
+            transport: "HTTP（仅本机）",
+            url_source: "由监听地址生成 http://127.0.0.1:端口/mcp",
+            host_role: "只校验 HTTP Host；回环同端口已内置放行",
+            origin_role: "浏览器式请求需匹配 allowed_origins（预置本机 Origin）",
+        },
+        "reverse_proxy" => NetworkModeSummary {
+            mode: "reverse_proxy",
+            title: "HTTPS 反向代理",
+            allowed_addresses: "必须是回环地址（如 127.0.0.1）",
+            transport: "sidecar 到代理为 HTTP，代理对外为 HTTPS",
+            url_source: "必须填写持久化的外部 HTTPS 接入 URL",
+            host_role: "代理转发的 Host 必须命中 allowed_hosts",
+            origin_role: "带 Origin 的请求需匹配 allowed_origins",
+        },
+        "vpn" => NetworkModeSummary {
+            mode: "vpn",
+            title: "VPN/内网明文",
+            allowed_addresses: "回环或非回环 IP（0.0.0.0 表示所有 IPv4 网卡）",
+            transport: "明文 HTTP",
+            url_source: "按可达 IP 生成 http://…/mcp，或填写外部接入 URL",
+            host_role: "过滤不期望的 Host，不能代替 VPN/防火墙",
+            origin_role: "仅浏览器式请求需要时配置",
+        },
+        "dev_plaintext" => NetworkModeSummary {
+            mode: "dev_plaintext",
+            title: "局域网明文开发",
+            allowed_addresses: "回环始终可用；非回环需勾选 dev_allow_plaintext_remote",
+            transport: "明文 HTTP（高风险）",
+            url_source: "按可达 IP 生成 http://…/mcp",
+            host_role: "仍做 Host 校验，无网络层隔离",
+            origin_role: "仅浏览器式请求需要时配置",
+        },
+        _ => NetworkModeSummary {
+            mode: "unknown",
+            title: "未知监听模式",
+            allowed_addresses: "未知",
+            transport: "未知",
+            url_source: "未知",
+            host_role: "未知",
+            origin_role: "未知",
+        },
+    }
+}
+
+pub fn is_loopback_host(host: &str) -> bool {
+    host.trim()
+        .parse::<std::net::IpAddr>()
+        .map(|ip| ip.is_loopback())
+        .unwrap_or(false)
+}
+
+pub fn is_wildcard_host(host: &str) -> bool {
+    matches!(host.trim(), "" | "0.0.0.0" | "::")
+}
+
+/// Format host:port for URLs, bracketing IPv6 literals.
+pub fn format_host_port(host: &str, port: u32) -> String {
+    let host = host.trim();
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+fn url_authority(url: &str) -> Option<&str> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_whitespace()) {
+        return None;
+    }
+    let (scheme, rest) = trimmed.split_once("://")?;
+    if scheme != "http" && scheme != "https" {
+        return None;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let authority = authority.rsplit_once('@').map(|(_, h)| h).unwrap_or(authority);
+    if authority.is_empty() {
+        return None;
+    }
+    Some(authority)
+}
+
+/// Host[:port] authority suggested for `allowed_hosts`.
+pub fn host_suggestion_from_url(url: &str) -> Option<String> {
+    url_authority(url).map(|authority| authority.to_string())
+}
+
+/// Scheme://authority suggested for `allowed_origins`.
+pub fn origin_suggestion_from_url(url: &str) -> Option<String> {
+    let trimmed = url.trim();
+    let authority = url_authority(trimmed)?;
+    let scheme = trimmed.split_once("://")?.0;
+    Some(format!("{scheme}://{authority}"))
+}
+
+/// Validate `external_url`; mirrors the Go sidecar codes
+/// (`external_url_required` / `invalid_external_url`).
+pub fn validate_external_url(url: &str, require_https: bool) -> Result<(), String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return Err("external_url_required: 请填写外部接入 URL（如 https://mcp.example.test/mcp）".into());
+    }
+    if trimmed.chars().any(|c| c.is_whitespace()) {
+        return Err("invalid_external_url: 外部接入 URL 不能包含空白字符".into());
+    }
+    let Some((scheme, rest)) = trimmed.split_once("://") else {
+        return Err("invalid_external_url: 外部接入 URL 必须以 http:// 或 https:// 开头".into());
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || (scheme != "http" && scheme != "https") {
+        return Err("invalid_external_url: 外部接入 URL 必须包含主机".into());
+    }
+    if require_https && scheme != "https" {
+        return Err("invalid_external_url: 反向代理外部接入 URL 必须使用 https://".into());
+    }
+    Ok(())
+}
+
+/// Sidecar's local bind URL derived from listen host/port.
+pub fn local_service_url(host: &str, port: u32) -> String {
+    let host = host.trim();
+    if host.is_empty() || port == 0 {
+        return String::new();
+    }
+    format!("http://{}/mcp", format_host_port(host, port))
+}
+
+/// Client-facing access URL rule shared with the sidecar: explicit
+/// `external_url` wins; reverse_proxy without it is pending; wildcard listen
+/// addresses have no unique client URL (never fabricate 127.0.0.1).
+pub fn generated_access_url(host: &str, port: u32, mode: &str, external_url: &str) -> String {
+    let ext = external_url.trim();
+    if !ext.is_empty() {
+        return ext.to_string();
+    }
+    if mode == "reverse_proxy" {
+        return String::new();
+    }
+    let host = host.trim();
+    if host.is_empty() || is_wildcard_host(host) {
+        return String::new();
+    }
+    local_service_url(host, port)
+}
+
+fn loopback_host_suggestions(port: u32) -> String {
+    format!(
+        "localhost:{port}, 127.0.0.1:{port}, [::1]:{port}"
+    )
+}
+
+fn loopback_origin_suggestions(port: u32) -> String {
+    format!(
+        "http://localhost:{port}, http://127.0.0.1:{port}, http://[::1]:{port}"
+    )
+}
+
+fn merge_list_text(existing: &str, addition: &str) -> String {
+    let mut items = parse_list_text(existing);
+    for item in parse_list_text(addition) {
+        if !items.iter().any(|x| x.eq_ignore_ascii_case(&item)) {
+            items.push(item);
+        }
+    }
+    items.join(", ")
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Settings {
     pub listen_host: String,
     pub listen_port: u32,
     pub network_mode: String,
+    #[serde(default)]
+    pub external_url: String,
     pub dev_allow_plaintext_remote: bool,
     pub allowed_hosts: Vec<String>,
     pub allowed_origins: Vec<String>,
@@ -102,6 +308,7 @@ impl Default for Settings {
             listen_host: "127.0.0.1".into(),
             listen_port: 38471,
             network_mode: "loopback".into(),
+            external_url: String::new(),
             dev_allow_plaintext_remote: false,
             allowed_hosts: Vec::new(),
             allowed_origins: Vec::new(),
@@ -133,6 +340,7 @@ pub struct SettingsForm {
     pub listen_host: String,
     pub listen_port: String,
     pub network_mode: String,
+    pub external_url: String,
     pub dev_allow_plaintext_remote: bool,
     pub allowed_hosts: String,
     pub allowed_origins: String,
@@ -163,6 +371,7 @@ impl SettingsForm {
             listen_host: s.listen_host.clone(),
             listen_port: s.listen_port.to_string(),
             network_mode: s.network_mode.clone(),
+            external_url: s.external_url.clone(),
             dev_allow_plaintext_remote: s.dev_allow_plaintext_remote,
             allowed_hosts: s.allowed_hosts.join(", "),
             allowed_origins: s.allowed_origins.join(", "),
@@ -188,13 +397,54 @@ impl SettingsForm {
             .map_err(|_| format!("invalid_params: {label} 不是有效数字（{}）", text.trim()))
     }
 
-    pub fn to_patch(&self) -> Result<Value, String> {
+    /// Front-end pre-validation mirroring the sidecar's R-NET rules.
+    pub fn pre_validate(&self) -> Result<(), String> {
         let host = self.listen_host.trim();
         if host.is_empty() {
             return Err("invalid_listen_host: 监听地址不能为空".into());
         }
+        if host.parse::<std::net::IpAddr>().is_err() {
+            return Err(format!("invalid_listen_host: 监听地址 {host} 不是有效 IP"));
+        }
         if !NETWORK_MODES.contains(&self.network_mode.as_str()) {
             return Err(format!("invalid_network_mode: 未知网络模式 {}", self.network_mode));
+        }
+        let port: u32 = Self::parse_num("监听端口", &self.listen_port)?;
+        if port == 0 || port > 65535 {
+            return Err(format!("invalid_listen_port: 端口 {port} 超出 1..65535"));
+        }
+        match self.network_mode.as_str() {
+            "loopback" => {
+                if !is_loopback_host(host) {
+                    return Err("plaintext_remote_forbidden: 仅本机回环模式只能监听回环地址".into());
+                }
+                if !self.external_url.trim().is_empty() {
+                    validate_external_url(&self.external_url, false)?;
+                }
+            }
+            "reverse_proxy" => {
+                if !is_loopback_host(host) {
+                    return Err("reverse_proxy_requires_loopback: 反向代理模式必须监听回环地址".into());
+                }
+                validate_external_url(&self.external_url, true)?;
+            }
+            "dev_plaintext" => {
+                if !is_loopback_host(host) && !self.dev_allow_plaintext_remote {
+                    return Err(
+                        "plaintext_remote_forbidden: 非回环明文监听需要勾选 dev_allow_plaintext_remote"
+                            .into(),
+                    );
+                }
+                if !self.external_url.trim().is_empty() {
+                    validate_external_url(&self.external_url, false)?;
+                }
+            }
+            "vpn" => {
+                if !self.external_url.trim().is_empty() {
+                    validate_external_url(&self.external_url, false)?;
+                }
+            }
+            _ => {}
         }
         if !["session_cache", "persistent", "none"].contains(&self.screenshot_storage.as_str()) {
             return Err(format!(
@@ -202,18 +452,39 @@ impl SettingsForm {
                 self.screenshot_storage
             ));
         }
-        let port: u32 = Self::parse_num("监听端口", &self.listen_port)?;
-        if port == 0 || port > 65535 {
-            return Err(format!("invalid_listen_port: 端口 {port} 超出 1..65535"));
-        }
         let retention: i64 = Self::parse_num("保留期", &self.retention_days)?;
         if !(1..=365).contains(&retention) {
             return Err(format!("invalid_retention_days: 保留期 {retention} 超出 1..365"));
         }
+        Ok(())
+    }
+
+    /// Live URL preview computed from the current draft values.
+    pub fn url_preview(&self) -> UrlPreview {
+        let host = self.listen_host.trim();
+        let port = self.listen_port.trim().parse::<u32>().unwrap_or(0);
+        let local_url = local_service_url(host, port);
+        let access_url = generated_access_url(host, port, &self.network_mode, &self.external_url);
+        let ext = self.external_url.trim();
+        UrlPreview {
+            local_url,
+            pending: access_url.is_empty(),
+            access_url,
+            host_suggestion: host_suggestion_from_url(ext),
+            origin_suggestion: origin_suggestion_from_url(ext),
+        }
+    }
+
+    pub fn to_patch(&self) -> Result<Value, String> {
+        self.pre_validate()?;
+        let host = self.listen_host.trim();
+        let port: u32 = Self::parse_num("监听端口", &self.listen_port)?;
+        let retention: i64 = Self::parse_num("保留期", &self.retention_days)?;
         Ok(json!({
             "listen_host": host,
             "listen_port": port,
             "network_mode": self.network_mode,
+            "external_url": self.external_url.trim(),
             "dev_allow_plaintext_remote": self.dev_allow_plaintext_remote,
             "allowed_hosts": parse_list_text(&self.allowed_hosts),
             "allowed_origins": parse_list_text(&self.allowed_origins),
@@ -239,10 +510,13 @@ pub struct SettingsState {
     pub current: Option<Settings>,
     pub form: SettingsForm,
     pub url: String,
+    pub local_url: String,
     pub listen_addr: String,
     pub loaded: bool,
     pub last_result: Option<String>,
     pub error: Option<String>,
+    /// Field changes produced by the most recent network-mode switch.
+    pub mode_changes: Vec<FieldChange>,
 }
 
 impl SettingsState {
@@ -256,6 +530,7 @@ impl SettingsState {
             .ok_or_else(|| "settings.get response missing settings".to_string())?;
         let settings: Settings = serde_json::from_value(settings_value.clone())
             .map_err(|e| format!("invalid settings: {e}"))?;
+        let fallback_local = local_service_url(&settings.listen_host, settings.listen_port);
         self.form = SettingsForm::from_settings(&settings);
         self.current = Some(settings);
         self.url = value
@@ -268,6 +543,13 @@ impl SettingsState {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string();
+        self.local_url = value
+            .get("local_url")
+            .and_then(Value::as_str)
+            .map(|s| s.to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(fallback_local);
+        self.mode_changes.clear();
         self.loaded = true;
         self.error = None;
         Ok(())
@@ -293,20 +575,150 @@ impl SettingsState {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string();
+        self.local_url = value
+            .get("local_url")
+            .and_then(Value::as_str)
+            .map(|s| s.to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| local_service_url(&settings.listen_host, settings.listen_port));
         self.form = SettingsForm::from_settings(&settings);
         self.current = Some(settings);
         self.url = url.clone();
         self.listen_addr = listen_addr.clone();
+        self.mode_changes.clear();
         self.loaded = true;
         self.error = None;
-        self.last_result = Some(format!("已保存并生效：{url}（监听 {listen_addr}）"));
+        let display_url = if url.is_empty() {
+            "未设置可复制的外部接入 URL".to_string()
+        } else {
+            url
+        };
+        self.last_result = Some(format!(
+            "已保存并生效：{display_url}（监听 {listen_addr}）"
+        ));
         Ok(())
+    }
+
+    /// Switch network mode and immediately rewrite the related draft fields
+    /// (listen IP, dev switch, external URL, Host/Origin whitelists), recording
+    /// a before/after change summary.
+    pub fn apply_network_mode(&mut self, mode: &str) -> bool {
+        if !NETWORK_MODES.contains(&mode) {
+            return false;
+        }
+        let before = self.form.clone();
+        let port = self
+            .form
+            .listen_port
+            .trim()
+            .parse::<u32>()
+            .unwrap_or(38471);
+        let current_host = self.form.listen_host.trim().to_string();
+        match mode {
+            "loopback" => {
+                self.form.listen_host = "127.0.0.1".into();
+                self.form.dev_allow_plaintext_remote = false;
+                self.form.external_url.clear();
+                self.form.allowed_hosts = loopback_host_suggestions(port);
+                self.form.allowed_origins = loopback_origin_suggestions(port);
+            }
+            "reverse_proxy" => {
+                self.form.listen_host = "127.0.0.1".into();
+                self.form.dev_allow_plaintext_remote = false;
+                let ext = self.form.external_url.trim().to_string();
+                self.form.external_url = ext.clone();
+                self.form.allowed_hosts =
+                    host_suggestion_from_url(&ext).unwrap_or_default();
+                self.form.allowed_origins =
+                    origin_suggestion_from_url(&ext).unwrap_or_default();
+            }
+            "vpn" | "dev_plaintext" => {
+                if current_host.is_empty()
+                    || is_loopback_host(&current_host)
+                    || is_wildcard_host(&current_host)
+                {
+                    self.form.listen_host = "0.0.0.0".into();
+                } else {
+                    self.form.listen_host = current_host.clone();
+                }
+                self.form.dev_allow_plaintext_remote = mode == "dev_plaintext";
+                self.form.external_url.clear();
+                let host = self.form.listen_host.trim();
+                self.form.allowed_hosts = if is_wildcard_host(host) {
+                    String::new()
+                } else {
+                    format_host_port(host, port)
+                };
+                self.form.allowed_origins.clear();
+            }
+            _ => return false,
+        }
+        self.form.network_mode = mode.to_string();
+        self.mode_changes = Self::diff(&before, &self.form);
+        self.error = None;
+        true
+    }
+
+    /// Merge the external URL host/origin suggestions into the whitelists
+    /// without discarding manually entered entries.
+    pub fn apply_url_suggestions(&mut self) -> bool {
+        let preview = self.form.url_preview();
+        let mut changed = false;
+        if let Some(host) = preview.host_suggestion {
+            let merged = merge_list_text(&self.form.allowed_hosts, &host);
+            if merged != self.form.allowed_hosts {
+                self.form.allowed_hosts = merged;
+                changed = true;
+            }
+        }
+        if let Some(origin) = preview.origin_suggestion {
+            let merged = merge_list_text(&self.form.allowed_origins, &origin);
+            if merged != self.form.allowed_origins {
+                self.form.allowed_origins = merged;
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    pub fn url_preview(&self) -> UrlPreview {
+        self.form.url_preview()
+    }
+
+    pub fn validation_error(&self) -> Option<String> {
+        self.form.pre_validate().err()
+    }
+
+    fn diff(before: &SettingsForm, after: &SettingsForm) -> Vec<FieldChange> {
+        let mut out = Vec::new();
+        let mut push = |field: &'static str, a: &str, b: &str| {
+            if a != b {
+                out.push(FieldChange {
+                    field,
+                    before: a.to_string(),
+                    after: b.to_string(),
+                });
+            }
+        };
+        push("监听模式", &before.network_mode, &after.network_mode);
+        push("监听 IP", &before.listen_host, &after.listen_host);
+        push(
+            "dev_allow_plaintext_remote",
+            &before.dev_allow_plaintext_remote.to_string(),
+            &after.dev_allow_plaintext_remote.to_string(),
+        );
+        push("外部接入 URL", &before.external_url, &after.external_url);
+        push("allowed_hosts", &before.allowed_hosts, &after.allowed_hosts);
+        push("allowed_origins", &before.allowed_origins, &after.allowed_origins);
+        out
     }
 
     pub fn risk(&self) -> NetworkRisk {
         network_mode_risk(&self.form.network_mode)
     }
 
+    /// Persisted client-facing URL. Never fabricates 127.0.0.1 for wildcard
+    /// listen addresses or reverse_proxy without external_url.
     pub fn effective_url(&self) -> String {
         if !self.url.is_empty() {
             return self.url.clone();
@@ -314,12 +726,12 @@ impl SettingsState {
         self.current
             .as_ref()
             .map(|s| {
-                let host = if s.listen_host == "0.0.0.0" || s.listen_host == "::" {
-                    "127.0.0.1".to_string()
-                } else {
-                    s.listen_host.clone()
-                };
-                format!("http://{}:{}/mcp", host, s.listen_port)
+                generated_access_url(
+                    &s.listen_host,
+                    s.listen_port,
+                    &s.network_mode,
+                    &s.external_url,
+                )
             })
             .unwrap_or_default()
     }
@@ -426,4 +838,231 @@ mod tests {
         state.set_error("listen_failed: 端口被占用");
         assert!(state.error.as_deref().unwrap().contains("listen_failed"));
     }
+    #[test]
+    fn test_mode_switch_updates_related_fields_and_summary() {
+        let mut state = SettingsState::new();
+        state.form.listen_port = "38500".into();
+        assert!(state.apply_network_mode("loopback"));
+        assert_eq!(state.form.listen_host, "127.0.0.1");
+        assert!(!state.form.dev_allow_plaintext_remote);
+        assert_eq!(state.form.external_url, "");
+        assert_eq!(
+            state.form.allowed_hosts,
+            "localhost:38500, 127.0.0.1:38500, [::1]:38500"
+        );
+        assert_eq!(
+            state.form.allowed_origins,
+            "http://localhost:38500, http://127.0.0.1:38500, http://[::1]:38500"
+        );
+        assert!(state.mode_changes.iter().any(|c| c.field == "allowed_hosts"
+            && c.before.is_empty()
+            && c.after.contains("localhost:38500")));
+
+        state.form.external_url = "https://mcp.example.test:8443/mcp".into();
+        assert!(state.apply_network_mode("reverse_proxy"));
+        assert_eq!(state.form.listen_host, "127.0.0.1");
+        assert!(!state.form.dev_allow_plaintext_remote);
+        assert_eq!(state.form.allowed_hosts, "mcp.example.test:8443");
+        assert_eq!(state.form.allowed_origins, "https://mcp.example.test:8443");
+
+        let mut pending = SettingsState::new();
+        assert!(pending.apply_network_mode("reverse_proxy"));
+        assert_eq!(pending.form.listen_host, "127.0.0.1");
+        assert_eq!(pending.form.allowed_hosts, "");
+        assert_eq!(pending.form.allowed_origins, "");
+        assert!(pending.url_preview().pending);
+        assert_eq!(pending.url_preview().access_url, "");
+        assert!(pending
+            .validation_error()
+            .unwrap()
+            .contains("external_url_required"));
+
+        let mut vpn = SettingsState::new();
+        vpn.form.listen_port = "40000".into();
+        vpn.form.allowed_hosts = "old.test".into();
+        assert!(vpn.apply_network_mode("vpn"));
+        assert_eq!(vpn.form.listen_host, "0.0.0.0");
+        assert!(!vpn.form.dev_allow_plaintext_remote);
+        assert_eq!(vpn.form.external_url, "");
+        assert_eq!(vpn.form.allowed_hosts, "");
+        assert_eq!(vpn.form.allowed_origins, "");
+        assert!(vpn.url_preview().pending);
+        assert_eq!(vpn.url_preview().local_url, "http://0.0.0.0:40000/mcp");
+        assert!(vpn.validation_error().is_none());
+
+        vpn.form.listen_host = "192.168.1.10".into();
+        assert!(vpn.apply_network_mode("vpn"));
+        assert_eq!(vpn.form.listen_host, "192.168.1.10");
+        assert_eq!(vpn.form.allowed_hosts, "192.168.1.10:40000");
+        assert_eq!(
+            vpn.url_preview().access_url,
+            "http://192.168.1.10:40000/mcp"
+        );
+
+        let mut dev = SettingsState::new();
+        assert!(dev.apply_network_mode("dev_plaintext"));
+        assert_eq!(dev.form.listen_host, "0.0.0.0");
+        assert!(dev.form.dev_allow_plaintext_remote);
+        assert!(dev.validation_error().is_none());
+        dev.apply_network_mode("loopback");
+        assert_eq!(dev.form.listen_host, "127.0.0.1");
+        assert!(!dev.form.dev_allow_plaintext_remote);
+    }
+
+    #[test]
+    fn test_url_suggestions_and_preview() {
+        let mut state = SettingsState::new();
+        state.form.listen_port = "38471".into();
+        state.form.external_url = "https://mcp.example.test/mcp".into();
+        let preview = state.form.url_preview();
+        assert_eq!(preview.access_url, "https://mcp.example.test/mcp");
+        assert_eq!(preview.host_suggestion.as_deref(), Some("mcp.example.test"));
+        assert_eq!(
+            preview.origin_suggestion.as_deref(),
+            Some("https://mcp.example.test")
+        );
+        assert_eq!(preview.local_url, "http://127.0.0.1:38471/mcp");
+        state.form.allowed_hosts = "existing.test".into();
+        state.form.allowed_origins = String::new();
+        assert!(state.apply_url_suggestions());
+        assert_eq!(
+            state.form.allowed_hosts,
+            "existing.test, mcp.example.test"
+        );
+        assert_eq!(
+            state.form.allowed_origins,
+            "https://mcp.example.test"
+        );
+        assert!(!state.apply_url_suggestions(), "idempotent");
+
+        assert_eq!(
+            host_suggestion_from_url("https://mcp.example.test:8443/mcp").as_deref(),
+            Some("mcp.example.test:8443")
+        );
+        assert_eq!(format_host_port("::1", 38471), "[::1]:38471");
+        assert_eq!(
+            generated_access_url("::1", 38471, "loopback", ""),
+            "http://[::1]:38471/mcp"
+        );
+        assert_eq!(generated_access_url("0.0.0.0", 38471, "vpn", ""), "");
+        assert_eq!(
+            generated_access_url("0.0.0.0", 38471, "vpn", "http://mcp.lan.test:8080/mcp"),
+            "http://mcp.lan.test:8080/mcp"
+        );
+        assert_eq!(
+            generated_access_url("127.0.0.1", 38471, "reverse_proxy", ""),
+            ""
+        );
+    }
+
+    #[test]
+    fn test_pre_validate_mirrors_backend_rules() {
+        let mut state = SettingsState::new();
+        assert!(state.form.pre_validate().is_ok());
+        state.form.listen_host = "0.0.0.0".into();
+        assert!(state
+            .form
+            .pre_validate()
+            .unwrap_err()
+            .contains("plaintext_remote_forbidden"));
+        state.form.network_mode = "vpn".into();
+        assert!(state.form.pre_validate().is_ok());
+        state.form.network_mode = "dev_plaintext".into();
+        assert!(state
+            .form
+            .pre_validate()
+            .unwrap_err()
+            .contains("plaintext_remote_forbidden"));
+        state.form.dev_allow_plaintext_remote = true;
+        assert!(state.form.pre_validate().is_ok());
+        state.form.network_mode = "reverse_proxy".into();
+        state.form.listen_host = "127.0.0.1".into();
+        assert!(state
+            .form
+            .pre_validate()
+            .unwrap_err()
+            .contains("external_url_required"));
+        state.form.external_url = "http://mcp.example.test/mcp".into();
+        assert!(state
+            .form
+            .pre_validate()
+            .unwrap_err()
+            .contains("invalid_external_url"));
+        state.form.external_url = "https://mcp.example.test/mcp".into();
+        assert!(state.form.pre_validate().is_ok());
+        state.form.listen_host = "192.168.1.10".into();
+        assert!(state
+            .form
+            .pre_validate()
+            .unwrap_err()
+            .contains("reverse_proxy_requires_loopback"));
+        state.form.listen_host = "not-an-ip".into();
+        state.form.network_mode = "loopback".into();
+        assert!(state
+            .form
+            .pre_validate()
+            .unwrap_err()
+            .contains("invalid_listen_host"));
+        state.form.listen_host = "127.0.0.1".into();
+        state.form.network_mode = "loopback".into();
+        state.form.external_url = "ftp://bad".into();
+        assert!(state
+            .form
+            .pre_validate()
+            .unwrap_err()
+            .contains("invalid_external_url"));
+    }
+
+    #[test]
+    fn test_apply_results_parse_local_url_and_pending_url() {
+        let mut state = SettingsState::new();
+        let settings = Settings {
+            listen_host: "127.0.0.1".into(),
+            listen_port: 38471,
+            network_mode: "reverse_proxy".into(),
+            external_url: "https://mcp.example.test/mcp".into(),
+            ..Settings::default()
+        };
+        state
+            .apply_get_result(&json!({
+                "settings": settings,
+                "url": "https://mcp.example.test/mcp",
+                "local_url": "http://127.0.0.1:38471/mcp",
+                "listen_addr": "127.0.0.1:38471"
+            }))
+            .expect("apply get");
+        assert_eq!(state.local_url, "http://127.0.0.1:38471/mcp");
+        assert_eq!(state.effective_url(), "https://mcp.example.test/mcp");
+        assert_eq!(state.form.external_url, "https://mcp.example.test/mcp");
+
+        let pending = Settings {
+            listen_host: "0.0.0.0".into(),
+            listen_port: 38471,
+            network_mode: "vpn".into(),
+            external_url: String::new(),
+            ..Settings::default()
+        };
+        state
+            .apply_get_result(&json!({
+                "settings": pending,
+                "url": "",
+                "local_url": "http://0.0.0.0:38471/mcp",
+                "listen_addr": "0.0.0.0:38471"
+            }))
+            .expect("apply get pending");
+        assert_eq!(state.effective_url(), "");
+        assert!(state.form.url_preview().pending);
+        state
+            .apply_update_result(&json!({
+                "settings": pending,
+                "url": "",
+                "local_url": "http://0.0.0.0:38471/mcp",
+                "listen_addr": "0.0.0.0:38471"
+            }))
+            .expect("apply update pending");
+        let last = state.last_result.as_deref().unwrap();
+        assert!(last.contains("未设置可复制的外部接入 URL"), "{last}");
+        assert!(last.contains("0.0.0.0:38471"), "{last}");
+    }
+
 }
