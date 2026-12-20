@@ -23,6 +23,27 @@ type Recorder struct {
 	now       func() time.Time
 	mu        sync.RWMutex
 	retention time.Duration
+
+	onTerminalMu sync.RWMutex
+	onTerminal   func(data map[string]any)
+}
+
+// SetOnTerminal registers a callback invoked whenever an audit record reaches a
+// terminal state (FinalizeRequest success or RecordEvent insert). Used by the
+// sidecar to emit `audit.updated` IPC events.
+func (r *Recorder) SetOnTerminal(fn func(data map[string]any)) {
+	r.onTerminalMu.Lock()
+	r.onTerminal = fn
+	r.onTerminalMu.Unlock()
+}
+
+func (r *Recorder) notifyTerminal(data map[string]any) {
+	r.onTerminalMu.RLock()
+	fn := r.onTerminal
+	r.onTerminalMu.RUnlock()
+	if fn != nil {
+		fn(data)
+	}
 }
 
 // SetRetentionDays updates the retention window for subsequent purges.
@@ -80,7 +101,20 @@ func (r *Recorder) BeginRequest(rec store.AuditRequest) (store.AuditRequest, err
 func (r *Recorder) FinalizeRequest(f store.FinalizeData) error {
 	f.ResultSummary = Truncate(SanitizeErrorText(f.ResultSummary), MaxAuditFieldBytes)
 	f.ErrorCode = Truncate(f.ErrorCode, 128)
-	return r.st.FinalizeRequest(f)
+	if err := r.st.FinalizeRequest(f); err != nil {
+		return err
+	}
+	r.notifyTerminal(map[string]any{
+		"id":            f.ID,
+		"tool":          f.Tool,
+		"mcp_method":    f.MCPMethod,
+		"result_status": f.ResultStatus,
+		"decision":      f.Decision,
+		"session_id":    f.BrowserSessionID,
+		"key_id":        f.KeyID,
+		"error_code":    f.ErrorCode,
+	})
+	return nil
 }
 
 // RecordStep appends a redacted batch step.
@@ -112,7 +146,20 @@ func (r *Recorder) RecordEvent(eventName, keyID, keyName, decision, resultSummar
 		ParamsRedacted: Truncate(SanitizeErrorText(paramsJSON), MaxAuditFieldBytes),
 		ResultSummary:  Truncate(SanitizeErrorText(resultSummary), MaxAuditFieldBytes),
 	}
-	return r.st.BeginRequest(rec)
+	if err := r.st.BeginRequest(rec); err != nil {
+		return err
+	}
+	r.notifyTerminal(map[string]any{
+		"id":            rec.ID,
+		"tool":          eventName,
+		"mcp_method":    "ipc",
+		"result_status": rec.ResultStatus,
+		"decision":      decision,
+		"session_id":    "",
+		"key_id":        keyID,
+		"error_code":    "",
+	})
+	return nil
 }
 
 // Query executes a cursor-paginated audit query.

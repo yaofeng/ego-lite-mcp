@@ -2,6 +2,7 @@ package store
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -212,5 +213,70 @@ func TestAuditQueryPaginationAndStats(t *testing.T) {
 	}
 	if stats.Total != 7 || stats.ByStatus["success"] != 7 || stats.ByTool["click"] != 7 {
 		t.Errorf("unexpected stats: %+v", stats)
+	}
+}
+
+func TestAuditQueryMultiSelectStatusesDecisions(t *testing.T) {
+	s, _ := openTemp(t)
+	rows := []AuditRequest{
+		{ID: "r1", TS: 1001, Tool: "click", Decision: "allow", ResultStatus: "success"},
+		{ID: "r2", TS: 1002, Tool: "fill", Decision: "allow", ResultStatus: "error"},
+		{ID: "r3", TS: 1003, Tool: "click", Decision: "allow", ResultStatus: "denied"},
+		{ID: "r4", TS: 1004, Tool: "click", Decision: "deny", ResultStatus: "denied"},
+		{ID: "r5", TS: 1005, Tool: "navigate", Decision: "allow", ResultStatus: "timeout"},
+	}
+	for _, r := range rows {
+		if err := s.BeginRequest(r); err != nil {
+			t.Fatalf("BeginRequest %s: %v", r.ID, err)
+		}
+	}
+	page, err := s.QueryAudit(AuditFilter{Statuses: []string{"success", "error"}, Decisions: []string{"allow"}})
+	if err != nil {
+		t.Fatalf("QueryAudit: %v", err)
+	}
+	var ids []string
+	for _, it := range page.Items {
+		ids = append(ids, it.ID)
+	}
+	if len(ids) != 2 || ids[0] != "r2" || ids[1] != "r1" {
+		t.Fatalf("filtered statuses/decisions = %v, want [r2 r1]", ids)
+	}
+	if page.Total != 2 {
+		t.Errorf("filtered total = %d, want 2", page.Total)
+	}
+	// Legacy single-value filter fields keep working.
+	legacy, err := s.QueryAudit(AuditFilter{Status: "timeout", Decision: "allow"})
+	if err != nil || len(legacy.Items) != 1 || legacy.Items[0].ID != "r5" {
+		t.Errorf("legacy filter = %+v, err=%v", legacy, err)
+	}
+	stats, err := s.AuditStats(AuditFilter{Statuses: []string{"denied"}})
+	if err != nil {
+		t.Fatalf("AuditStats: %v", err)
+	}
+	if stats.Total != 2 || stats.ByStatus["denied"] != 2 {
+		t.Errorf("multi-select stats = %+v", stats)
+	}
+}
+
+func TestAuditQueryLimitRaisedTo500(t *testing.T) {
+	s, _ := openTemp(t)
+	for i := 0; i < 510; i++ {
+		id := fmt.Sprintf("req-%03d", i)
+		if err := s.BeginRequest(AuditRequest{ID: id, TS: int64(1000 + i), Tool: "click", Decision: "allow", ResultStatus: "success"}); err != nil {
+			t.Fatalf("BeginRequest %d: %v", i, err)
+		}
+	}
+	page, err := s.QueryAudit(AuditFilter{Limit: 1000})
+	if err != nil {
+		t.Fatalf("QueryAudit: %v", err)
+	}
+	if len(page.Items) != 500 {
+		t.Fatalf("capped items = %d, want 500", len(page.Items))
+	}
+	if page.Total != 510 {
+		t.Errorf("total = %d, want 510", page.Total)
+	}
+	if page.NextCursor == "" {
+		t.Errorf("next_cursor must still be produced beyond 500 rows")
 	}
 }

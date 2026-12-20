@@ -972,3 +972,39 @@ func TestValidateStoredAllowsLegacyReverseProxyAtStartup(t *testing.T) {
 		t.Errorf("legacy external_url = %q", a.CurrentSettings().ExternalURL)
 	}
 }
+
+func TestAuditUpdatedEventEmittedOnFinalize(t *testing.T) {
+	a := openTestApp(t, newStubEgo())
+	var mu sync.Mutex
+	var events []map[string]any
+	a.SetEmit(func(name string, data any) {
+		if name != "audit.updated" {
+			return
+		}
+		b, _ := json.Marshal(data)
+		var m map[string]any
+		_ = json.Unmarshal(b, &m)
+		mu.Lock()
+		events = append(events, m)
+		mu.Unlock()
+	})
+	begun, err := a.Recorder().BeginRequest(store.AuditRequest{Tool: "click", KeyID: "k1", BrowserSessionID: "sess_1"})
+	if err != nil {
+		t.Fatalf("BeginRequest: %v", err)
+	}
+	if err := a.Recorder().FinalizeRequest(store.FinalizeData{
+		ID: begun.ID, Tool: "click", MCPMethod: "tools/call", KeyID: "k1",
+		BrowserSessionID: "sess_1", Decision: "allow", ResultStatus: "success",
+	}); err != nil {
+		t.Fatalf("FinalizeRequest: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(events) != 1 {
+		t.Fatalf("audit.updated events = %d, want 1", len(events))
+	}
+	ev := events[0]
+	if ev["id"] != begun.ID || ev["tool"] != "click" || ev["result_status"] != "success" || ev["session_id"] != "sess_1" {
+		t.Errorf("unexpected audit.updated payload: %v", ev)
+	}
+}

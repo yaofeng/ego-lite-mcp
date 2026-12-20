@@ -173,6 +173,7 @@ func Open(opts Options) (*App, error) {
 
 	a.settings = settings
 	a.recorder = audit.NewRecorder(st, settings.RetentionDays, opts.Now)
+	a.recorder.SetOnTerminal(func(data map[string]any) { a.emitEvent("audit.updated", data) })
 	a.screenshots = audit.NewScreenshotStore(settings.ScreenshotStorage, st, opts.DataDir, opts.Now)
 	a.runner = ego.NewExecRunner(settings.EgoBrowserPath)
 	a.adapter = ego.NewAdapter(a.runner)

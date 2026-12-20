@@ -507,3 +507,44 @@ func TestRedactParamsBatchStepsRedactsNestedToolArgs(t *testing.T) {
 		t.Errorf("batch params should keep page_evaluate expression hash: %s", out)
 	}
 }
+
+func TestRecorderOnTerminalCallback(t *testing.T) {
+	st, _ := openStore(t)
+	rec := NewRecorder(st, 30, time.Now)
+	var events []map[string]any
+	rec.SetOnTerminal(func(data map[string]any) { events = append(events, data) })
+
+	begun, err := rec.BeginRequest(store.AuditRequest{Tool: "navigate", KeyID: "k1"})
+	if err != nil {
+		t.Fatalf("BeginRequest: %v", err)
+	}
+	if len(events) != 0 {
+		t.Fatalf("in-progress begin must not emit terminal event: %v", events)
+	}
+	if err := rec.FinalizeRequest(store.FinalizeData{
+		ID: begun.ID, Tool: "navigate", MCPMethod: "tools/call", KeyID: "k1",
+		Decision: "allow", ResultStatus: "success",
+	}); err != nil {
+		t.Fatalf("FinalizeRequest: %v", err)
+	}
+	if len(events) != 1 {
+		t.Fatalf("terminal events = %d, want 1", len(events))
+	}
+	if events[0]["id"] != begun.ID || events[0]["tool"] != "navigate" || events[0]["result_status"] != "success" {
+		t.Errorf("unexpected terminal event: %v", events[0])
+	}
+	// Finalizing again is rejected and must not emit a second event.
+	if err := rec.FinalizeRequest(store.FinalizeData{ID: begun.ID}); err == nil {
+		t.Fatalf("second finalize must fail")
+	}
+	if len(events) != 1 {
+		t.Errorf("duplicate finalize emitted extra event: %v", events)
+	}
+	// Local IPC audit events are terminal rows too.
+	if err := rec.RecordEvent("key.created", "k1", "key", "allow", "", `{"actor":"local_user"}`); err != nil {
+		t.Fatalf("RecordEvent: %v", err)
+	}
+	if len(events) != 2 || events[1]["tool"] != "key.created" || events[1]["result_status"] != "success" {
+		t.Errorf("RecordEvent terminal events = %v", events)
+	}
+}
