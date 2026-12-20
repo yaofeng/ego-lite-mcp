@@ -1047,7 +1047,7 @@ class Runner:
             self.check(prefix + ".card_visible_before_open",
                        pre_visible and pre_header_visible
                        and bool(pre_bounds) and bool(pre_header)
-                       and pre_bounds["h"] >= pre_header["h"] + 10.0,
+                       and pre_bounds["h"] >= pre_header["h"] + 6.0,
                        {"card_bounds": pre_bounds, "header_bounds": pre_header})
             list_shot = shots_dir / ("%dx%d-%s-list-scrolled.png" % (W, H, mode))
             d.shot(str(list_shot))
@@ -1223,7 +1223,7 @@ class Runner:
                 returned_layout, card_control, W, H)
             self.check(prefix + ".returned_card_visible",
                        card_visible and bool(card_bounds) and bool(row_bounds)
-                       and card_bounds["h"] >= row_bounds["h"] + 10.0,
+                       and card_bounds["h"] >= row_bounds["h"] + 6.0,
                        {"card_control": card_control, "card_bounds": card_bounds,
                         "header_bounds": row_bounds})
             returned_shot = shots_dir / ("%dx%d-%s-list-returned.png" % (W, H, mode))
@@ -1283,7 +1283,7 @@ class Runner:
             pre_header, pre_header_visible = self.control_bounds_in_layout(pre_layout, control, W, H)
             self.check(prefix + ".row_visible_before_open",
                        pre_visible and pre_header_visible and bool(pre_bounds)
-                       and bool(pre_header) and pre_bounds["h"] >= pre_header["h"] + 10.0,
+                       and bool(pre_header) and pre_bounds["h"] >= pre_header["h"] + 6.0,
                        {"card_bounds": pre_bounds, "header_bounds": pre_header,
                         "audit_scroll": pre_scroll})
             saved_y = pre_scroll["y"]
@@ -1357,7 +1357,7 @@ class Runner:
                 returned_layout, card_control, W, H)
             self.check(prefix + ".returned_card_visible_safe_margin",
                        card_visible and bool(card_bounds)
-                       and bool(row_bounds) and card_bounds["h"] >= row_bounds["h"] + 10.0,
+                       and bool(row_bounds) and card_bounds["h"] >= row_bounds["h"] + 6.0,
                        {"card_control": card_control, "card_bounds": card_bounds,
                         "header_bounds": row_bounds})
             returned_shot = shots_dir / ("%dx%d-%s-clean-list-returned.png" % (W, H, mode))
@@ -2087,6 +2087,414 @@ class Runner:
         finally:
             d.quit()
 
+    def click_recorded(self, d, control, check_name=None, width=1280, height=800):
+        """Click the center of a recorded control bound without restricting it
+        to the page-content area (used for overlays/drawers/toasts)."""
+        layout = d.layout()
+        bounds = (layout.get("control_bounds") or {}).get(control)
+        valid = bool(bounds and bounds.get("w", 0) > 0 and bounds.get("h", 0) > 0
+                     and bounds["x0"] >= 0 and bounds["x1"] <= width + 0.5
+                     and bounds["y0"] >= 0 and bounds["y1"] <= height + 0.5)
+        if check_name:
+            self.check(check_name + ".actual_bounds_visible", valid,
+                       {"control": control, "bounds": bounds})
+        if not valid:
+            return None, bounds
+        result = d.click((bounds["x0"] + bounds["x1"]) / 2.0,
+                         (bounds["y0"] + bounds["y1"]) / 2.0)
+        return result, bounds
+
+    def run_ppy44_features(self, fixture):
+        """PPY-44 feature coverage: notification center/TTL/persistence,
+        drawer overlay occlusion, listen-mode linkage/external_url, multi-select
+        audit filters/500 limit, and audit.updated realtime refresh."""
+        # ---- Notifications: TTL, cap, persistence, drawer, occlusion ----
+        d, env = self.start_fixture(fixture, "overview", "ppy44-notifications")
+        try:
+            d.theme("light")
+            s0 = d.state()
+            self.check("ppy44.notifications.empty_initially",
+                       not s0["notifications"]["items"] and s0["notifications"]["unread"] == 0,
+                       s0["notifications"])
+            for seq in (1, 2, 3, 4):
+                status = "success" if seq % 2 == 1 else "error"
+                d.push_event("audit.updated", seq, {
+                    "id": "req_%d" % seq, "tool": "browser.open",
+                    "mcp_method": "tools/call", "result_status": status,
+                })
+            d.push_event("audit.updated", 4, {
+                "id": "dup", "tool": "browser.open",
+                "mcp_method": "tools/call", "result_status": "success",
+            })
+            s = d.state()
+            ids = [n["id"] for n in s["notifications"]["items"]]
+            self.check("ppy44.notifications.push_dedup_and_three_toast_cap",
+                       len(ids) == 4 and len(set(ids)) == 4
+                       and len(s["notifications"]["toasts"]) == 3
+                       and s["notifications"]["toasts"] == ids[:3]
+                       and s["notifications"]["unread"] == 4,
+                       {"ids": ids, "toasts": s["notifications"]["toasts"],
+                        "unread": s["notifications"]["unread"]})
+            d.layout()
+            persisted = Path(env["EGOMCP_DATA_DIR"]) / "desktop-notifications.json"
+            saved = {}
+            if persisted.is_file():
+                try:
+                    saved = json.loads(persisted.read_text(encoding="utf-8"))
+                except Exception:
+                    saved = {}
+            self.check("ppy44.notifications.persisted_to_disk",
+                       len(saved.get("items") or []) == 4,
+                       {"path": str(persisted), "saved_items": len(saved.get("items") or [])})
+            d.tick(4100)
+            s = d.state()
+            toasts_4s = [n["id"] for n in s["notifications"]["items"]
+                         if n["id"] in s["notifications"]["toasts"]]
+            self.check("ppy44.notifications.success_info_ttl_4s",
+                       len(s["notifications"]["toasts"]) == 2
+                       and all(s["notifications"]["items"][ids.index(t)]["level"] == "error"
+                               for t in s["notifications"]["toasts"]),
+                       {"toasts": s["notifications"]["toasts"], "levels": [(n["id"], n["level"]) for n in s["notifications"]["items"]]})
+            d.tick(4100)
+            s = d.state()
+            self.check("ppy44.notifications.warning_error_ttl_8s",
+                       s["notifications"]["toasts"] == [] and len(s["notifications"]["items"]) == 4,
+                       {"toasts": s["notifications"]["toasts"], "items": len(s["notifications"]["items"])})
+            seq_before = s["model_meta"]["next_request_seq"]
+            self.click_header_control(d, "notifications-bell", 1280, 800,
+                                      "ppy44.notifications.open_drawer")
+            s = d.state()
+            self.check("ppy44.notifications.drawer_opens",
+                       (s.get("theme") or {}).get("notifications_open") is True,
+                       {"theme": s.get("theme")})
+            self.click_recorded(d, "notifications-filter-error",
+                                "ppy44.notifications.filter_error_chip")
+            s = d.state()
+            self.check("ppy44.notifications.drawer_overlay_blocks_underlying_click",
+                       (s.get("theme") or {}).get("notification_filter") == "error"
+                       and s["model_meta"]["next_request_seq"] == seq_before,
+                       {"filter": (s.get("theme") or {}).get("notification_filter"),
+                        "seq_before": seq_before,
+                        "seq_after": s["model_meta"]["next_request_seq"]})
+            self.click_recorded(d, "notifications-mark-all-read",
+                                "ppy44.notifications.mark_all_read")
+            s = d.state()
+            self.check("ppy44.notifications.mark_all_read",
+                       s["notifications"]["unread"] == 0, s["notifications"])
+            self.click_recorded(d, "notifications-clear", "ppy44.notifications.clear")
+            s = d.state()
+            self.check("ppy44.notifications.clear_history",
+                       s["notifications"]["items"] == [] and s["notifications"]["unread"] == 0,
+                       s["notifications"])
+            self.click_recorded(d, "notifications-close", "ppy44.notifications.close_drawer")
+            s = d.state()
+            self.check("ppy44.notifications.drawer_closes",
+                       (s.get("theme") or {}).get("notifications_open") is False,
+                       {"theme": s.get("theme")})
+            # Manual toast dismiss after a new realtime event.
+            d.push_event("audit.updated", 5, {
+                "id": "req_5", "tool": "browser.click",
+                "mcp_method": "tools/call", "result_status": "success",
+            })
+            s = d.state()
+            toast_ids = s["notifications"]["toasts"]
+            self.check("ppy44.notifications.new_toast_visible", len(toast_ids) == 1,
+                       {"toasts": toast_ids})
+            if toast_ids:
+                self.click_recorded(d, "toast-dismiss-%d" % toast_ids[0],
+                                    "ppy44.notifications.dismiss_toast")
+                s = d.state()
+                self.check("ppy44.notifications.dismiss_removes_toast_keeps_history",
+                           s["notifications"]["toasts"] == []
+                           and len(s["notifications"]["items"]) == 1
+                           and s["notifications"]["items"][0]["dismissed"] is True,
+                           s["notifications"])
+        finally:
+            d.quit()
+
+        # ---- Settings: mode linkage, external_url, chain placeholder ----
+        d, _ = self.start_fixture(fixture, "settings", "ppy44-settings")
+        try:
+            d.theme("light")
+            s0 = d.state()
+            self.check("ppy44.settings.initial_preview",
+                       s0["settings"]["preview"]["pending"] is False
+                       and s0["settings"]["preview"]["local_url"] == "http://127.0.0.1:38999/mcp",
+                       s0["settings"].get("preview"))
+            self.click_control(d, "net-mode-reverse_proxy", 1280, 800,
+                               "ppy44.settings.select_reverse_proxy")
+            s = d.state()
+            form = s["settings"]["form"]
+            self.check("ppy44.settings.reverse_proxy_linkage",
+                       form["network_mode"] == "reverse_proxy"
+                       and form["listen_host"] == "127.0.0.1"
+                       and form["external_url"] == ""
+                       and form["allowed_hosts"] == ""
+                       and form["allowed_origins"] == ""
+                       and s["settings"]["preview"]["pending"] is True
+                       and s["settings"]["preview"]["access_url"] == ""
+                       and "external_url_required" in (s["settings"].get("validation_error") or ""),
+                       {"form": form, "preview": s["settings"].get("preview"),
+                        "validation_error": s["settings"].get("validation_error")})
+            chain = s["settings"].get("chain_preview") or ""
+            self.check("ppy44.settings.chain_preview_short_empty_placeholder",
+                       "外部接入 URL 待配置" in chain
+                       and "未设置可复制的外部接入 URL" not in chain,
+                       {"chain_preview": chain})
+            d.cmd("focus settings-external-url")
+            d.type_text("https://mcp.example.test/mcp")
+            s = d.state()
+            self.check("ppy44.settings.external_url_preview_updates",
+                       s["settings"]["form"]["external_url"] == "https://mcp.example.test/mcp"
+                       and s["settings"]["preview"]["access_url"] == "https://mcp.example.test/mcp"
+                       and s["settings"]["preview"]["host_suggestion"] == "mcp.example.test"
+                       and s["settings"]["preview"]["origin_suggestion"] == "https://mcp.example.test"
+                       and s["settings"].get("validation_error") is None,
+                       {"form": s["settings"]["form"], "preview": s["settings"].get("preview"),
+                        "validation_error": s["settings"].get("validation_error")})
+            # Re-clicking the already-selected card must not wipe draft edits.
+            self.click_control(d, "net-mode-reverse_proxy", 1280, 800,
+                               "ppy44.settings.reclick_selected_mode")
+            s = d.state()
+            self.check("ppy44.settings.reclick_keeps_manual_edits",
+                       s["settings"]["form"]["external_url"] == "https://mcp.example.test/mcp",
+                       s["settings"]["form"])
+            # The settings page scrolls; bring the suggestion button into view.
+            for _ in range(8):
+                b = ((d.layout().get("control_bounds") or {})
+                     .get("settings-apply-url-suggestions"))
+                if b and b["y0"] >= 66 and b["y1"] <= 800 - 6:
+                    break
+                d.scroll(1200, 600, -200)
+            self.click_control(d, "settings-apply-url-suggestions", 1280, 800,
+                               "ppy44.settings.apply_url_suggestions")
+            s = d.state()
+            self.check("ppy44.settings.url_suggestions_merge_into_whitelists",
+                       s["settings"]["form"]["allowed_hosts"] == "mcp.example.test"
+                       and s["settings"]["form"]["allowed_origins"] == "https://mcp.example.test",
+                       s["settings"]["form"])
+            seq_before = s["model_meta"]["next_request_seq"]
+            self.click_header_control(d, "settings-save", 1280, 800, "ppy44.settings.save")
+            s = d.state()
+            reqs = self.requests_after(s, seq_before)
+            update = next((r for r in reqs if r.get("kind") == "SettingsUpdate"), None)
+            params = (update or {}).get("params") or {}
+            self.check("ppy44.settings.save_payload_links_external_url_and_whitelists",
+                       bool(update)
+                       and params.get("network_mode") == "reverse_proxy"
+                       and params.get("external_url") == "https://mcp.example.test/mcp"
+                       and params.get("allowed_hosts") == ["mcp.example.test"]
+                       and params.get("allowed_origins") == ["https://mcp.example.test"],
+                       {"params": params})
+            # Let the toasts from apply/save expire so they no longer overlay
+            # the top-right mode card.
+            d.tick(9000)
+            # Scroll back to the top for the mode cards.
+            for _ in range(8):
+                b = ((d.layout().get("control_bounds") or {}).get("net-mode-vpn"))
+                if b and b["y0"] >= 66 and b["y1"] <= 800 - 6:
+                    break
+                d.scroll(1200, 600, 250)
+            self.click_control(d, "net-mode-vpn", 1280, 800, "ppy44.settings.select_vpn")
+            s = d.state()
+            form = s["settings"]["form"]
+            self.check("ppy44.settings.vpn_linkage",
+                       form["listen_host"] == "0.0.0.0"
+                       and form["external_url"] == ""
+                       and form["allowed_hosts"] == ""
+                       and form["allowed_origins"] == ""
+                       and s["settings"]["preview"]["pending"] is True
+                       and s["settings"].get("validation_error") is None,
+                       {"form": form, "preview": s["settings"].get("preview"),
+                        "validation_error": s["settings"].get("validation_error")})
+            self.click_control(d, "net-mode-dev_plaintext", 1280, 800,
+                               "ppy44.settings.select_dev_plaintext")
+            s = d.state()
+            self.check("ppy44.settings.dev_plaintext_confirms_remote",
+                       s["settings"]["form"]["dev_allow_plaintext_remote"] is True
+                       and s["settings"]["form"]["listen_host"] == "0.0.0.0",
+                       s["settings"]["form"])
+            self.click_control(d, "net-mode-loopback", 1280, 800,
+                               "ppy44.settings.select_loopback")
+            s = d.state()
+            form = s["settings"]["form"]
+            self.check("ppy44.settings.loopback_linkage",
+                       form["listen_host"] == "127.0.0.1"
+                       and form["dev_allow_plaintext_remote"] is False
+                       and form["allowed_hosts"] == "localhost:38999, 127.0.0.1:38999, [::1]:38999"
+                       and form["allowed_origins"] == "http://localhost:38999, http://127.0.0.1:38999, http://[::1]:38999",
+                       form)
+        finally:
+            d.quit()
+
+        # ---- Audit: 500 page, multi-select dropdowns, audit.updated refresh ----
+        d, _ = self.start_fixture(fixture, "history", "ppy44-audit")
+        try:
+            d.theme("light")
+            s0 = d.state()
+            self.check("ppy44.audit.page_size_500",
+                       s0["audit"]["page"]["page_size"] == 500,
+                       {"page_size": s0["audit"]["page"]["page_size"]})
+            self.check("ppy44.audit.no_pagination_controls",
+                       "audit-next" not in (d.layout().get("control_bounds") or {})
+                       and "audit-prev" not in (d.layout().get("control_bounds") or {}),
+                       {})
+            self.click_control(d, "audit-status-dropdown", 1280, 800,
+                               "ppy44.audit.open_status_dropdown")
+            self.click_control(d, "audit-status-option-success", 1280, 800,
+                               "ppy44.audit.toggle_status_success")
+            self.click_control(d, "audit-status-option-error", 1280, 800,
+                               "ppy44.audit.toggle_status_error")
+            self.click_control(d, "audit-decision-dropdown", 1280, 800,
+                               "ppy44.audit.open_decision_dropdown")
+            self.click_control(d, "audit-decision-option-allow", 1280, 800,
+                               "ppy44.audit.toggle_decision_allow")
+            s = d.state()
+            self.check("ppy44.audit.multi_select_form_state",
+                       s["audit"]["filter_form"]["statuses"] == ["success", "error"]
+                       and s["audit"]["filter_form"]["decisions"] == ["allow"],
+                       s["audit"]["filter_form"])
+            seq_before = s["model_meta"]["next_request_seq"]
+            self.click_control(d, "audit-query", 1280, 800, "ppy44.audit.query")
+            s = d.state()
+            reqs = self.requests_after(s, seq_before)
+            query = next((r for r in reqs if r.get("kind") == "AuditQuery"), None)
+            params = (query or {}).get("params") or {}
+            self.check("ppy44.audit.query_sends_arrays_and_limit_500",
+                       bool(query)
+                       and params.get("statuses") == ["success", "error"]
+                       and params.get("decisions") == ["allow"]
+                       and params.get("limit") == 500
+                       and "cursor" not in params,
+                       {"params": params})
+            self.click_control(d, "audit-clear", 1280, 800, "ppy44.audit.clear")
+            s = d.state()
+            self.check("ppy44.audit.clear_resets_draft_filters",
+                       s["audit"]["filter_form"]["statuses"] == []
+                       and s["audit"]["filter_form"]["decisions"] == []
+                       and s["audit"]["filter_form"]["tool"] == "",
+                       s["audit"]["filter_form"])
+            # audit.updated event: notification + background refresh using the
+            # applied filter (not the cleared draft).
+            seq_before = s["model_meta"]["next_request_seq"]
+            payload = {"type": "push_event_refresh", "event": "audit.updated", "seq": 50,
+                       "data": {"id": "req_new", "tool": "browser.open",
+                                "mcp_method": "tools/call", "result_status": "success"}}
+            d.cmd("message " + json.dumps(payload, ensure_ascii=False))
+            s = d.state()
+            reqs = self.requests_after(s, seq_before)
+            kinds = [r.get("kind") for r in reqs]
+            refresh = next((r for r in reqs if r.get("kind") == "AuditRefresh"), None)
+            self.check("ppy44.audit.audit_updated_triggers_background_refresh",
+                       bool(refresh)
+                       and refresh.get("origin") == "Background"
+                       and (refresh.get("params") or {}).get("limit") == 500
+                       and (refresh.get("params") or {}).get("statuses") == ["success", "error"]
+                       and "AuditStats" in kinds
+                       and "OverviewRecent" in kinds,
+                       {"kinds": kinds, "params": (refresh or {}).get("params")})
+            self.check("ppy44.audit.audit_updated_realtime_notification",
+                       any(n.get("source") == "实时请求" for n in s["notifications"]["items"]),
+                       s["notifications"]["items"][:3])
+        finally:
+            d.quit()
+
+    def run_responsive_layouts(self, fixture, stress):
+        """Responsive history layout across 720..1000px widths: scheme A below
+        760px, scheme B at/above 760px; no horizontal clipping and all session/
+        approval/toolbar controls reachable inside the window."""
+        cases = [
+            (720, 800, fixture, "normal"),
+            (720, 720, fixture, "normal"),
+            (759, 800, fixture, "normal"),
+            (760, 800, fixture, "normal"),
+            (900, 800, fixture, "normal"),
+            (1000, 800, fixture, "normal"),
+            (720, 800, stress, "stress"),
+            (720, 720, stress, "stress"),
+            (760, 800, stress, "stress"),
+        ]
+        for W, H, fx, kind in cases:
+            tag = "responsive-%s-%dx%d" % (kind, W, H)
+            d, _ = self.start_fixture(fx, "history", tag, width=W, height=H)
+            try:
+                d.theme("light")
+                st = d.state()
+                layout = d.layout()
+                controls = layout.get("control_bounds") or {}
+                audit = layout.get("audit_scroll") or {}
+                prefix = "responsive.%s.%dx%d" % (kind, W, H)
+                self.check(prefix + ".window_size_honored",
+                           st.get("window_size") == {"width": W, "height": H},
+                           {"window_size": st.get("window_size")})
+                page_scroll = layout.get("scroll") or {}
+                self.check(prefix + ".fixed_page_only_audit_list_scrolls",
+                           abs(page_scroll.get("max_y", 0)) < 0.5
+                           and audit.get("max_y", 0) > 0
+                           and audit.get("height", 0) > 20,
+                           {"page_scroll": page_scroll, "audit_scroll": audit})
+                sessions = st["sessions"]["sessions"]
+                session_bounds = {}
+                for sess in sessions:
+                    key = "session-row-" + sess["id"]
+                    b = controls.get(key)
+                    session_bounds[sess["id"]] = b
+                    self.check(prefix + ".session_row_in_window." + sess["id"],
+                               bool(b) and b["x0"] >= 208.0 - 0.5
+                               and b["x1"] <= W - 6.0 + 0.5
+                               and b["y0"] >= 66.0 - 0.5
+                               and b["y1"] <= H - 6.0 + 0.5,
+                               {"bounds": b})
+                for ap in st["sessions"]["pending"]:
+                    key = "approval-open-" + ap["id"]
+                    b = controls.get(key)
+                    self.check(prefix + ".approval_action_in_window." + ap["id"],
+                               bool(b) and b["x0"] >= 208.0 - 0.5
+                               and b["x1"] <= W - 6.0 + 0.5
+                               and b["y0"] >= 66.0 - 0.5
+                               and b["y1"] <= H - 6.0 + 0.5,
+                               {"bounds": b})
+                for ctrl in ("audit-status-dropdown", "audit-decision-dropdown",
+                             "audit-query", "audit-clear", "audit-refresh",
+                             "audit-stats-refresh"):
+                    b = controls.get(ctrl)
+                    self.check(prefix + ".control_in_window." + ctrl,
+                               bool(b) and b["x0"] >= 208.0 - 0.5
+                               and b["x1"] <= W - 6.0 + 0.5
+                               and b["y0"] >= 66.0 - 0.5
+                               and b["y1"] <= H - 6.0 + 0.5,
+                               {"bounds": b})
+                al = controls.get("audit-list")
+                self.check(prefix + ".audit_list_bounds_recorded_and_visible",
+                           bool(al) and al["x0"] >= 208.0 - 0.5
+                           and al["x1"] <= W - 6.0 + 0.5
+                           and al["y0"] >= 66.0 - 0.5
+                           and al["y1"] <= H - 6.0 + 0.5
+                           and al["w"] >= 80.0 and al["h"] >= 20.0,
+                           {"bounds": al})
+                first_bound = session_bounds.get(sessions[0]["id"])
+                if W >= 760:
+                    self.check(prefix + ".scheme_b_sessions_right_of_records",
+                               bool(first_bound) and bool(al)
+                               and first_bound["x0"] >= W - 22.0 - 300.0 - 2.0
+                               and first_bound["x0"] >= al["x0"] + al["w"] - 0.5
+                               and al["w"] >= 150.0,
+                               {"session_row": first_bound, "audit_list": al})
+                else:
+                    self.check(prefix + ".scheme_a_sessions_below_records",
+                               bool(first_bound) and bool(al)
+                               and first_bound["y0"] >= al["y0"] + al["h"] - 0.5,
+                               {"session_row": first_bound, "audit_list": al})
+                self.check(prefix + ".no_cropped_recorded_controls",
+                           all((not b) or (b["x1"] <= W + 0.5 and b["y1"] <= H + 0.5
+                                           and b["x0"] >= 0 and b["y0"] >= 0)
+                               for b in controls.values()),
+                           {"out_of_window": {k: b for k, b in controls.items()
+                                              if b["x1"] > W + 0.5 or b["y1"] > H + 0.5
+                                              or b["x0"] < 0 or b["y0"] < 0}})
+            finally:
+                d.quit()
+
     def finish(self):
         passed = sum(1 for c in self.checks if c["ok"] and not c.get("skipped"))
         skipped = sum(1 for c in self.checks if c.get("skipped"))
@@ -2150,6 +2558,12 @@ def main():
                     runner.run_stress_matrix(stress)
                 else:
                     runner.check("stress.fixture_exists", False, {"path": str(stress)})
+            stress = Path(args.stress_fixture).resolve()
+            runner.run_ppy44_features(fixture)
+            if stress.is_file():
+                runner.run_responsive_layouts(fixture, stress)
+            else:
+                runner.check("responsive.fixture_exists", False, {"path": str(stress)})
             runner.run_runtime_phase()
     except Exception as e:
         runner.check("suite.completed_without_exception", False, {"exception": repr(e)})

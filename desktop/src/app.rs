@@ -132,7 +132,6 @@ pub(crate) struct AppView {
     prefs_path: PathBuf,
     pub(crate) workspace_scroll: ScrollHandle,
     pub(crate) audit_scroll: ScrollHandle,
-    pub(crate) sessions_scroll: ScrollHandle,
     pub(crate) notifications_open: bool,
     pub(crate) notification_filter: Option<NotificationLevel>,
     saved_notification_revision: u64,
@@ -190,7 +189,6 @@ impl AppView {
             prefs_path,
             workspace_scroll: ScrollHandle::new(),
             audit_scroll: ScrollHandle::new(),
-            sessions_scroll: ScrollHandle::new(),
             notifications_open: false,
             notification_filter: None,
             saved_notification_revision: 0,
@@ -293,6 +291,33 @@ impl AppView {
         element: impl IntoElement,
     ) -> impl IntoElement {
         self.record_control_inner(id, element, true)
+    }
+
+    /// Record a control's child bounds inside a caller-supplied layout wrapper
+    /// (kept identical in production and acceptance builds).
+    pub(crate) fn record_control_in_wrapper(
+        &self,
+        #[cfg_attr(not(feature = "acceptance"), allow(unused_variables))]
+        id: impl Into<String>,
+        wrapper: gpui::Div,
+        element: impl IntoElement,
+    ) -> impl IntoElement {
+        #[cfg(feature = "acceptance")]
+        {
+            let id = id.into();
+            let controls = self.control_bounds.clone();
+            wrapper
+                .on_children_prepainted(move |children, _window, _cx| {
+                    if let Some(bounds) = children.first() {
+                        controls.borrow_mut().insert(id.clone(), *bounds);
+                    }
+                })
+                .child(element)
+        }
+        #[cfg(not(feature = "acceptance"))]
+        {
+            wrapper.child(element)
+        }
     }
 
     fn record_control_inner(
@@ -1119,7 +1144,6 @@ impl AppView {
         }
         self.reset_workspace_scroll();
         self.audit_scroll.set_offset(point(px(0.0), px(0.0)));
-        self.sessions_scroll.set_offset(point(px(0.0), px(0.0)));
         cx.notify();
     }
 
@@ -1247,7 +1271,7 @@ impl Render for AppView {
                 .flex_col()
                 .overflow_hidden()
                 .px(px(22.0))
-                .py(px(16.0))
+                .py(px(10.0))
                 .child(views::render_workspace(
                     self,
                     &model,

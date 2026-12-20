@@ -81,6 +81,14 @@ fn model_json(m: &AppModel) -> Value {
         "decided_at": a.decided_at,
     })).collect();
     let dialog_can_submit = m.sessions.build_decision_params(true).is_ok();
+    let settings_preview = m.settings.form.url_preview();
+    let settings_validation_error = m.settings.form.pre_validate().err();
+    let toast_ids: Vec<u64> = m
+        .notifications
+        .toasts(m.now_unix_ms())
+        .iter()
+        .map(|n| n.id)
+        .collect();
     json!({
         "workspace": format!("{:?}", m.workspace),
         "model_meta": {
@@ -101,6 +109,7 @@ fn model_json(m: &AppModel) -> Value {
         "connection_url": m.current_url(),
         "notifications": {
             "unread": m.notifications.unread_count(),
+            "toasts": toast_ids,
             "items": m.notifications.items.iter().map(|n| json!({
                 "id": n.id, "level": n.level.id(), "source": n.source, "body": n.body,
                 "created_at_ms": n.created_at_ms, "read": n.read, "dismissed": n.dismissed,
@@ -171,6 +180,15 @@ fn model_json(m: &AppModel) -> Value {
             "local_url": m.settings.local_url,
             "effective_url": m.settings.effective_url(),
             "listen_addr": m.settings.listen_addr,
+            "preview": {
+                "local_url": settings_preview.local_url,
+                "access_url": settings_preview.access_url,
+                "pending": settings_preview.pending,
+                "host_suggestion": settings_preview.host_suggestion,
+                "origin_suggestion": settings_preview.origin_suggestion,
+            },
+            "chain_preview": m.settings.form.chain_preview_text(),
+            "validation_error": settings_validation_error,
             "mode_changes": m.settings.mode_changes.iter().map(|c| json!({
                 "field": c.field, "before": c.before, "after": c.after,
             })).collect::<Vec<_>>(),
@@ -338,7 +356,7 @@ fn parse_driver_args() -> (Option<PathBuf>, Option<FixtureScreen>, f32, f32) {
             "--screen" => screen = args.next().and_then(|s| FixtureScreen::parse(&s)),
             "--width" => {
                 if let Some(w) = args.next().and_then(|s| s.parse::<f32>().ok()) {
-                    if w >= 800.0 {
+                    if w >= 600.0 {
                         width = w;
                     }
                 }
@@ -356,7 +374,7 @@ fn parse_driver_args() -> (Option<PathBuf>, Option<FixtureScreen>, f32, f32) {
                     let parts: Vec<&str> = lower.split(['x', '*']).collect();
                     if parts.len() == 2 {
                         if let (Ok(w), Ok(h)) = (parts[0].parse::<f32>(), parts[1].parse::<f32>()) {
-                            if w >= 800.0 && h >= 600.0 {
+                            if w >= 600.0 && h >= 600.0 {
                                 width = w;
                                 height = h;
                             }
@@ -810,21 +828,32 @@ pub fn run_cli() {
             },
             "message" => {
                 let msg: Value = serde_json::from_str(arg).unwrap_or(Value::Null);
+                let mut background_specs = Vec::new();
                 let changed = {
                     let mut m = model.borrow_mut();
-                    match msg.get("type").and_then(|v| v.as_str()) {
-                        Some("push_event") => {
+                    let msg_type = msg.get("type").and_then(|v| v.as_str());
+                    match msg_type {
+                        Some("push_event") | Some("push_event_refresh") => {
                             let ev = crate::ipc::Event {
                                 v: 1,
                                 event: msg.get("event").and_then(|v| v.as_str()).unwrap_or("test.event").to_string(),
                                 seq: msg.get("seq").and_then(|v| v.as_u64()).unwrap_or(0),
                                 data: msg.get("data").cloned(),
                             };
-                            m.push_event(&ev)
+                            let pushed = m.push_event(&ev);
+                            if pushed && msg_type == Some("push_event_refresh") {
+                                background_specs = m.background_specs_for_event(&ev);
+                            }
+                            pushed
                         }
                         _ => false,
                     }
                 };
+                if !background_specs.is_empty() {
+                    let _ = window.update(&mut cx, |view, _window, cx| {
+                        view.send_specs(cx, background_specs);
+                    });
+                }
                 let _ = window.update(&mut cx, |_view, _window, cx| cx.notify());
                 cx.run_until_parked();
                 ok(id, json!({"changed": changed}))
@@ -935,6 +964,8 @@ fn window_theme_json(window: &WindowHandle<AppView>, cx: &mut VisualTestAppConte
                 "mode": view.theme_mode().as_str(),
                 "system_mode": view.system_mode().as_str(),
                 "focused_field": view.focused_field.map(|f| f.key()),
+                "notifications_open": view.notifications_open,
+                "notification_filter": view.notification_filter.map(|l| l.id()),
                 "appearance_notifications": view.appearance_notifications,
                 "appearance_observer_registered": view.appearance_observer_registered(),
                 "render_count": view.render_count,

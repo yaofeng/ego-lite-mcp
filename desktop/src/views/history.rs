@@ -20,8 +20,10 @@ fn stat_tile(label: &str, value: String, tone: StatusTone, theme: &Theme) -> imp
     let (fg, _) = super::tone_colors(theme, tone);
     div()
         .flex_1()
-        .px(px(12.0))
-        .py(px(8.0))
+        .min_w(px(0.0))
+        .overflow_hidden()
+        .px(px(10.0))
+        .py(px(6.0))
         .bg(rgb(theme.surface))
         .border_1()
         .border_color(rgb(theme.border))
@@ -29,7 +31,7 @@ fn stat_tile(label: &str, value: String, tone: StatusTone, theme: &Theme) -> imp
         .flex()
         .flex_col()
         .gap(px(1.0))
-        .child(faint(label, theme))
+        .child(faint(label, theme).truncate())
         .child(
             div()
                 .text_size(px(17.0))
@@ -39,6 +41,7 @@ fn stat_tile(label: &str, value: String, tone: StatusTone, theme: &Theme) -> imp
                     1,
                 )])))
                 .text_color(rgb(if tone == StatusTone::Neutral { theme.text } else { fg }))
+                .truncate()
                 .child(value),
         )
 }
@@ -73,9 +76,15 @@ pub(crate) fn render(
 ) -> impl IntoElement {
     let audit = &model.audit;
     let wide = window_width >= 760.0;
+    let compact_header = window_width < 900.0;
     let offset = model.utc_offset_seconds();
     let now_ms = model.now_unix_ms();
     let fresh_ids = audit.fresh_ids(now_ms);
+    // Content width after the 208px sidebar and 22px horizontal padding on each
+    // side. Scheme B keeps a 300px side panel on desktop but narrows it down to
+    // 210px for 760-900px windows so the record column stays usable.
+    let content_width = (window_width - 208.0 - 44.0).max(0.0);
+    let side_width = (content_width * 0.34).clamp(210.0, 300.0);
 
     let mut root = div()
         .flex_1()
@@ -84,11 +93,11 @@ pub(crate) fn render(
         .w_full()
         .flex()
         .flex_col()
-        .gap(px(10.0))
+        .gap(px(8.0))
         .overflow_hidden();
 
     if let Some(err) = &audit.error {
-        root = root.child(error_box(err, theme));
+        root = root.child(error_box(err, theme).w_full().min_w(px(0.0)));
     }
 
     // ---- Realtime header line ----
@@ -97,30 +106,50 @@ pub(crate) fn render(
     } else {
         "等待刷新".to_string()
     };
+    let header_meta = if compact_header {
+        last_updated.clone()
+    } else {
+        format!("{last_updated} · 最近 500 条")
+    };
     root = root.child(
         div()
             .flex_none()
+            .w_full()
+            .min_w(px(0.0))
             .flex()
             .flex_row()
+            .flex_wrap()
             .items_center()
             .justify_between()
-            .gap(px(8.0))
+            .gap(px(6.0))
             .child(
                 div()
                     .flex()
                     .flex_row()
                     .items_center()
                     .gap(px(8.0))
-                    .child(subheading("活动历史与会话", theme))
-                    .child(status_pill("实时", StatusTone::Success, theme))
-                    .child(faint(
-                        format!("{last_updated} · 最近 500 条"),
-                        theme,
-                    )),
+                    .min_w(px(0.0))
+                    .child(subheading("活动历史与会话", theme).flex_none())
+                    .child(status_pill("实时", StatusTone::Success, theme).flex_none())
+                    .child(faint(header_meta, theme).truncate()),
             )
             .child(
-                secondary_button("audit-refresh", "刷新", theme)
-                    .on_click(cx.listener(|view, _, _, cx| view.history_refresh(cx))),
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .flex_none()
+                    .gap(px(6.0))
+                    .child(view.record_control_flex_none(
+                        "audit-refresh",
+                        secondary_button("audit-refresh", "刷新", theme)
+                            .on_click(cx.listener(|view, _, _, cx| view.history_refresh(cx))),
+                    ))
+                    .child(view.record_control_flex_none(
+                        "audit-stats-refresh",
+                        secondary_button("audit-stats-refresh", "刷新统计", theme)
+                            .on_click(cx.listener(|view, _, _, cx| view.audit_stats(cx))),
+                    )),
             ),
     );
 
@@ -143,66 +172,73 @@ pub(crate) fn render(
     root = root.child(
         div()
             .flex_none()
+            .w_full()
+            .min_w(px(0.0))
             .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(10.0))
-            .child(stat_tile(
-                "记录总数",
-                format!("{}", stats.total),
-                StatusTone::Neutral,
-                theme,
-            ))
-            .child(stat_tile(
-                "错误",
-                format!("{}", stats.error_count),
-                StatusTone::Danger,
-                theme,
-            ))
-            .child(stat_tile(
-                "拒绝",
-                format!("{}", stats.denied_count),
-                StatusTone::Warning,
-                theme,
-            ))
-            .child(stat_tile("平均耗时", avg, StatusTone::Neutral, theme))
+            .flex_col()
+            .gap(px(3.0))
             .child(
                 div()
-                    .flex_none()
+                    .w_full()
+                    .min_w(px(0.0))
                     .flex()
-                    .flex_col()
-                    .items_end()
-                    .gap(px(2.0))
-                    .child(
-                        secondary_button("audit-stats-refresh", "刷新统计", theme)
-                            .on_click(cx.listener(|view, _, _, cx| view.audit_stats(cx))),
-                    )
-                    .child(faint(
-                        if by_status.is_empty() {
-                            "状态分布：—".to_string()
-                        } else {
-                            format!("状态分布：{by_status}")
-                        },
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(stat_tile(
+                        "记录总数",
+                        format!("{}", stats.total),
+                        StatusTone::Neutral,
                         theme,
-                    )),
+                    ))
+                    .child(stat_tile(
+                        "错误",
+                        format!("{}", stats.error_count),
+                        StatusTone::Danger,
+                        theme,
+                    ))
+                    .child(stat_tile(
+                        "拒绝",
+                        format!("{}", stats.denied_count),
+                        StatusTone::Warning,
+                        theme,
+                    ))
+                    .child(stat_tile("平均耗时", avg, StatusTone::Neutral, theme)),
+            )
+            .child(
+                faint(
+                    if by_status.is_empty() {
+                        "状态分布：—".to_string()
+                    } else {
+                        format!("状态分布：{by_status}")
+                    },
+                    theme,
+                )
+                .w_full()
+                .min_w(px(0.0))
+                .truncate(),
             ),
     );
 
-    // ---- Merged filter toolbar (single row, wraps only when needed) ----
+    // ---- Merged filter toolbar (single row, wraps when width is tight) ----
     let filter = &audit.filter_form;
     let mut toolbar = card_bg(theme)
         .flex_none()
-        .p(px(11.0))
+        .w_full()
+        .min_w(px(0.0))
+        .p(px(8.0))
         .flex()
         .flex_col()
-        .gap(px(8.0))
+        .gap(px(6.0))
         .child(
             div()
+                .w_full()
+                .min_w(px(0.0))
                 .flex()
                 .flex_row()
                 .flex_wrap()
                 .items_end()
-                .gap(px(8.0))
+                .gap(px(6.0))
                 .child(labeled_field(
                     "工具名",
                     view,
@@ -236,7 +272,8 @@ pub(crate) fn render(
                         .flex_col()
                         .gap(px(5.0))
                         .child(faint("状态（多选）", theme))
-                        .child(
+                        .child(view.record_control(
+                            "audit-status-dropdown",
                             secondary_button(
                                 "audit-status-dropdown",
                                 format!("{} ⌄", filter.status_label()),
@@ -245,7 +282,7 @@ pub(crate) fn render(
                             .on_click(cx.listener(|view, _, _, cx| {
                                 view.toggle_audit_status_menu(cx)
                             })),
-                        ),
+                        )),
                 )
                 .child(
                     div()
@@ -253,7 +290,8 @@ pub(crate) fn render(
                         .flex_col()
                         .gap(px(5.0))
                         .child(faint("决策（多选）", theme))
-                        .child(
+                        .child(view.record_control(
+                            "audit-decision-dropdown",
                             secondary_button(
                                 "audit-decision-dropdown",
                                 format!("{} ⌄", filter.decision_label()),
@@ -262,21 +300,25 @@ pub(crate) fn render(
                             .on_click(cx.listener(|view, _, _, cx| {
                                 view.toggle_audit_decision_menu(cx)
                             })),
-                        ),
+                        )),
                 )
-                .child(
+                .child(view.record_control_flex_none(
+                    "audit-query",
                     super::button("audit-query", "查询", theme)
                         .on_click(cx.listener(|view, _, _, cx| view.audit_query(cx))),
-                )
-                .child(
+                ))
+                .child(view.record_control_flex_none(
+                    "audit-clear",
                     secondary_button("audit-clear", "清除", theme)
                         .on_click(cx.listener(|view, _, _, cx| view.audit_clear_filters(cx))),
-                )
+                ))
                 .child(faint(format!("匹配 {} 条", audit.page.total), theme)),
         );
 
     if view.audit_status_menu_open {
         let mut options = div()
+            .w_full()
+            .min_w(px(0.0))
             .flex()
             .flex_row()
             .flex_wrap()
@@ -286,18 +328,23 @@ pub(crate) fn render(
         for value in AUDIT_STATUS_VALUES {
             let selected = filter.statuses.iter().any(|v| v == value);
             let v = value.to_string();
-            options = options.child(selectable_chip(
-                named_id("audit-status-option", value),
-                audit_status_label(value),
-                selected,
-                theme,
-                cx.listener(move |view, _, _, cx| view.toggle_audit_status(cx, &v)),
+            options = options.child(view.record_control_flex_none(
+                format!("audit-status-option-{value}"),
+                selectable_chip(
+                    named_id("audit-status-option", value),
+                    audit_status_label(value),
+                    selected,
+                    theme,
+                    cx.listener(move |view, _, _, cx| view.toggle_audit_status(cx, &v)),
+                ),
             ));
         }
         toolbar = toolbar.child(options);
     }
     if view.audit_decision_menu_open {
         let mut options = div()
+            .w_full()
+            .min_w(px(0.0))
             .flex()
             .flex_row()
             .flex_wrap()
@@ -307,12 +354,15 @@ pub(crate) fn render(
         for value in AUDIT_DECISION_VALUES {
             let selected = filter.decisions.iter().any(|v| v == value);
             let v = value.to_string();
-            options = options.child(selectable_chip(
-                named_id("audit-decision-option", value),
-                value,
-                selected,
-                theme,
-                cx.listener(move |view, _, _, cx| view.toggle_audit_decision(cx, &v)),
+            options = options.child(view.record_control_flex_none(
+                format!("audit-decision-option-{value}"),
+                selectable_chip(
+                    named_id("audit-decision-option", value),
+                    value,
+                    selected,
+                    theme,
+                    cx.listener(move |view, _, _, cx| view.toggle_audit_decision(cx, &v)),
+                ),
             ));
         }
         toolbar = toolbar.child(options);
@@ -320,7 +370,17 @@ pub(crate) fn render(
     root = root.child(toolbar);
 
     // ---- Workspace: scheme B (left/right) or scheme A (stacked) ----
-    let records_panel = render_records(view, model, theme, cx, &fresh_ids, offset);
+    let min_list_h = if wide { 220.0 } else { 0.0 };
+    let records_panel = render_records(
+        view,
+        model,
+        theme,
+        cx,
+        &fresh_ids,
+        offset,
+        min_list_h,
+        if wide { px(11.0) } else { px(8.0) },
+    );
     let sessions_panel = super::sessions::render(view, model, theme, cx, wide);
     let mut workspace = div()
         .flex_1()
@@ -328,7 +388,7 @@ pub(crate) fn render(
         .min_w(px(0.0))
         .w_full()
         .flex()
-        .gap(px(10.0))
+        .gap(px(8.0))
         .overflow_hidden();
     if wide {
         workspace = workspace
@@ -345,14 +405,13 @@ pub(crate) fn render(
             )
             .child(
                 div()
-                    .w(px(300.0))
-                    .h_full()
+                    .w(px(side_width))
                     .flex_none()
-                    .min_w(px(260.0))
+                    .min_w(px(0.0))
                     .min_h(px(0.0))
-                    .overflow_hidden()
                     .flex()
                     .flex_col()
+                    .overflow_hidden()
                     .child(sessions_panel),
             );
     } else {
@@ -361,8 +420,9 @@ pub(crate) fn render(
             .child(
                 div()
                     .flex_1()
-                    .min_h(px(260.0))
+                    .min_h(px(0.0))
                     .min_w(px(0.0))
+                    .w_full()
                     .flex()
                     .flex_col()
                     .overflow_hidden()
@@ -372,9 +432,8 @@ pub(crate) fn render(
                 div()
                     .w_full()
                     .flex_none()
-                    .h(px(220.0))
+                    .min_w(px(0.0))
                     .min_h(px(142.0))
-                    .overflow_hidden()
                     .flex()
                     .flex_col()
                     .child(sessions_panel),
@@ -391,24 +450,16 @@ fn render_records(
     cx: &mut Context<AppView>,
     fresh_ids: &[String],
     offset: i64,
+    min_list_h: f32,
+    card_pad: gpui::Pixels,
 ) -> gpui::AnyElement {
     let audit = &model.audit;
-    #[allow(unused_mut)]
-    let mut list = div();
-    #[cfg(feature = "acceptance")]
-    {
-        let controls = view.control_bounds.clone();
-        list = list.on_children_prepainted(move |children, _window, _cx| {
-            if let Some(bounds) = children.first() {
-                controls.borrow_mut().insert("audit-list".to_string(), *bounds);
-            }
-        });
-    }
-    let mut list = list
+    let mut list = div()
         .id("audit-list")
-        .flex_1()
-        .min_h(px(220.0))
+        .w_full()
         .min_w(px(0.0))
+        .flex_1()
+        .min_h(px(0.0))
         .overflow_y_scroll()
         .flex()
         .flex_col()
@@ -417,6 +468,8 @@ fn render_records(
     if audit.page.items.is_empty() {
         list = list.child(
             div()
+                .w_full()
+                .min_w(px(0.0))
                 .py(px(24.0))
                 .flex()
                 .flex_col()
@@ -472,7 +525,9 @@ fn render_records(
         };
         let row_el = div()
             .id(named_id("audit-row", &row.id))
-            .p(px(8.0))
+            .w_full()
+            .min_w(px(0.0))
+            .p(px(7.0))
             .bg(rgb(bg))
             .border_1()
             .border_color(rgb(border))
@@ -481,16 +536,19 @@ fn render_records(
             .on_click(cx.listener(move |view, _, _, cx| view.audit_select(cx, &rid)))
             .flex()
             .flex_col()
-            .gap(px(4.0))
+            .gap(px(3.0))
             .child(
                 div()
+                    .w_full()
+                    .min_w(px(0.0))
                     .flex()
                     .flex_row()
+                    .flex_wrap()
                     .items_center()
-                    .gap(px(8.0))
+                    .gap(px(6.0))
                     .child(
                         div()
-                            .w(px(54.0))
+                            .w(px(48.0))
                             .flex_none()
                             .text_size(px(10.5))
                             .font_family(crate::theme::mono_font_family())
@@ -499,7 +557,7 @@ fn render_records(
                     )
                     .child(
                         div()
-                            .w(px(116.0))
+                            .w(px(84.0))
                             .flex_none()
                             .text_size(px(11.5))
                             .font_weight(FontWeight::SEMIBOLD)
@@ -511,7 +569,7 @@ fn render_records(
                     .child(
                         div()
                             .flex_1()
-                            .min_w(px(0.0))
+                            .min_w(px(48.0))
                             .text_size(px(10.5))
                             .font_family(crate::theme::mono_font_family())
                             .text_color(rgb(theme.text_muted))
@@ -534,17 +592,39 @@ fn render_records(
             )
             .child(
                 div()
+                    .w_full()
+                    .min_w(px(0.0))
                     .flex()
                     .flex_row()
                     .flex_wrap()
                     .items_center()
-                    .gap(px(10.0))
-                    .child(faint(format!("Key {key_label}"), theme))
-                    .child(faint(format!("会话 {session_label}"), theme))
-                    .child(faint(format!("远端 {remote}"), theme))
-                    .child(faint(format!("协议/传输 {transport}"), theme))
+                    .gap(px(8.0))
+                    .child(
+                        faint(format!("Key {key_label}"), theme)
+                            .max_w(px(220.0))
+                            .truncate(),
+                    )
+                    .child(
+                        faint(format!("会话 {session_label}"), theme)
+                            .max_w(px(220.0))
+                            .truncate(),
+                    )
+                    .child(
+                        faint(format!("远端 {remote}"), theme)
+                            .max_w(px(220.0))
+                            .truncate(),
+                    )
+                    .child(
+                        faint(format!("协议/传输 {transport}"), theme)
+                            .max_w(px(220.0))
+                            .truncate(),
+                    )
                     .when(!row.error_code.is_empty(), |d| {
-                        d.child(faint(format!("错误 {}", row.error_code), theme))
+                        d.child(
+                            faint(format!("错误 {}", row.error_code), theme)
+                                .max_w(px(220.0))
+                                .truncate(),
+                        )
                     }),
             );
         list = list.child(row_el);
@@ -553,23 +633,44 @@ fn render_records(
         }
     }
     let list = list.track_scroll(&view.audit_scroll);
+    let list_wrapped = view.record_control_in_wrapper(
+        "audit-list",
+        div()
+            .w_full()
+            .min_w(px(0.0))
+            .flex_1()
+            .min_h(px(min_list_h))
+            .flex()
+            .flex_col()
+            .overflow_hidden(),
+        list,
+    );
     card_bg(theme)
-        .flex_1()
+        .w_full()
         .min_w(px(0.0))
+        .flex_1()
         .min_h(px(0.0))
         .overflow_hidden()
-        .p(px(12.0))
+        .p(card_pad)
         .flex()
         .flex_col()
-        .gap(px(8.0))
+        .gap(px(6.0))
         .child(
             div()
+                .w_full()
+                .min_w(px(0.0))
                 .flex_none()
                 .flex()
                 .flex_row()
                 .items_center()
                 .justify_between()
-                .child(subheading("请求记录（参数/结果摘要已脱敏）", theme))
+                .gap(px(6.0))
+                .child(
+                    subheading("请求记录（参数/结果摘要已脱敏）", theme)
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .truncate(),
+                )
                 .child(faint(
                     format!(
                         "显示 {} / 匹配 {} 条",
@@ -577,9 +678,10 @@ fn render_records(
                         audit.page.total
                     ),
                     theme,
-                )),
+                )
+                .flex_none()),
         )
-        .child(list)
+        .child(list_wrapped)
         .into_any_element()
 }
 
@@ -616,18 +718,27 @@ pub(crate) fn render_detail(
 ) -> impl IntoElement {
     let mut detail = card_bg(theme)
         .w_full()
-        .p(px(12.0))
+        .min_w(px(0.0))
+        .p(px(10.0))
         .bg(rgb(theme.surface_alt))
         .flex()
         .flex_col()
-        .gap(px(8.0))
-        .child(subheading(format!("记录详情：{}", row.id), theme))
+        .gap(px(7.0))
+        .overflow_hidden()
+        .child(
+            subheading(format!("记录详情：{}", row.id), theme)
+                .w_full()
+                .min_w(px(0.0))
+                .truncate(),
+        )
         .child(
             div()
+                .w_full()
+                .min_w(px(0.0))
                 .flex()
                 .flex_row()
                 .flex_wrap()
-                .gap(px(12.0))
+                .gap(px(10.0))
                 .child(faint(
                     format!(
                         "method {}",
@@ -674,28 +785,36 @@ pub(crate) fn render_detail(
                 ))
                 .child(faint(format!("duration {} ms", row.duration_ms), theme)),
         )
-        .child(faint(
-            format!(
-                "key={}（{}） session={} profile={} protocol={} transport={} remote={}",
-                row.key_id,
-                row.key_name,
-                row.browser_session_id,
-                row.profile,
-                row.protocol_version,
-                row.transport_mode,
-                row.remote_addr
-            ),
-            theme,
-        ))
+        .child(
+            faint(
+                format!(
+                    "key={}（{}） session={} profile={} protocol={} transport={} remote={}",
+                    row.key_id,
+                    row.key_name,
+                    row.browser_session_id,
+                    row.profile,
+                    row.protocol_version,
+                    row.transport_mode,
+                    row.remote_addr
+                ),
+                theme,
+            )
+            .w_full()
+            .min_w(px(0.0))
+            .truncate(),
+        )
         .child(subheading("脱敏参数（params_redacted）", theme))
         .child(
             div()
-                .p(px(9.0))
+                .w_full()
+                .min_w(px(0.0))
+                .p(px(8.0))
                 .bg(rgb(theme.mono_bg))
                 .rounded(px(8.0))
                 .text_size(px(11.0))
                 .font_family(crate::theme::mono_font_family())
                 .text_color(rgb(theme.text_muted))
+                .overflow_hidden()
                 .child(if row.params_redacted.is_empty() {
                     "{}".to_string()
                 } else {
@@ -705,12 +824,15 @@ pub(crate) fn render_detail(
         .child(subheading("结果摘要（result_summary，白名单元数据）", theme))
         .child(
             div()
-                .p(px(9.0))
+                .w_full()
+                .min_w(px(0.0))
+                .p(px(8.0))
                 .bg(rgb(theme.mono_bg))
                 .rounded(px(8.0))
                 .text_size(px(11.0))
                 .font_family(crate::theme::mono_font_family())
                 .text_color(rgb(theme.text_muted))
+                .overflow_hidden()
                 .child(if row.result_summary.is_empty() {
                     "{}".to_string()
                 } else {
@@ -721,8 +843,11 @@ pub(crate) fn render_detail(
         let shot_id = row.screenshot_id.clone();
         detail = detail.child(
             div()
+                .w_full()
+                .min_w(px(0.0))
                 .flex()
                 .flex_row()
+                .flex_wrap()
                 .items_center()
                 .gap(px(8.0))
                 .child(
@@ -731,26 +856,33 @@ pub(crate) fn render_detail(
                             view.audit_screenshot(cx, &shot_id)
                         })),
                 )
-                .child(faint(format!("screenshot_id={}", row.screenshot_id), theme)),
+                .child(
+                    faint(format!("screenshot_id={}", row.screenshot_id), theme)
+                        .truncate(),
+                ),
         );
     }
     if let Some(preview) = &model.audit.screenshot {
         if row.screenshot_id.is_empty() || row.screenshot_id == preview.id {
             detail = detail
-                .child(info_box(
-                    &format!(
-                        "截图 {} · {} · {} 字节",
-                        preview.id, preview.mime, preview.size_bytes
-                    ),
-                    theme,
-                ))
+                .child(
+                    info_box(
+                        &format!(
+                            "截图 {} · {} · {} 字节",
+                            preview.id, preview.mime, preview.size_bytes
+                        ),
+                        theme,
+                    )
+                    .w_full()
+                    .min_w(px(0.0)),
+                )
                 .child(
                     div()
                         .border_1()
                         .border_color(rgb(theme.border))
                         .rounded(px(9.0))
                         .p(px(4.0))
-                        .child(img(preview.path.clone()).max_w(px(420.0))),
+                        .child(img(preview.path.clone()).max_w(px(260.0))),
                 );
         }
     }

@@ -34,6 +34,7 @@ fn in_card(
     };
     div()
         .flex_1()
+        .min_w(px(96.0))
         .h(px(78.0))
         .px(px(14.0))
         .py(px(10.0))
@@ -116,7 +117,9 @@ pub(crate) fn render(
     model: &AppModel,
     theme: &Theme,
     cx: &mut Context<AppView>,
+    window_width: f32,
 ) -> impl IntoElement {
+    let narrow = window_width < 900.0;
     let now_unix = model.now_unix();
     let offset = model.utc_offset_seconds();
     let metrics = ov::metrics(model);
@@ -169,13 +172,14 @@ pub(crate) fn render(
         .rounded(px(14.0))
         .flex()
         .flex_row()
+        .flex_wrap()
         .items_center()
         .gap(px(16.0));
     hero = hero.child(
         div()
-            .w(px(232.0))
+            .w(px(200.0))
             .flex_none()
-            .min_w(px(0.0))
+            .min_w(px(160.0))
             .flex()
             .flex_col()
             .gap(px(3.0))
@@ -216,7 +220,7 @@ pub(crate) fn render(
     hero = hero.child(
         div()
             .flex_1()
-            .min_w(px(0.0))
+            .min_w(px(180.0))
             .flex()
             .flex_col()
             .gap(px(4.0))
@@ -343,6 +347,7 @@ pub(crate) fn render(
         div()
             .flex()
             .flex_row()
+            .flex_wrap()
             .gap(px(13.0))
             .w_full()
             .child(in_card(
@@ -605,8 +610,11 @@ pub(crate) fn render(
                 .py(px(6.0))
                 .child(
                     div()
+                        .w_full()
+                        .min_w(px(0.0))
                         .flex()
                         .flex_row()
+                        .flex_wrap()
                         .items_center()
                         .gap(px(10.0))
                         .child(
@@ -920,8 +928,25 @@ pub(crate) fn render(
     }
     right = right.child(clients_card);
 
-    content = content
-        .child(div().flex().flex_row().gap(px(15.0)).items_start().child(left).child(right));
+    let main = if narrow {
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(15.0))
+            .w_full()
+            .child(left)
+            .child(right)
+    } else {
+        div()
+            .flex()
+            .flex_row()
+            .gap(px(15.0))
+            .items_start()
+            .w_full()
+            .child(left)
+            .child(right)
+    };
+    content = content.child(main);
     content
 }
 

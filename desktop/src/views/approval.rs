@@ -280,6 +280,7 @@ pub(crate) fn render_dialog(
         .id("approval-overlay")
         .absolute()
         .inset_0()
+        .occlude()
         .flex()
         .items_center()
         .justify_center()

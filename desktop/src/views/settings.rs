@@ -82,39 +82,61 @@ pub(crate) fn render(
             (theme.surface_alt, theme.border)
         };
         let m = mode.to_string();
-        modes = modes.child(
-            div()
-                .id(super::named_id("net-mode", mode))
-                .flex_1()
-                .min_w(px(170.0))
-                .p(px(10.0))
-                .bg(rgb(bg))
-                .border_1()
-                .border_color(rgb(border))
-                .rounded(px(10.0))
-                .cursor_pointer()
-                .on_click(cx.listener(move |view, _, _, cx| view.set_network_mode(cx, &m)))
-                .flex()
-                .flex_col()
-                .gap(px(4.0))
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(6.0))
-                        .child(risk_badge(r.level, theme))
-                        .child(
-                            div()
-                                .text_size(px(12.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(if selected { theme.accent } else { theme.text }))
-                                .child(s.title),
-                        ),
-                )
-                .child(faint(s.allowed_addresses, theme))
-                .child(faint(s.transport, theme)),
-        );
+        let card = div()
+            .id(super::named_id("net-mode", mode))
+            .w_full()
+            .min_w(px(0.0))
+            .p(px(10.0))
+            .bg(rgb(bg))
+            .border_1()
+            .border_color(rgb(border))
+            .rounded(px(10.0))
+            .cursor_pointer()
+            .on_click(cx.listener(move |view, _, _, cx| view.set_network_mode(cx, &m)))
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .child(
+                div()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(risk_badge(r.level, theme).flex_none())
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(if selected { theme.accent } else { theme.text }))
+                            .truncate()
+                            .child(s.title),
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .text_size(px(11.0))
+                    .text_color(rgb(theme.text_faint))
+                    .child(s.allowed_addresses),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .text_size(px(11.0))
+                    .text_color(rgb(theme.text_faint))
+                    .child(s.transport),
+            );
+        modes = modes.child(view.record_control_in_wrapper(
+            format!("net-mode-{mode}"),
+            div().flex_1().min_w(px(170.0)).flex().flex_col(),
+            card,
+        ));
     }
     config = config.child(modes);
 
@@ -161,13 +183,10 @@ pub(crate) fn render(
     } else {
         preview.local_url.clone()
     };
-    let access_display = if preview.access_url.is_empty() {
-        "未设置可复制的外部接入 URL".to_string()
-    } else {
-        preview.access_url.clone()
-    };
     config = config.child(
         div()
+            .w_full()
+            .min_w(px(0.0))
             .p(px(11.0))
             .bg(rgb(theme.mono_bg))
             .rounded(px(9.0))
@@ -177,16 +196,11 @@ pub(crate) fn render(
             .child(faint("配置链路预览（保存后生效）", theme))
             .child(
                 div()
+                    .w_full()
+                    .min_w(px(0.0))
                     .text_size(px(11.5))
                     .text_color(rgb(theme.text))
-                    .child(format!(
-                        "监听模式 {} → 监听 IP/端口 {}:{} → 本机服务地址 {} → 外部接入 URL {} → allowed_hosts / allowed_origins 校验",
-                        summary.title,
-                        form.listen_host.trim(),
-                        form.listen_port.trim(),
-                        local_display,
-                        access_display
-                    )),
+                    .child(form.chain_preview_text()),
             ),
     );
 
@@ -289,26 +303,35 @@ pub(crate) fn render(
                                 .flex_row()
                                 .flex_wrap()
                                 .gap(px(6.0))
-                                .child(selectable_chip(
+                                .child(view.record_control_flex_none(
                                     "settings-host-loopback",
-                                    "127.0.0.1",
-                                    form.listen_host.trim() == "127.0.0.1",
-                                    theme,
-                                    cx.listener(|view, _, _, cx| view.set_listen_host(cx, "127.0.0.1")),
+                                    selectable_chip(
+                                        "settings-host-loopback",
+                                        "127.0.0.1",
+                                        form.listen_host.trim() == "127.0.0.1",
+                                        theme,
+                                        cx.listener(|view, _, _, cx| view.set_listen_host(cx, "127.0.0.1")),
+                                    ),
                                 ))
-                                .child(selectable_chip(
+                                .child(view.record_control_flex_none(
                                     "settings-host-v4-any",
-                                    "0.0.0.0",
-                                    form.listen_host.trim() == "0.0.0.0",
-                                    theme,
-                                    cx.listener(|view, _, _, cx| view.set_listen_host(cx, "0.0.0.0")),
+                                    selectable_chip(
+                                        "settings-host-v4-any",
+                                        "0.0.0.0",
+                                        form.listen_host.trim() == "0.0.0.0",
+                                        theme,
+                                        cx.listener(|view, _, _, cx| view.set_listen_host(cx, "0.0.0.0")),
+                                    ),
                                 ))
-                                .child(selectable_chip(
+                                .child(view.record_control_flex_none(
                                     "settings-host-v6-any",
-                                    "::",
-                                    form.listen_host.trim() == "::",
-                                    theme,
-                                    cx.listener(|view, _, _, cx| view.set_listen_host(cx, "::")),
+                                    selectable_chip(
+                                        "settings-host-v6-any",
+                                        "::",
+                                        form.listen_host.trim() == "::",
+                                        theme,
+                                        cx.listener(|view, _, _, cx| view.set_listen_host(cx, "::")),
+                                    ),
                                 )),
                         ),
                 ),
@@ -324,13 +347,16 @@ pub(crate) fn render(
         ));
 
     if form.network_mode == "dev_plaintext" {
-        config = config.child(checkbox_row(
+        config = config.child(view.record_control(
             "dev-allow-remote",
-            "我确认允许非回环地址上的开发明文 HTTP（dev_allow_plaintext_remote）",
-            form.dev_allow_plaintext_remote,
-            theme,
-            cx,
-            |view, cx| view.toggle_dev_allow(cx),
+            checkbox_row(
+                "dev-allow-remote",
+                "我确认允许非回环地址上的开发明文 HTTP（dev_allow_plaintext_remote）",
+                form.dev_allow_plaintext_remote,
+                theme,
+                cx,
+                |view, cx| view.toggle_dev_allow(cx),
+            ),
         ));
     }
 
@@ -378,10 +404,11 @@ pub(crate) fn render(
                 .gap(px(8.0))
                 .flex_wrap()
                 .child(faint(suggestion_text, theme))
-                .child(
+                .child(view.record_control_flex_none(
+                    "settings-apply-url-suggestions",
                     secondary_button("settings-apply-url-suggestions", "应用 URL 建议到白名单", theme)
                         .on_click(cx.listener(|view, _, _, cx| view.apply_url_suggestions(cx))),
-                ),
+                )),
         );
     }
 

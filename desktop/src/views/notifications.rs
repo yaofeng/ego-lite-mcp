@@ -25,6 +25,7 @@ fn local_hms_ms(ts_ms: i64, utc_offset_seconds: i64) -> String {
 }
 
 fn toast_card(
+    view: &AppView,
     item: &NotificationItem,
     offset: i64,
     theme: &Theme,
@@ -78,9 +79,11 @@ fn toast_card(
                         .child(item.body.clone()),
                 ),
         )
-        .child(
+        .child(view.record_control_flex_none(
+            format!("toast-dismiss-{id}"),
             div()
                 .id(named_id("toast-dismiss", &id.to_string()))
+                .occlude()
                 .flex_none()
                 .w(px(20.0))
                 .h(px(20.0))
@@ -95,11 +98,11 @@ fn toast_card(
                     view.dismiss_notification(cx, id)
                 }))
                 .child("×"),
-        )
+        ))
 }
 
 pub(crate) fn render_toasts(
-    _view: &AppView,
+    view: &AppView,
     model: &AppModel,
     theme: &Theme,
     cx: &mut Context<AppView>,
@@ -120,7 +123,7 @@ pub(crate) fn render_toasts(
         .flex_col()
         .gap(px(8.0));
     for item in toasts {
-        stack = stack.child(toast_card(item, offset, theme, cx));
+        stack = stack.child(toast_card(view, item, offset, theme, cx));
     }
     stack.into_any_element()
 }
@@ -190,7 +193,8 @@ pub(crate) fn render_drawer(
                             .child(format!("未读 {unread}")),
                     ),
             )
-            .child(
+            .child(view.record_control_flex_none(
+                "notifications-close",
                 div()
                     .id("notifications-close")
                     .w(px(26.0))
@@ -207,7 +211,7 @@ pub(crate) fn render_drawer(
                         view.close_notifications_drawer(cx)
                     }))
                     .child("×"),
-            ),
+            )),
     );
 
     drawer = drawer.child(
@@ -218,36 +222,44 @@ pub(crate) fn render_drawer(
             .flex_row()
             .items_center()
             .gap(px(8.0))
-            .child(
+            .child(view.record_control_flex_none(
+                "notifications-mark-all-read",
                 secondary_button("notifications-mark-all-read", "全部标记已读", theme)
                     .on_click(cx.listener(|view, _, _, cx| {
                         view.mark_all_notifications_read(cx)
                     })),
-            )
-            .child(
+            ))
+            .child(view.record_control_flex_none(
+                "notifications-clear",
                 secondary_button("notifications-clear", "清空历史", theme)
                     .on_click(cx.listener(|view, _, _, cx| view.clear_notifications(cx))),
-            ),
+            )),
     );
 
     let mut filters = div().px(px(16.0)).py(px(10.0)).flex().flex_row().flex_wrap().gap(px(6.0));
-    filters = filters.child(selectable_chip(
+    filters = filters.child(view.record_control_flex_none(
         "notifications-filter-all",
-        "全部",
-        filter.is_none(),
-        theme,
-        cx.listener(|view, _, _, cx| view.set_notification_filter(cx, None)),
+        selectable_chip(
+            "notifications-filter-all",
+            "全部",
+            filter.is_none(),
+            theme,
+            cx.listener(|view, _, _, cx| view.set_notification_filter(cx, None)),
+        ),
     ));
     for level in NotificationLevel::ALL {
         let selected = filter == Some(level);
-        filters = filters.child(selectable_chip(
+        filters = filters.child(view.record_control_flex_none(
             format!("notifications-filter-{}", level.id()),
-            level.label(),
-            selected,
-            theme,
-            cx.listener(move |view, _, _, cx| {
-                view.set_notification_filter(cx, Some(level))
-            }),
+            selectable_chip(
+                format!("notifications-filter-{}", level.id()),
+                level.label(),
+                selected,
+                theme,
+                cx.listener(move |view, _, _, cx| {
+                    view.set_notification_filter(cx, Some(level))
+                }),
+            ),
         ));
     }
     drawer = drawer.child(filters);
@@ -341,6 +353,7 @@ pub(crate) fn render_drawer(
         .id("notifications-overlay")
         .absolute()
         .inset_0()
+        .occlude()
         .flex()
         .flex_row()
         .child(backdrop)

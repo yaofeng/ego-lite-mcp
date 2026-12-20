@@ -144,14 +144,15 @@ func (s *stubEgo) setBlock(op string) chan struct{} {
 
 func freeAddr(t *testing.T) (string, int) {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	// Probe on the wildcard address so the chosen port is free for both
+	// loopback and 0.0.0.0/:: listeners used by subsequent tests.
+	ln, err := net.Listen("tcp", "0.0.0.0:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	addr := ln.Addr().String()
 	port := ln.Addr().(*net.TCPAddr).Port
 	_ = ln.Close()
-	return addr, port
+	return net.JoinHostPort("127.0.0.1", fmt.Sprint(port)), port
 }
 
 func openTestApp(t *testing.T, egoRunner session.EgoRunner) *App {
@@ -915,15 +916,24 @@ func TestSettingsURLFieldsAndExternalURL(t *testing.T) {
 	}
 
 	// VPN wildcard listen has no unique client URL unless external_url is set.
-	_, wildcardPort := freeAddr(t)
-	updated, ierr = callIPC(t, a, "settings.update", map[string]any{
-		"network_mode":  "vpn",
-		"listen_host":   "0.0.0.0",
-		"listen_port":   wildcardPort,
-		"external_url":  "",
-	})
-	if ierr != nil {
-		t.Fatalf("vpn wildcard update: %v", ierr)
+	// Retry with a fresh ephemeral port if another test/process grabbed it
+	// between the probe and the bind.
+	var wildcardPort int
+	for attempt := 0; ; attempt++ {
+		wildcardPort = 0
+		_, wildcardPort = freeAddr(t)
+		updated, ierr = callIPC(t, a, "settings.update", map[string]any{
+			"network_mode": "vpn",
+			"listen_host":  "0.0.0.0",
+			"listen_port":  wildcardPort,
+			"external_url": "",
+		})
+		if ierr == nil {
+			break
+		}
+		if ierr.Code != "listen_failed" || attempt >= 4 {
+			t.Fatalf("vpn wildcard update: %v", ierr)
+		}
 	}
 	if updated["url"] != "" {
 		t.Errorf("vpn wildcard url = %v, want empty", updated["url"])

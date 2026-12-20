@@ -464,6 +464,32 @@ impl SettingsForm {
         Ok(())
     }
 
+    /// Human-readable configuration chain shown above the URL rows. Empty URL
+    /// states use the short "待配置" placeholder (never the copy-button empty
+    /// state copy).
+    pub fn chain_preview_text(&self) -> String {
+        let summary = network_mode_summary(&self.network_mode);
+        let preview = self.url_preview();
+        let local = if preview.local_url.is_empty() {
+            "待配置".to_string()
+        } else {
+            preview.local_url.clone()
+        };
+        let access = if preview.access_url.is_empty() {
+            "待配置".to_string()
+        } else {
+            preview.access_url.clone()
+        };
+        format!(
+            "监听模式 {} → 监听 IP/端口 {}:{} → 本机服务地址 {} → 外部接入 URL {} → allowed_hosts / allowed_origins 校验",
+            summary.title,
+            self.listen_host.trim(),
+            self.listen_port.trim(),
+            local,
+            access
+        )
+    }
+
     /// Live URL preview computed from the current draft values.
     pub fn url_preview(&self) -> UrlPreview {
         let host = self.listen_host.trim();
@@ -1075,4 +1101,18 @@ mod tests {
         assert!(last.contains("0.0.0.0:38471"), "{last}");
     }
 
+    #[test]
+    fn chain_preview_uses_short_placeholder_for_empty_url() {
+        let mut state = SettingsState::new();
+        state.form.listen_port = "38999".into();
+        state.apply_network_mode("reverse_proxy");
+        let text = state.form.chain_preview_text();
+        assert!(text.contains("外部接入 URL 待配置"), "{text}");
+        assert!(!text.contains("未设置可复制的外部接入 URL"), "{text}");
+        assert!(text.contains("http://127.0.0.1:38999/mcp"), "{text}");
+        state.form.external_url = "https://mcp.example.test/mcp".into();
+        let text = state.form.chain_preview_text();
+        assert!(text.contains("外部接入 URL https://mcp.example.test/mcp"), "{text}");
+        assert!(!text.contains("待配置"), "{text}");
+    }
 }
