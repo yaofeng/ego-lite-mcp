@@ -226,3 +226,10 @@ EGOMCP_EGO_BROWSER_PATH="$PWD/bin/fakeego" \
   - 面板内状态/决策多选包含「全选 / 清空」与逐项复选框；查询或清除后自动收起面板，Esc/再次点击「筛选」关闭并同步收起下拉。
 - **统一行为**：查询应用当前筛选草稿并刷新列表/统计；实时事件只更新已应用筛选结果，不改写草稿；清除恢复全部默认值并立即刷新未筛选列表/统计。`acceptance.rs` 暴露 `audit.labels` 与 `audit_filter_panel_open` / 菜单状态，并在每帧重新收集 `control_bounds`（关闭后的面板/下拉不再残留旧 bounds）。
 - **验收**：`scripts/ui-theme-acceptance.py` 新增 `run_audit_filter_toolbar`（1280 方案 A 单行/分隔线/排序/500+ 上限；720×720 方案 B 摘要、悬浮面板不压缩列表、单列、全选/清空、查询摘要与清除刷新；新增 `1280x800-scheme-a-filter-toolbar.png`、`720x720-scheme-b-filter-panel.png`、`720x720-scheme-b-summary-active.png` 截图）并扩展 `run_responsive_layouts` 覆盖 720–1120px（含 1119/1120 临界宽度、760 两列/单列切换与 720×720 悬浮面板可达性）。
+
+## PPY-44 复测收尾修复（R-04 / R-05 / R-06 / R-07）
+
+- **R-04（Esc 关闭浮层）**：`AppView::handle_escape()` 在原有 Profile 弹窗/下拉之后覆盖筛选浮层：按 Esc 同步关闭方案 A 状态/决策多选下拉，以及方案 B 筛选面板与其内部已展开的下拉（关闭面板后不残留展开的下拉状态与旧 `control_bounds`）；再次点击筛选、查询、清除行为保持不变。`run_audit_filter_toolbar` 新增方案 A 下拉与方案 B 面板/面板+下拉的 Esc 断言。
+- **R-05（概览复制按钮 inline）**：`overview-url` 外层不再使用 `flex_1` 撑满整行，文本容器按内容宽度显示并在空间不足时截断；复制图标紧邻 URL 文本后（间距 6px），长 URL 压力夹具下同样截断并保持按钮在窗口内可达。`run_overview_icon_actions` 将间距断言收紧至 `<=8.5px` 并新增 `1280x800-copy-inline.png` 截图与压力夹具（1280/720）断言。
+- **R-06（白名单 900px 断点）**：设置页 `allowed_hosts` / `allowed_origins` 改为严格按窗口宽度断点：`≥900px` 并排等宽（`flex_1`），`<900px` 折为等宽整行（`flex_col` 全宽）。`run_settings_layout` 新增 899/820px 用例与 `whitelist_wrap_threshold_900` 断言。
+- **R-07（设置页说明文字换行）**：顶部「监听模式与接入配置」说明文字改为 `flex_1 + min_w(0) + w_full` 约束宽度，720px 下在卡片内折为两行，不再溢出右边框；验收驱动记录 `settings-config-panel` / `settings-config-description` bounds，`run_settings_layout` 新增 `config_description_inside_panel`、窄窗换行断言与 `720x800-settings-config-wrapped.png` 截图。

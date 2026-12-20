@@ -306,10 +306,9 @@ pub(crate) fn render(
                     .gap(px(6.0))
                     .child(view.record_control_in_wrapper(
                         "overview-url",
-                        div().flex_1().min_w(px(0.0)).flex().flex_col(),
+                        div().min_w(px(0.0)).flex().flex_col().overflow_hidden(),
                         div()
                             .id("overview-url")
-                            .w_full()
                             .min_w(px(0.0))
                             .truncate()
                             .text_size(px(15.0))

@@ -81,16 +81,22 @@ pub(crate) fn render(
         .gap(px(12.0))
         .child(
             div()
+                .w_full()
+                .min_w(px(0.0))
                 .flex()
                 .flex_row()
-                .items_center()
-                .justify_between()
-                .flex_wrap()
+                .items_start()
                 .gap(px(8.0))
-                .child(subheading("监听模式与接入配置", theme))
-                .child(faint(
-                    "选择模式会立即更新监听 IP、Host 白名单、allowed_origins 与外部接入 URL 草稿，保存后生效",
-                    theme,
+                .child(subheading("监听模式与接入配置", theme).flex_none())
+                .child(view.record_control_in_wrapper(
+                    "settings-config-description",
+                    div().flex_1().min_w(px(0.0)),
+                    faint(
+                        "选择模式会立即更新监听 IP、Host 白名单、allowed_origins 与外部接入 URL 草稿，保存后生效",
+                        theme,
+                    )
+                    .w_full()
+                    .min_w(px(0.0)),
                 )),
         );
     if let Some(err) = &settings.error {
@@ -460,45 +466,86 @@ pub(crate) fn render(
     let host_suggestion = preview.host_suggestion.clone();
     let origin_suggestion = preview.origin_suggestion.clone();
     let has_suggestion = host_suggestion.is_some() || origin_suggestion.is_some();
-    let whitelist_row = div()
-        .w_full()
-        .min_w(px(0.0))
-        .flex()
-        .flex_row()
-        .flex_wrap()
-        .gap(px(12.0))
-        .child(
-            div()
-                .flex_1()
-                .min_w(px(260.0))
-                .flex()
-                .flex_col()
-                .child(settings_field(
-                    "allowed_hosts（可选，逗号或换行分隔）",
-                    view,
-                    model,
-                    theme,
-                    TextFieldId::SettingsAllowedHosts,
-                    "mcp.example.test",
-                    cx,
-                )),
-        )
-        .child(
-            div()
-                .flex_1()
-                .min_w(px(260.0))
-                .flex()
-                .flex_col()
-                .child(settings_field(
-                    "allowed_origins（可选，逗号或换行分隔）",
-                    view,
-                    model,
-                    theme,
-                    TextFieldId::SettingsAllowedOrigins,
-                    "https://app.example.test",
-                    cx,
-                )),
-        );
+    let whitelist_row = if window_width >= 900.0 {
+        div()
+            .w_full()
+            .min_w(px(0.0))
+            .flex()
+            .flex_row()
+            .items_start()
+            .gap(px(12.0))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .flex()
+                    .flex_col()
+                    .child(settings_field(
+                        "allowed_hosts（可选，逗号或换行分隔）",
+                        view,
+                        model,
+                        theme,
+                        TextFieldId::SettingsAllowedHosts,
+                        "mcp.example.test",
+                        cx,
+                    )),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .flex()
+                    .flex_col()
+                    .child(settings_field(
+                        "allowed_origins（可选，逗号或换行分隔）",
+                        view,
+                        model,
+                        theme,
+                        TextFieldId::SettingsAllowedOrigins,
+                        "https://app.example.test",
+                        cx,
+                    )),
+            )
+    } else {
+        div()
+            .w_full()
+            .min_w(px(0.0))
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .child(
+                div()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .flex()
+                    .flex_col()
+                    .child(settings_field(
+                        "allowed_hosts（可选，逗号或换行分隔）",
+                        view,
+                        model,
+                        theme,
+                        TextFieldId::SettingsAllowedHosts,
+                        "mcp.example.test",
+                        cx,
+                    )),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .flex()
+                    .flex_col()
+                    .child(settings_field(
+                        "allowed_origins（可选，逗号或换行分隔）",
+                        view,
+                        model,
+                        theme,
+                        TextFieldId::SettingsAllowedOrigins,
+                        "https://app.example.test",
+                        cx,
+                    )),
+            )
+    };
     config = config.child(view.record_control_in_wrapper(
         "settings-whitelist-row",
         div().w_full().min_w(px(0.0)).flex().flex_col(),
@@ -562,7 +609,11 @@ pub(crate) fn render(
         }
         config = config.child(changes_box);
     }
-    content = content.child(config);
+    content = content.child(view.record_control_in_wrapper(
+        "settings-config-panel",
+        div().w_full().min_w(px(0.0)),
+        config,
+    ));
 
     // Data policy card (unchanged behavior, trimmed layout).
     let shot_row = div()

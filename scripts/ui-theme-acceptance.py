@@ -2186,6 +2186,8 @@ class Runner:
             (1280, 800, fixture, "normal"),
             (1100, 800, fixture, "normal"),
             (900, 800, fixture, "normal"),
+            (899, 800, fixture, "normal"),
+            (820, 800, fixture, "normal"),
             (760, 800, fixture, "normal"),
             (720, 800, fixture, "normal"),
             (720, 720, fixture, "normal"),
@@ -2194,6 +2196,8 @@ class Runner:
             (720, 800, stress, "stress"),
         ]
         modes = ["loopback", "vpn", "reverse_proxy", "dev_plaintext"]
+        shots_dir = self.out / "screenshots" / "settings"
+        shots_dir.mkdir(parents=True, exist_ok=True)
         for W, H, fx, kind in cases:
             tag = "settings-layout-%s-%dx%d" % (kind, W, H)
             d, _ = self.start_fixture(fx, "settings", tag, width=W, height=H)
@@ -2238,6 +2242,28 @@ class Runner:
                            and abs(row["x1"] - ext["x1"]) <= 0.5
                            and ext["y0"] > row["y1"] - 0.5,
                            {"row": row, "external": ext})
+                panel = cb.get("settings-config-panel")
+                desc = cb.get("settings-config-description")
+                self.check(prefix + ".config_description_inside_panel",
+                           bool(panel) and bool(desc)
+                           and desc["x0"] >= panel["x0"] + 14.5
+                           and desc["x1"] <= panel["x1"] - 14.5
+                           and desc["y0"] >= panel["y0"] + 14.0
+                           and desc["y1"] <= panel["y1"]
+                           and desc["x1"] <= W - 6.0 + 0.5,
+                           {"panel": panel, "desc": desc})
+                if W <= 720:
+                    self.check(prefix + ".config_description_wraps_narrow",
+                               bool(panel) and bool(desc)
+                               and desc["w"] <= panel["w"] - 30.0
+                               and desc["h"] >= 28.0,
+                               {"panel": panel, "desc": desc})
+                if kind == "normal" and (W, H) == (720, 800):
+                    p = shots_dir / "720x800-settings-config-wrapped.png"
+                    shot = d.shot(str(p))
+                    self.check(prefix + ".config_wrapped_screenshot_dims",
+                               shot.get("dims") == [W * 2, H * 2], shot)
+                    self.artifacts.setdefault("settings_screenshots", []).append(p.name)
                 self.check(prefix + ".listen_row_columns_aligned",
                            bool(row) and bool(host) and bool(port)
                            and all(chips)
@@ -2250,6 +2276,11 @@ class Runner:
                                 or chips[0]["y0"] >= port["y1"] + 2.0),
                            {"row": row, "host": host, "port": port, "chips": chips})
                 wrapped_whitelist = bool(hosts) and bool(origins) and origins["y0"] > hosts["y1"] + 1.0
+                self.check(prefix + ".whitelist_wrap_threshold_900",
+                           bool(hosts) and bool(origins)
+                           and wrapped_whitelist == (W < 900),
+                           {"wrapped": wrapped_whitelist, "expected_wrapped": W < 900,
+                            "hosts": hosts, "origins": origins})
                 if wrapped_whitelist:
                     self.check(prefix + ".whitelist_fields_wrap_aligned",
                                bool(wh) and abs(hosts["x0"] - wh["x0"]) <= 0.5
@@ -2328,10 +2359,19 @@ class Runner:
                 self.check(prefix + ".copy_inline_right_of_url",
                            bool(url_b) and bool(copy_b)
                            and copy_b["x0"] >= url_b["x1"] - 0.5
-                           and copy_b["x0"] - url_b["x1"] <= 14.0
+                           and copy_b["x0"] - url_b["x1"] <= 8.5
+                           and url_b["w"] < 400.0
                            and abs((copy_b["y0"] + copy_b["y1"]) / 2.0
                                    - (url_b["y0"] + url_b["y1"]) / 2.0) <= 10.0,
                            {"url": url_b, "copy": copy_b})
+                if (W, H) == (1280, 800):
+                    shots_dir = self.out / "screenshots" / "overview"
+                    shots_dir.mkdir(parents=True, exist_ok=True)
+                    p = shots_dir / "1280x800-copy-inline.png"
+                    r = d.shot(str(p))
+                    self.check(prefix + ".copy_inline_screenshot_dims",
+                               r.get("dims") == [W * 2, H * 2], r)
+                    self.artifacts.setdefault("overview_screenshots", []).append(p.name)
                 action_bounds = [cb.get(k) for k in ("ov-refresh", "ov-doctor", "ov-pause")]
                 self.check(prefix + ".action_group_top_right",
                            all(action_bounds)
@@ -2403,6 +2443,29 @@ class Runner:
                             "seq": st["model_meta"]["next_request_seq"]})
             finally:
                 d.quit()
+
+        # Long URL (stress fixture) must truncate before the inline copy
+        # button while keeping the copy icon visible inside narrow windows.
+        stress_path = Path(self.args.stress_fixture).resolve()
+        if stress_path.is_file():
+            for W, H in [(1280, 800), (720, 800)]:
+                tag = "overview-actions-stress-%dx%d" % (W, H)
+                d, _ = self.start_fixture(stress_path, "overview", tag, width=W, height=H)
+                try:
+                    d.theme("light")
+                    cb = d.layout().get("control_bounds") or {}
+                    url_b = cb.get("overview-url")
+                    copy_b = cb.get("ov-copy-url")
+                    self.check("overview.actions.stress.%dx%d.copy_inline_truncated_url" % (W, H),
+                               bool(url_b) and bool(copy_b)
+                               and copy_b["x0"] >= url_b["x1"] - 0.5
+                               and copy_b["x0"] - url_b["x1"] <= 8.5
+                               and copy_b["x1"] <= W - 6.0 + 0.5
+                               and abs((copy_b["y0"] + copy_b["y1"]) / 2.0
+                                       - (url_b["y0"] + url_b["y1"]) / 2.0) <= 10.0,
+                               {"url": url_b, "copy": copy_b})
+                finally:
+                    d.quit()
 
     def run_ppy44_features(self, fixture):
         """PPY-44 feature coverage: notification center/TTL/persistence,
@@ -2903,6 +2966,32 @@ class Runner:
             self.check("filter_toolbar.a_screenshot_dims",
                        shot.get("dims") == [2560, 1600], shot)
             self.artifacts.setdefault("filter_toolbar_screenshots", []).append(path.name)
+            # Esc closes scheme-A multi-select dropdowns (and any other menu).
+            self.click_control(d, "audit-status-dropdown", 1280, 800,
+                               "filter_toolbar.a.open_status_for_escape")
+            s_open = d.state()
+            d.cmd("key escape")
+            s_esc = d.state()
+            cb_esc = d.layout().get("control_bounds") or {}
+            self.check("filter_toolbar.a.escape_closes_status_dropdown",
+                       (s_open.get("theme") or {}).get("audit_status_menu_open") is True
+                       and (s_esc.get("theme") or {}).get("audit_status_menu_open") is False
+                       and (s_esc.get("theme") or {}).get("audit_decision_menu_open") is False
+                       and "audit-status-option-success" not in cb_esc
+                       and "audit-status-select-all" not in cb_esc,
+                       {"open_theme": s_open.get("theme"), "esc_theme": s_esc.get("theme")})
+            self.click_control(d, "audit-decision-dropdown", 1280, 800,
+                               "filter_toolbar.a.open_decision_for_escape")
+            s_open = d.state()
+            d.cmd("key escape")
+            s_esc = d.state()
+            cb_esc = d.layout().get("control_bounds") or {}
+            self.check("filter_toolbar.a.escape_closes_decision_dropdown",
+                       (s_open.get("theme") or {}).get("audit_decision_menu_open") is True
+                       and (s_esc.get("theme") or {}).get("audit_decision_menu_open") is False
+                       and (s_esc.get("theme") or {}).get("audit_status_menu_open") is False
+                       and "audit-decision-option-allow" not in cb_esc,
+                       {"open_theme": s_open.get("theme"), "esc_theme": s_esc.get("theme")})
             seq_before = s0["model_meta"]["next_request_seq"]
             self.click_control(d, "audit-query", 1280, 800, "filter_toolbar.a.query")
             s = d.state()
@@ -2985,6 +3074,36 @@ class Runner:
                        and kf["y0"] >= tf["y1"] - 0.5
                        and sf["y0"] >= kf["y1"] - 0.5,
                        {"tool": tf, "key": kf, "session": sf})
+            # Esc closes the scheme-B panel alone, then panel + open dropdown
+            # together (no stale dropdown left behind).
+            d.cmd("key escape")
+            s_esc = d.state()
+            cb_esc = d.layout().get("control_bounds") or {}
+            self.check("filter_toolbar.b.escape_closes_panel",
+                       (s_esc.get("theme") or {}).get("audit_filter_panel_open") is False
+                       and (s_esc.get("theme") or {}).get("audit_status_menu_open") is False
+                       and "audit-filter-panel" not in cb_esc
+                       and "audit-tool-field" not in cb_esc,
+                       {"esc_theme": s_esc.get("theme")})
+            self.click_control(d, "audit-filter-toggle", W, H,
+                               "filter_toolbar.b.reopen_for_escape")
+            self.click_control(d, "audit-status-dropdown", W, H,
+                               "filter_toolbar.b.open_status_for_escape")
+            s_open = d.state()
+            d.cmd("key escape")
+            s_esc2 = d.state()
+            cb_esc2 = d.layout().get("control_bounds") or {}
+            self.check("filter_toolbar.b.escape_closes_panel_and_dropdown",
+                       (s_open.get("theme") or {}).get("audit_filter_panel_open") is True
+                       and (s_open.get("theme") or {}).get("audit_status_menu_open") is True
+                       and (s_esc2.get("theme") or {}).get("audit_filter_panel_open") is False
+                       and (s_esc2.get("theme") or {}).get("audit_status_menu_open") is False
+                       and (s_esc2.get("theme") or {}).get("audit_decision_menu_open") is False
+                       and "audit-filter-panel" not in cb_esc2
+                       and "audit-status-option-success" not in cb_esc2,
+                       {"open_theme": s_open.get("theme"), "esc_theme": s_esc2.get("theme")})
+            self.click_control(d, "audit-filter-toggle", W, H,
+                               "filter_toolbar.b.reopen_after_escape")
             # status multi-select: select all / clear / toggle options
             self.click_control(d, "audit-status-dropdown", W, H,
                                "filter_toolbar.b.open_status_menu")

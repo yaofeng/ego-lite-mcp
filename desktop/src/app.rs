@@ -742,13 +742,30 @@ impl AppView {
     ) {
         if event.keystroke.key.as_str() == "escape" {
             let had_dialog = self.model.borrow().keys.profile_dialog.is_some();
-            if self.model.borrow_mut().handle_escape() {
+            if self.handle_escape() {
                 if had_dialog {
                     self.restore_profile_dialog_focus(window, cx);
                 }
                 cx.notify();
             }
         }
+    }
+
+    /// Escape closes the top-most overlay: Profile dialog/dropdown first, then
+    /// History filter overlays (scheme-B panel and scheme-A/B multi-select
+    /// dropdowns) together so no stale menu stays open behind a closed panel.
+    fn handle_escape(&mut self) -> bool {
+        let mut handled = self.model.borrow_mut().handle_escape();
+        if self.audit_filter_panel_open
+            || self.audit_status_menu_open
+            || self.audit_decision_menu_open
+        {
+            self.audit_filter_panel_open = false;
+            self.audit_status_menu_open = false;
+            self.audit_decision_menu_open = false;
+            handled = true;
+        }
+        handled
     }
 
     fn focus_profile_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
