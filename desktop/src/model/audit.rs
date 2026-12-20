@@ -461,11 +461,8 @@ impl AuditState {
             .iter()
             .map(|row| row.id.clone())
             .collect();
-        let had_loaded = self.page.has_loaded;
         let mut added = Vec::new();
-        if matches!(mode, PageApplyMode::Refresh)
-            || (mode == PageApplyMode::First && had_loaded)
-        {
+        if matches!(mode, PageApplyMode::Refresh) {
             for item in &items {
                 if !previous_ids.contains(&item.id) {
                     added.push(item.id.clone());

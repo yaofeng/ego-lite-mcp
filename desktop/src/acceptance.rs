@@ -99,6 +99,14 @@ fn model_json(m: &AppModel) -> Value {
         "clipboard_notice": m.clipboard_notice,
         "events": m.events.lines(),
         "connection_url": m.current_url(),
+        "notifications": {
+            "unread": m.notifications.unread_count(),
+            "items": m.notifications.items.iter().map(|n| json!({
+                "id": n.id, "level": n.level.id(), "source": n.source, "body": n.body,
+                "created_at_ms": n.created_at_ms, "read": n.read, "dismissed": n.dismissed,
+                "sticky": n.sticky,
+            })).collect::<Vec<_>>(),
+        },
         "overview": {
             "status": m.overview.status,
             "doctor_summary": m.overview.doctor.as_ref().map(|d| d.summary()),
@@ -450,6 +458,10 @@ pub fn run_cli() {
 
         let model: SharedAppModel = Rc::new(RefCell::new(AppModel::new(tray_line)));
         let view = cx.new(|cx| AppView::new(cx, model.clone(), slot.clone()));
+        let view_for_notifs = view.clone();
+        let _ = view_for_notifs.update(&mut cx, |view, cx| {
+            view.load_persisted_notifications(cx);
+        });
         view.update(&mut cx, |view, cx| {
             view.attach_events(cx, slot.current());
         });
@@ -937,6 +949,9 @@ fn window_layout_json(window: &WindowHandle<AppView>, cx: &mut VisualTestAppCont
             let offset = view.workspace_scroll.offset();
             let max_offset = view.workspace_scroll.max_offset();
             let viewport = view.workspace_scroll.bounds();
+            let audit_offset = view.audit_scroll.offset();
+            let audit_max = view.audit_scroll.max_offset();
+            let audit_viewport = view.audit_scroll.bounds();
             let controls = view.control_bounds.borrow();
             let control_bounds: serde_json::Map<String, Value> = controls.iter().map(|(id, bounds)| {
                 (id.clone(), json!({
@@ -953,6 +968,14 @@ fn window_layout_json(window: &WindowHandle<AppView>, cx: &mut VisualTestAppCont
                     "bottom": viewport.bottom().as_f32(),
                     "width": viewport.size.width.as_f32(),
                     "height": viewport.size.height.as_f32(),
+                },
+                "audit_scroll": {
+                    "x": audit_offset.x.as_f32(), "y": audit_offset.y.as_f32(),
+                    "max_x": audit_max.x.as_f32(), "max_y": audit_max.y.as_f32(),
+                    "left": audit_viewport.origin.x.as_f32(), "top": audit_viewport.origin.y.as_f32(),
+                    "bottom": audit_viewport.bottom().as_f32(),
+                    "width": audit_viewport.size.width.as_f32(),
+                    "height": audit_viewport.size.height.as_f32(),
                 },
                 "control_bounds": control_bounds,
             })

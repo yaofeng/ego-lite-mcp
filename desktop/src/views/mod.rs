@@ -7,6 +7,7 @@
 pub mod approval;
 pub mod history;
 pub mod keys;
+pub mod notifications;
 pub mod overview;
 pub mod session_detail;
 pub mod sessions;
@@ -220,6 +221,7 @@ pub(crate) fn error_box(message: &str, theme: &Theme) -> Div {
         .child(message.to_string())
 }
 
+#[allow(dead_code)]
 pub(crate) fn ok_box(message: &str, theme: &Theme) -> Div {
     div()
         .p(px(10.0))
@@ -418,6 +420,7 @@ pub(crate) fn render_workspace(
     model: &AppModel,
     theme: &Theme,
     cx: &mut Context<AppView>,
+    window_width: f32,
 ) -> gpui::AnyElement {
     match model.workspace {
         crate::model::Workspace::Overview => {
@@ -431,7 +434,7 @@ pub(crate) fn render_workspace(
             if model.sessions.detail_open {
                 session_detail::render(view, model, theme, cx).into_any_element()
             } else {
-                history::render(view, model, theme, cx).into_any_element()
+                history::render(view, model, theme, cx, window_width).into_any_element()
             }
         }
     }

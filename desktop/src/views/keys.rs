@@ -6,7 +6,7 @@ use gpui::{Context, FontWeight, IntoElement, div, prelude::*, px, rgb};
 
 use super::{
     card_bg, checkbox_row, danger_button, error_box, faint, labeled_field, muted, named_id,
-    ok_box, secondary_button, selectable_chip, status_pill, subheading, button,
+    secondary_button, selectable_chip, status_pill, subheading, button,
 };
 use crate::app::AppView;
 use crate::model::{ADVANCED_CAPS, AppModel, StatusTone, TextFieldId};
@@ -23,9 +23,6 @@ pub(crate) fn render(
 
     if let Some(err) = &keys.error {
         content = content.child(error_box(err, theme));
-    }
-    if let Some(ok) = &keys.last_result {
-        content = content.child(ok_box(ok, theme));
     }
 
     // One-time secret panel (amber warning).

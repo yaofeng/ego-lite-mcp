@@ -37,6 +37,7 @@ use tray_icon::TrayIconBuilder;
 use crate::instance::SingleInstance;
 use crate::ipc::Event;
 use crate::model::{AdvancedCap, AppModel, RequestSpec, TextFieldId, Workspace};
+use crate::notifications::{NotificationCenter, NotificationLevel};
 use crate::sidecar::{Sidecar, SidecarConfig, SidecarError, SidecarState};
 use crate::sidecar_slot::SidecarSlot;
 use crate::theme::{self, SystemAppearance, Theme, ThemeMode, ThemePreference, ThemeState};
@@ -130,6 +131,13 @@ pub(crate) struct AppView {
     appearance_window: Option<WindowId>,
     prefs_path: PathBuf,
     pub(crate) workspace_scroll: ScrollHandle,
+    pub(crate) audit_scroll: ScrollHandle,
+    pub(crate) notifications_open: bool,
+    pub(crate) notification_filter: Option<NotificationLevel>,
+    saved_notification_revision: u64,
+    notifications_path: PathBuf,
+    pub(crate) audit_status_menu_open: bool,
+    pub(crate) audit_decision_menu_open: bool,
     /// Painted bounds of History session rows (keyed by session id), tracked
     /// in all builds so returning from detail can keep the target row visible.
     session_row_bounds: Rc<RefCell<HashMap<String, Bounds<gpui::Pixels>>>>,
@@ -180,6 +188,13 @@ impl AppView {
             appearance_window: None,
             prefs_path,
             workspace_scroll: ScrollHandle::new(),
+            audit_scroll: ScrollHandle::new(),
+            notifications_open: false,
+            notification_filter: None,
+            saved_notification_revision: 0,
+            notifications_path: crate::notifications::default_path(),
+            audit_status_menu_open: false,
+            audit_decision_menu_open: false,
             session_row_bounds: Rc::new(RefCell::new(HashMap::new())),
             pending_row_reveal: None,
             #[cfg(feature = "acceptance")]
@@ -450,6 +465,76 @@ impl AppView {
 
     pub(crate) fn snapshot(&self) -> AppModel {
         self.model.borrow().clone()
+    }
+
+    /// Load persisted notification history once at startup (fixture/acceptance
+    /// isolation is preserved because callers opt into this explicitly).
+    pub(crate) fn load_persisted_notifications(&mut self, cx: &mut Context<Self>) {
+        let loaded = NotificationCenter::load(&self.notifications_path);
+        let has_items = !loaded.items.is_empty();
+        let revision = {
+            let mut model = self.model.borrow_mut();
+            if has_items {
+                model.notifications = loaded;
+            }
+            model.notifications.revision
+        };
+        self.saved_notification_revision = revision;
+        if has_items {
+            cx.notify();
+        }
+    }
+
+    fn persist_notifications_if_needed(&mut self) {
+        let (revision, snapshot) = {
+            let model = self.model.borrow();
+            (model.notifications.revision, model.notifications.clone())
+        };
+        if revision != self.saved_notification_revision {
+            if let Err(err) = snapshot.save(&self.notifications_path) {
+                eprintln!("ego-lite-mcp-desktop: save notifications failed: {err}");
+            }
+            self.saved_notification_revision = revision;
+        }
+    }
+
+    pub(crate) fn toggle_notifications_drawer(&mut self, cx: &mut Context<Self>) {
+        self.notifications_open = !self.notifications_open;
+        cx.notify();
+    }
+
+    pub(crate) fn close_notifications_drawer(&mut self, cx: &mut Context<Self>) {
+        self.notifications_open = false;
+        cx.notify();
+    }
+
+    pub(crate) fn set_notification_filter(
+        &mut self,
+        cx: &mut Context<Self>,
+        filter: Option<NotificationLevel>,
+    ) {
+        self.notification_filter = filter;
+        cx.notify();
+    }
+
+    pub(crate) fn dismiss_notification(&mut self, cx: &mut Context<Self>, id: u64) {
+        self.model.borrow_mut().notifications.dismiss(id);
+        cx.notify();
+    }
+
+    pub(crate) fn mark_notification_read(&mut self, cx: &mut Context<Self>, id: u64) {
+        self.model.borrow_mut().notifications.mark_read(id);
+        cx.notify();
+    }
+
+    pub(crate) fn mark_all_notifications_read(&mut self, cx: &mut Context<Self>) {
+        self.model.borrow_mut().notifications.mark_all_read();
+        cx.notify();
+    }
+
+    pub(crate) fn clear_notifications(&mut self, cx: &mut Context<Self>) {
+        self.model.borrow_mut().notifications.clear();
+        cx.notify();
     }
 
     pub(crate) fn field_focus(&self, id: TextFieldId) -> FocusHandle {
@@ -795,7 +880,22 @@ impl AppView {
     }
 
     pub(crate) fn set_network_mode(&mut self, cx: &mut Context<Self>, mode: &str) {
-        self.model.borrow_mut().settings.form.network_mode = mode.to_string();
+        self.model.borrow_mut().settings.apply_network_mode(mode);
+        cx.notify();
+    }
+
+    pub(crate) fn set_listen_host(&mut self, cx: &mut Context<Self>, host: &str) {
+        self.model.borrow_mut().settings.form.listen_host = host.to_string();
+        cx.notify();
+    }
+
+    pub(crate) fn apply_url_suggestions(&mut self, cx: &mut Context<Self>) {
+        let changed = self.model.borrow_mut().settings.apply_url_suggestions();
+        if changed {
+            self.model
+                .borrow_mut()
+                .notify(NotificationLevel::Info, "监听与权限", "已将 URL 建议加入白名单草稿");
+        }
         cx.notify();
     }
 
@@ -819,15 +919,19 @@ impl AppView {
             let s = m.audit_stats_request().background();
             (q, s)
         };
+        self.audit_status_menu_open = false;
+        self.audit_decision_menu_open = false;
         self.send_specs(cx, vec![query, stats]);
         cx.notify();
     }
 
+    #[allow(dead_code)]
     pub(crate) fn audit_next(&mut self, cx: &mut Context<Self>) {
         let result = self.model.borrow_mut().audit_next_request();
         self.send_opt(cx, Workspace::History, result);
     }
 
+    #[allow(dead_code)]
     pub(crate) fn audit_prev(&mut self, cx: &mut Context<Self>) {
         let result = self.model.borrow_mut().audit_prev_request();
         self.send_opt(cx, Workspace::History, result);
@@ -839,7 +943,14 @@ impl AppView {
     }
 
     pub(crate) fn audit_select(&mut self, cx: &mut Context<Self>, id: &str) {
-        self.model.borrow_mut().audit.select(id);
+        {
+            let mut m = self.model.borrow_mut();
+            if m.audit.selected_id.as_deref() == Some(id) {
+                m.audit.selected_id = None;
+            } else {
+                m.audit.select(id);
+            }
+        }
         cx.notify();
     }
 
@@ -847,18 +958,55 @@ impl AppView {
         self.send_spec(cx, AppModel::screenshot_request(id));
     }
 
-    pub(crate) fn set_audit_status_filter(&mut self, cx: &mut Context<Self>, value: &str) {
-        self.model.borrow_mut().audit.filter_form.status = value.to_string();
+    pub(crate) fn toggle_audit_status_menu(&mut self, cx: &mut Context<Self>) {
+        self.audit_status_menu_open = !self.audit_status_menu_open;
+        self.audit_decision_menu_open = false;
         cx.notify();
     }
 
-    pub(crate) fn set_audit_decision_filter(&mut self, cx: &mut Context<Self>, value: &str) {
-        self.model.borrow_mut().audit.filter_form.decision = value.to_string();
+    pub(crate) fn toggle_audit_decision_menu(&mut self, cx: &mut Context<Self>) {
+        self.audit_decision_menu_open = !self.audit_decision_menu_open;
+        self.audit_status_menu_open = false;
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_audit_status(&mut self, cx: &mut Context<Self>, value: &str) {
+        self.model.borrow_mut().audit.filter_form.toggle_status(value);
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_audit_decision(&mut self, cx: &mut Context<Self>, value: &str) {
+        self.model.borrow_mut().audit.filter_form.toggle_decision(value);
+        cx.notify();
+    }
+
+    pub(crate) fn audit_clear_filters(&mut self, cx: &mut Context<Self>) {
+        self.model.borrow_mut().audit.filter_form.clear();
+        self.audit_status_menu_open = false;
+        self.audit_decision_menu_open = false;
+        cx.notify();
+    }
+
+    /// Manual refresh for the History workspace: re-query the applied filter
+    /// plus stats and the sessions/approvals lists.
+    pub(crate) fn history_refresh(&mut self, cx: &mut Context<Self>) {
+        let specs = {
+            let mut m = self.model.borrow_mut();
+            let mut specs = vec![m.audit_query_request()];
+            specs.push(m.audit_stats_request().background());
+            specs.push(AppModel::sessions_list_request().background());
+            specs.push(AppModel::approvals_list_request().background());
+            specs
+        };
+        self.audit_status_menu_open = false;
+        self.audit_decision_menu_open = false;
+        self.send_specs(cx, specs);
         cx.notify();
     }
 
     // ---- sessions / approvals actions --------------------------------------
 
+    #[allow(dead_code)]
     pub(crate) fn sessions_refresh(&mut self, cx: &mut Context<Self>) {
         self.send_specs(
             cx,
@@ -877,10 +1025,9 @@ impl AppView {
     /// Open the session detail sub-page (from overview, history or approval
     /// list): switches to the History workspace and loads detail + audit rows.
     pub(crate) fn open_session(&mut self, cx: &mut Context<Self>, id: &str) {
-        let save_list_offset = {
-            let m = self.model.borrow();
-            m.workspace == Workspace::History && !m.sessions.detail_open
-        };
+        // The History list is a fixed-viewport layout with its own record
+        // list scroll; there is no shared workspace scroll position to restore.
+        let save_list_offset = false;
         if save_list_offset {
             let viewport = self.workspace_scroll.bounds();
             self.pending_row_reveal = Some(PendingRowReveal {
@@ -1054,6 +1201,7 @@ impl Render for AppView {
             self.render_count += 1;
         }
         self.ensure_appearance_observer(window, cx);
+        self.persist_notifications_if_needed();
         let reveal_more = self.apply_pending_row_reveal();
         if reveal_more {
             cx.notify();
@@ -1061,30 +1209,45 @@ impl Render for AppView {
         let model = self.snapshot();
         let theme = self.theme_state.theme.clone();
         let stopped = !model.sidecar_running && model.sidecar_line.contains("已停止");
+        let window_width = window.viewport_size().width.as_f32();
+        let history_fixed = model.workspace == Workspace::History && !model.sessions.detail_open;
 
-        let mut banners = div().flex().flex_col().gap(px(8.0)).px(px(22.0)).pt(px(10.0));
-        if let Some(action) = &model.last_action {
-            if model.last_error.is_some() {
-                banners = banners.child(views::error_box(&format!("执行结果：{action}"), &theme));
-            } else {
-                banners = banners.child(views::ok_box(&format!("执行结果：{action}"), &theme));
-            }
-        } else if let Some(err) = &model.last_error {
-            banners = banners.child(views::error_box(err, &theme));
-        }
-        if let Some(notice) = &model.clipboard_notice {
-            banners = banners.child(views::info_box(notice, &theme));
-        }
-
-        let workspace_scroll = div()
-            .id("workspace-scroll")
-            .flex_1()
-            .min_h(px(0.0))
-            .overflow_y_scroll()
-            .px(px(22.0))
-            .py(px(18.0))
-            .child(views::render_workspace(self, &model, &theme, cx));
-        let workspace_scroll = workspace_scroll.track_scroll(&self.workspace_scroll);
+        let workspace_body: gpui::AnyElement = if history_fixed {
+            div()
+                .flex_1()
+                .min_h(px(0.0))
+                .min_w(px(0.0))
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                .px(px(22.0))
+                .py(px(16.0))
+                .child(views::render_workspace(
+                    self,
+                    &model,
+                    &theme,
+                    cx,
+                    window_width,
+                ))
+                .into_any_element()
+        } else {
+            div()
+                .id("workspace-scroll")
+                .flex_1()
+                .min_h(px(0.0))
+                .overflow_y_scroll()
+                .px(px(22.0))
+                .py(px(18.0))
+                .child(views::render_workspace(
+                    self,
+                    &model,
+                    &theme,
+                    cx,
+                    window_width,
+                ))
+                .track_scroll(&self.workspace_scroll)
+                .into_any_element()
+        };
 
         let content_area = div()
             .flex_1()
@@ -1094,9 +1257,10 @@ impl Render for AppView {
             .flex_col()
             .overflow_hidden()
             .child(views::shell::page_header(self, &model, &theme, cx))
-            .child(banners)
-            .child(workspace_scroll);
+            .child(workspace_body);
 
+        let toasts = views::notifications::render_toasts(self, &model, &theme, cx);
+        let drawer = views::notifications::render_drawer(self, &model, &theme, cx);
         let modal = if model.sessions.dialog.is_some() {
             Some(
                 views::approval::render_dialog(self, &model, &theme, cx).into_any_element(),
@@ -1117,6 +1281,8 @@ impl Render for AppView {
             .text_size(px(12.0))
             .child(views::shell::sidebar(self, &model, &theme, cx))
             .child(content_area)
+            .child(toasts)
+            .child(drawer)
             .when_some(modal, |el, modal| el.child(modal))
             .when(stopped, |el| el)
     }
@@ -1183,6 +1349,7 @@ fn start(cx: &mut App) -> Result<(), String> {
 
     let model: SharedAppModel = Rc::new(RefCell::new(AppModel::new(tray_line)));
     let view = cx.new(|cx| AppView::new(cx, model.clone(), slot.clone()));
+    view.update(cx, |view, cx| view.load_persisted_notifications(cx));
     cx.set_global(AppState {
         sidecar: slot.clone(),
         view: view.clone(),

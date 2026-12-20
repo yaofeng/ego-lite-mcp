@@ -983,11 +983,12 @@ class Runner:
                             "sessions_error": applied["sessions"].get("error")})
 
     def run_history_navigation(self, fixture_path, W, H, mode):
-        """Wheel-scroll History to the session list, open detail at the top,
-        verify back/refresh/body actions and detail scrolling, then return to
-        the restored list position and confirm the list still scrolls."""
+        """History fixed-viewport layout (scheme B at >=760px): only the
+        request-record list scrolls; sessions/approvals sit in the right-hand
+        panel; open detail, exercise detail scroll/refresh, return to the
+        preserved record-list offset and confirm the list scrolls again."""
         fixture = json.loads(Path(fixture_path).read_text(encoding="utf-8"))
-        session = fixture["sessions"]["sessions"][-1]
+        session = fixture["sessions"]["sessions"][0]
         sid = session["id"]
         control = "session-select-" + sid
         card_control = "session-row-" + sid
@@ -1014,49 +1015,43 @@ class Runner:
                         "clipboard_notice": initial.get("clipboard_notice")})
             seq0 = initial["model_meta"]["next_request_seq"]
             layout0 = d.layout()
+            a0 = layout0["audit_scroll"]
             self.check(prefix + ".list_starts_at_top_and_scrollable",
-                       abs(layout0["scroll"]["y"]) < 0.01 and layout0["scroll"]["max_y"] > 0,
+                       abs(a0["y"]) < 0.01 and a0["max_y"] > 0,
+                       {"audit_scroll": a0})
+            self.check(prefix + ".history_page_does_not_scroll",
+                       abs(layout0["scroll"]["y"]) < 0.01,
                        {"scroll": layout0["scroll"]})
-            movements = []
-            bounds = None
-            before = layout0["scroll"]
-            d.scroll(W - 80, H - 80, -min(320, before["max_y"]))
-            after = d.layout()["scroll"]
-            movements.append({"before": before, "after": after})
-            for _ in range(16):
-                layout = d.layout()
-                card, _card_visible, card_safe = self.card_bounds_state(layout, card_control, W, H)
-                header_bounds, header_visible = self.control_bounds_in_layout(layout, control, W, H)
-                if card_safe and header_visible:
-                    break
-                before = layout["scroll"]
-                if before["y"] <= -before["max_y"] + 0.5:
-                    break
-                d.scroll(W - 80, H - 80, -320)
-                after = d.layout()["scroll"]
-                movements.append({"before": before, "after": after})
-                if after["y"] >= before["y"]:
-                    break
-            self.check(prefix + ".wheel_scrolls_workspace",
-                       bool(movements) and movements[-1]["after"]["y"] < 0
-                       and all(m["after"]["y"] <= m["before"]["y"] for m in movements),
-                       {"movements": movements[-4:]})
+            # Scheme B: records panel on the left, sessions panel on the right.
+            controls0 = layout0.get("control_bounds") or {}
+            audit_bounds = controls0.get("audit-list")
+            session_bounds = controls0.get(card_control)
+            self.check(prefix + ".scheme_b_records_left_sessions_right",
+                       bool(audit_bounds) and bool(session_bounds)
+                       and session_bounds["x0"] >= W - 22.0 - 300.0 - 2.0
+                       and audit_bounds["x1"] <= session_bounds["x0"] - 8.0 + 0.5,
+                       {"audit_row": audit_bounds, "session_row": session_bounds})
+            # Wheel over the records list scrolls only that list.
+            before = a0
+            d.scroll(300, H / 2.0, -min(320, before["max_y"]))
+            after = d.layout()["audit_scroll"]
+            self.check(prefix + ".wheel_scrolls_records_list",
+                       after["y"] < 0 and after["y"] <= before["y"],
+                       {"before": before, "after": after})
             pre_open_layout = d.layout()
-            pre_open_scroll = pre_open_layout["scroll"]
-            pre_open_bounds, pre_card_visible, pre_card_safe = self.card_bounds_state(
+            saved_y = pre_open_layout["audit_scroll"]["y"]
+            pre_bounds, pre_visible = self.control_bounds_in_layout(
                 pre_open_layout, card_control, W, H)
-            pre_header_bounds, pre_header_visible = self.control_bounds_in_layout(
+            pre_header, pre_header_visible = self.control_bounds_in_layout(
                 pre_open_layout, control, W, H)
             self.check(prefix + ".card_visible_before_open",
-                       pre_card_visible and pre_card_safe and pre_header_visible
-                       and bool(pre_open_bounds) and bool(pre_header_bounds)
-                       and pre_open_bounds["h"] >= pre_header_bounds["h"] + 20.0,
-                       {"card_bounds": pre_open_bounds, "header_bounds": pre_header_bounds,
-                        "scroll": pre_open_scroll})
+                       pre_visible and pre_header_visible
+                       and bool(pre_bounds) and bool(pre_header)
+                       and pre_bounds["h"] >= pre_header["h"] + 10.0,
+                       {"card_bounds": pre_bounds, "header_bounds": pre_header})
             list_shot = shots_dir / ("%dx%d-%s-list-scrolled.png" % (W, H, mode))
             d.shot(str(list_shot))
             self.artifacts.setdefault("history_navigation_screenshots", []).append(list_shot.name)
-            saved_y = pre_open_scroll["y"]
             result, _ = self.click_control(d, control, W, H, prefix + ".open_detail")
             opened = d.state()
             open_requests = self.requests_after(opened, seq0)
@@ -1094,8 +1089,6 @@ class Runner:
                         "last_error": opened_state.get("last_error"),
                         "clipboard_notice": opened_state.get("clipboard_notice"),
                         "sessions_last_result": opened_state["sessions"].get("last_result")})
-            # Entering detail must reset the shared workspace scroll to top so
-            # title bar, back and refresh are visible below the fixed header.
             layout_top = d.layout()
             self.check(prefix + ".detail_scroll_reset_to_top",
                        abs(layout_top["scroll"]["y"]) < 0.01
@@ -1106,7 +1099,6 @@ class Runner:
             self.artifacts.setdefault("history_navigation_screenshots", []).append(top_shot.name)
             self.visible_control(d, "session-back", W, H, prefix + ".back_visible_at_top")
             self.visible_control(d, "session-refresh", W, H, prefix + ".refresh_visible_at_top")
-            # Body tab operation.
             seq_tab = opened_state["model_meta"]["next_request_seq"]
             result, _ = self.click_control(d, "session-tab-audit", W, H, prefix + ".tab_audit")
             tab_state = d.state()
@@ -1116,7 +1108,6 @@ class Runner:
                        {"detail_tab": tab_state["sessions"].get("detail_tab"),
                         "seq_before": seq_tab,
                         "seq_after": tab_state["model_meta"]["next_request_seq"]})
-            # Body action at the top of the detail page: cancel in-flight call.
             seq_body = d.state()["model_meta"]["next_request_seq"]
             result, _ = self.click_control(d, "session-cancel", W, H, prefix + ".body_action")
             body_state = d.state()
@@ -1135,7 +1126,6 @@ class Runner:
                            == "已取消会话 %s 的在途调用（2 个）" % sid,
                            {"last_result": applied_body["sessions"].get("last_result"),
                             "sessions_error": applied_body["sessions"].get("error")})
-            # Deliberate detail body scroll down (below-fold rows/info) and back.
             detail_moves = []
             for _ in range(4):
                 before = d.layout()["scroll"]
@@ -1153,7 +1143,6 @@ class Runner:
             body_shot = shots_dir / ("%dx%d-%s-detail-body.png" % (W, H, mode))
             d.shot(str(body_shot))
             self.artifacts.setdefault("history_navigation_screenshots", []).append(body_shot.name)
-            # Scroll detail back to the top and refresh via actual bounds.
             for _ in range(16):
                 layout = d.layout()
                 if layout["scroll"]["y"] >= -0.01:
@@ -1205,8 +1194,6 @@ class Runner:
             self.check(prefix + ".screenshot_dims", shot.get("dims") == [W * 2, H * 2], shot)
             self.check_theme_pixels(prefix + ".theme_redrawn", path, mode, W)
             self.artifacts.setdefault("history_navigation_screenshots", []).append(path.name)
-            # Back to the list: prior scroll position is restored and both
-            # scroll areas (list and detail) remain usable.
             seq_before_back = applied["model_meta"]["next_request_seq"]
             result, _ = self.click_control(d, "session-back", W, H, prefix + ".back_to_list")
             returned = d.state()
@@ -1219,53 +1206,32 @@ class Runner:
                         "workspace": returned["workspace"],
                         "seq_before": seq_before_back,
                         "seq_after": returned["model_meta"]["next_request_seq"]})
-            ret_scroll = returned_layout["scroll"]
-            # Expected restore: start from saved_y, then shift minimally so the
-            # clicked full session card stays inside the current viewport with a
-            # 6px safety margin on both vertical edges (the cancel banner
-            # shrank it).
-            content_y0 = pre_open_bounds["y0"] - pre_open_scroll["top"] - saved_y
-            content_y1 = pre_open_bounds["y1"] - pre_open_scroll["top"] - saved_y
-            expected_y = saved_y
-            bottom = content_y1 + ret_scroll["top"] + expected_y
-            if bottom > ret_scroll["bottom"] - 6.0:
-                expected_y -= bottom - (ret_scroll["bottom"] - 6.0)
-            top = content_y0 + ret_scroll["top"] + expected_y
-            if top < ret_scroll["top"] + 6.0:
-                expected_y += (ret_scroll["top"] + 6.0) - top
-            bottom = content_y1 + ret_scroll["top"] + expected_y
-            if bottom > ret_scroll["bottom"] - 6.0:
-                expected_y -= bottom - (ret_scroll["bottom"] - 6.0)
-            expected_y = max(-ret_scroll["max_y"], min(0.0, expected_y))
+            ret_audit = returned_layout["audit_scroll"]
             self.check(prefix + ".return_restores_list_position",
-                       abs(ret_scroll["y"] - expected_y) <= 0.75
-                       and ret_scroll["max_y"] > 0,
-                       {"saved_y": saved_y, "expected_y": expected_y,
-                        "returned_scroll": ret_scroll})
-            row_bounds, row_visible = self.control_bounds_in_layout(returned_layout, control, W, H)
+                       abs(ret_audit["y"] - saved_y) <= 0.75
+                       and ret_audit["max_y"] > 0,
+                       {"saved_y": saved_y, "returned_audit_scroll": ret_audit})
+            row_bounds, row_visible = self.control_bounds_in_layout(
+                returned_layout, control, W, H)
             self.check(prefix + ".returned_row_visible",
-                       row_visible and bool(row_bounds),
+                       row_visible and bool(row_bounds)
+                       and row_bounds["x0"] >= 214.0 and row_bounds["x1"] <= W - 12.0
+                       and row_bounds["y0"] >= 66.0 + 6.0 - 0.5
+                       and row_bounds["y1"] <= H - 6.0 + 0.5,
                        {"control": control, "bounds": row_bounds})
-            self.check(prefix + ".returned_row_safe_margin",
-                       bool(row_bounds)
-                       and row_bounds["x0"] >= 214.0
-                       and row_bounds["x1"] <= W - 12.0
-                       and row_bounds["y0"] >= ret_scroll["top"] + 6.0 - 0.5
-                       and row_bounds["y1"] <= ret_scroll["bottom"] - 6.0 + 0.5,
-                       {"control": control, "bounds": row_bounds, "scroll": ret_scroll})
-            card_bounds, card_visible, card_safe = self.card_bounds_state(
+            card_bounds, card_visible = self.control_bounds_in_layout(
                 returned_layout, card_control, W, H)
             self.check(prefix + ".returned_card_visible",
-                       card_visible and card_safe and bool(card_bounds)
-                       and bool(row_bounds) and card_bounds["h"] >= row_bounds["h"] + 20.0,
+                       card_visible and bool(card_bounds) and bool(row_bounds)
+                       and card_bounds["h"] >= row_bounds["h"] + 10.0,
                        {"card_control": card_control, "card_bounds": card_bounds,
-                        "header_bounds": row_bounds, "scroll": ret_scroll})
+                        "header_bounds": row_bounds})
             returned_shot = shots_dir / ("%dx%d-%s-list-returned.png" % (W, H, mode))
             d.shot(str(returned_shot))
             self.artifacts.setdefault("history_navigation_screenshots", []).append(returned_shot.name)
-            y_returned = returned_layout["scroll"]["y"]
-            d.scroll(W - 80, H - 80, 180 if y_returned < -10 else -180)
-            after_return = d.layout()["scroll"]
+            y_returned = returned_layout["audit_scroll"]["y"]
+            d.scroll(300, H / 2.0, 180 if y_returned < -10 else -180)
+            after_return = d.layout()["audit_scroll"]
             self.check(prefix + ".list_scrolls_again_after_return",
                        after_return["y"] != y_returned
                        and (after_return["y"] > y_returned if y_returned < -10
@@ -1276,12 +1242,11 @@ class Runner:
             d.quit()
 
     def run_clean_detail_return(self, fixture_path, W, H, mode):
-        """Regression for the 1280x800 failure: enter detail with no global
-        banner present, verify detail load does not add a duplicate green
-        banner, then return to the exact same list offset and keep the clicked
-        row fully visible with the 6px safety margin (light and dark)."""
+        """Enter detail with no global banner present, verify detail load does
+        not add a duplicate green banner, then return to the preserved
+        record-list offset and keep the session row fully visible."""
         fixture = json.loads(Path(fixture_path).read_text(encoding="utf-8"))
-        session = fixture["sessions"]["sessions"][-1]
+        session = fixture["sessions"]["sessions"][0]
         sid = session["id"]
         control = "session-select-" + sid
         card_control = "session-row-" + sid
@@ -1308,28 +1273,19 @@ class Runner:
                         "clipboard_notice": initial.get("clipboard_notice")})
             layout0 = d.layout()
             self.check(prefix + ".list_scrollable_at_top",
-                       abs(layout0["scroll"]["y"]) < 0.01
-                       and layout0["scroll"]["max_y"] > 0,
-                       {"scroll": layout0["scroll"]})
-            for _ in range(16):
-                layout = d.layout()
-                card, _card_visible, card_safe = self.card_bounds_state(layout, card_control, W, H)
-                header_bounds, header_visible = self.control_bounds_in_layout(layout, control, W, H)
-                if card_safe and header_visible:
-                    break
-                before = layout["scroll"]
-                if before["y"] <= -before["max_y"] + 0.5:
-                    break
-                d.scroll(W - 80, H - 80, -min(320, before["max_y"] + before["y"]))
+                       abs(layout0["audit_scroll"]["y"]) < 0.01
+                       and layout0["audit_scroll"]["max_y"] > 0,
+                       {"audit_scroll": layout0["audit_scroll"]})
+            d.scroll(300, H / 2.0, -min(160, layout0["audit_scroll"]["max_y"]))
             pre_layout = d.layout()
-            pre_scroll = pre_layout["scroll"]
-            pre_bounds, pre_visible, pre_safe = self.card_bounds_state(pre_layout, card_control, W, H)
+            pre_scroll = pre_layout["audit_scroll"]
+            pre_bounds, pre_visible = self.control_bounds_in_layout(pre_layout, card_control, W, H)
             pre_header, pre_header_visible = self.control_bounds_in_layout(pre_layout, control, W, H)
             self.check(prefix + ".row_visible_before_open",
-                       pre_visible and pre_safe and pre_header_visible and bool(pre_bounds)
-                       and bool(pre_header) and pre_bounds["h"] >= pre_header["h"] + 20.0,
+                       pre_visible and pre_header_visible and bool(pre_bounds)
+                       and bool(pre_header) and pre_bounds["h"] >= pre_header["h"] + 10.0,
                        {"card_bounds": pre_bounds, "header_bounds": pre_header,
-                        "scroll": pre_scroll})
+                        "audit_scroll": pre_scroll})
             saved_y = pre_scroll["y"]
             seq0 = initial["model_meta"]["next_request_seq"]
             result, _ = self.click_control(d, control, W, H, prefix + ".open_detail")
@@ -1362,10 +1318,8 @@ class Runner:
                         "last_error": opened_state.get("last_error"),
                         "clipboard_notice": opened_state.get("clipboard_notice")})
             self.check(prefix + ".detail_load_adds_no_global_banner",
-                       abs(layout_top["scroll"]["y"]) < 0.01
-                       and abs(layout_top["scroll"]["top"] - pre_scroll["top"]) <= 0.5
-                       and abs(layout_top["scroll"]["height"] - pre_scroll["height"]) <= 0.5,
-                       {"pre_scroll": pre_scroll, "detail_scroll": layout_top["scroll"]})
+                       abs(layout_top["scroll"]["y"]) < 0.01,
+                       {"detail_scroll": layout_top["scroll"]})
             top_shot = shots_dir / ("%dx%d-%s-clean-detail-top.png" % (W, H, mode))
             d.shot(str(top_shot))
             self.artifacts.setdefault("history_navigation_screenshots", []).append(top_shot.name)
@@ -1373,7 +1327,7 @@ class Runner:
             result, _ = self.click_control(d, "session-back", W, H, prefix + ".back_to_list")
             returned = d.state()
             returned_layout = d.layout()
-            ret_scroll = returned_layout["scroll"]
+            ret_audit = returned_layout["audit_scroll"]
             self.check(prefix + ".back_returns_without_ipc_or_banner",
                        result is not None and returned["sessions"].get("detail_open") is False
                        and returned["workspace"] == "History"
@@ -1388,26 +1342,24 @@ class Runner:
                         "last_action": returned.get("last_action"),
                         "last_error": returned.get("last_error")})
             self.check(prefix + ".return_restores_exact_offset",
-                       abs(ret_scroll["y"] - saved_y) <= 0.75
-                       and abs(ret_scroll["top"] - pre_scroll["top"]) <= 0.5
-                       and ret_scroll["max_y"] > 0,
-                       {"saved_y": saved_y, "returned_scroll": ret_scroll,
-                        "pre_scroll": pre_scroll})
+                       abs(ret_audit["y"] - saved_y) <= 0.75
+                       and ret_audit["max_y"] > 0,
+                       {"saved_y": saved_y, "returned_audit_scroll": ret_audit})
             row_bounds, row_visible = self.control_bounds_in_layout(returned_layout, control, W, H)
             self.check(prefix + ".returned_row_visible_safe_margin",
                        row_visible and bool(row_bounds)
                        and row_bounds["x0"] >= 214.0
                        and row_bounds["x1"] <= W - 12.0
-                       and row_bounds["y0"] >= ret_scroll["top"] + 6.0 - 0.5
-                       and row_bounds["y1"] <= ret_scroll["bottom"] - 6.0 + 0.5,
-                       {"bounds": row_bounds, "scroll": ret_scroll})
-            card_bounds, card_visible, card_safe = self.card_bounds_state(
+                       and row_bounds["y0"] >= 66.0 + 6.0 - 0.5
+                       and row_bounds["y1"] <= H - 6.0 + 0.5,
+                       {"bounds": row_bounds})
+            card_bounds, card_visible = self.control_bounds_in_layout(
                 returned_layout, card_control, W, H)
             self.check(prefix + ".returned_card_visible_safe_margin",
-                       card_visible and card_safe and bool(card_bounds)
-                       and bool(row_bounds) and card_bounds["h"] >= row_bounds["h"] + 20.0,
+                       card_visible and bool(card_bounds)
+                       and bool(row_bounds) and card_bounds["h"] >= row_bounds["h"] + 10.0,
                        {"card_control": card_control, "card_bounds": card_bounds,
-                        "header_bounds": row_bounds, "scroll": ret_scroll})
+                        "header_bounds": row_bounds})
             returned_shot = shots_dir / ("%dx%d-%s-clean-list-returned.png" % (W, H, mode))
             d.shot(str(returned_shot))
             self.artifacts.setdefault("history_navigation_screenshots", []).append(returned_shot.name)

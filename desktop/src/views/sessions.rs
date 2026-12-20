@@ -1,10 +1,11 @@
-//! Sessions and approvals section (shown in the 活动历史与会话 workspace).
+//! Sessions and approvals panel (shown in the 活动历史与会话 workspace, either
+//! as the right-hand 300px column of scheme B or the bottom panel of scheme A).
 
 use gpui::{Context, FontWeight, IntoElement, div, prelude::*, px, rgb};
 
 use super::{
-    approval_primary_button, avatar, card_bg, danger_button, error_box, faint, format_remaining,
-    info_box, muted, named_id, secondary_button, status_pill, subheading,
+    approval_primary_button, avatar, card_bg, error_box, faint, format_remaining,
+    muted, named_id, secondary_button, status_pill, subheading,
 };
 use crate::app::AppView;
 use crate::model::overview as ov;
@@ -16,20 +17,34 @@ pub(crate) fn render(
     model: &AppModel,
     theme: &Theme,
     cx: &mut Context<AppView>,
+    dense: bool,
 ) -> impl IntoElement {
     let sessions = &model.sessions;
     let now_unix = model.now_unix();
+    let pad = if dense { px(12.0) } else { px(16.0) };
     let mut content = card_bg(theme)
         .flex()
         .flex_col()
-        .gap(px(10.0))
-        .p(px(16.0))
-        .child(subheading("会话与恢复授权", theme));
+        .gap(px(if dense { 8.0 } else { 10.0 }))
+        .p(pad)
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(subheading("会话 / 审批", theme))
+                .child(faint(
+                    format!(
+                        "{} 会话 · {} 待处理",
+                        sessions.sessions.len(),
+                        sessions.pending_approvals().len()
+                    ),
+                    theme,
+                )),
+        );
     if let Some(err) = &sessions.error {
         content = content.child(error_box(err, theme));
-    }
-    if let Some(ok) = &sessions.last_result {
-        content = content.child(info_box(ok, theme));
     }
 
     // Pending approvals.
@@ -60,7 +75,7 @@ pub(crate) fn render(
             ),
     );
     if pending.is_empty() {
-        content = content.child(muted("暂无待处理的恢复授权请求。", theme));
+        content = content.child(faint("暂无待处理的恢复授权请求。", theme));
     }
     for approval in pending {
         let approval_id = approval.id.clone();
@@ -81,22 +96,25 @@ pub(crate) fn render(
             .unwrap_or(0);
         content = content.child(
             div()
-                .p(px(12.0))
+                .p(px(10.0))
                 .bg(rgb(theme.approval_bg))
                 .border_1()
                 .border_color(rgb(theme.approval_border))
-                .rounded(px(12.0))
+                .rounded(px(11.0))
                 .flex()
                 .flex_col()
-                .gap(px(6.0))
+                .gap(px(5.0))
                 .child(
                     div()
                         .flex()
                         .flex_row()
                         .items_center()
                         .justify_between()
+                        .gap(px(6.0))
                         .child(
                             div()
+                                .flex_1()
+                                .min_w(px(0.0))
                                 .flex()
                                 .flex_col()
                                 .child(
@@ -104,29 +122,50 @@ pub(crate) fn render(
                                         .text_size(px(12.5))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(rgb(theme.approval_title))
+                                        .truncate()
                                         .child(title),
                                 )
-                                .child(faint(format!("{key_name} · 审批 {} · 会话 {}", approval.id, approval.session_id), theme)),
+                                .child(faint(
+                                    format!(
+                                        "{key_name} · 审批 {} · 会话 {}",
+                                        approval.id, approval.session_id
+                                    ),
+                                    theme,
+                                )),
                         )
                         .child(
                             div()
-                                .text_size(px(13.0))
+                                .flex_none()
+                                .text_size(px(12.5))
                                 .font_weight(FontWeight::BOLD)
-                                .text_color(rgb(if remaining == 0 { theme.danger } else { theme.approval_title }))
-                                .child(if remaining == 0 { "已过期".to_string() } else { format!("{} 后失效", format_remaining(remaining)) }),
+                                .text_color(rgb(if remaining == 0 {
+                                    theme.danger
+                                } else {
+                                    theme.approval_title
+                                }))
+                                .child(if remaining == 0 {
+                                    "已过期".to_string()
+                                } else {
+                                    format!("{} 后失效", format_remaining(remaining))
+                                }),
                         ),
                 )
                 .child(
                     div()
                         .text_size(px(11.5))
                         .text_color(rgb(theme.approval_reason))
-                        .child(if approval.reason.is_empty() { "（无）".to_string() } else { approval.reason.clone() }),
+                        .child(if approval.reason.is_empty() {
+                            "（无）".to_string()
+                        } else {
+                            approval.reason.clone()
+                        }),
                 )
                 .child(
                     div()
                         .flex()
                         .flex_row()
-                        .gap(px(8.0))
+                        .flex_wrap()
+                        .gap(px(6.0))
                         .child(
                             secondary_button("approval-view-session-list", "查看会话", theme)
                                 .on_click(cx.listener(move |view, _, _, cx| {
@@ -169,9 +208,6 @@ pub(crate) fn render(
     for sess in &sessions.sessions {
         let sid = sess.id.clone();
         let select_control_id = format!("session-select-{}", sess.id);
-        let sid_cancel = sess.id.clone();
-        let sid_close = sess.id.clone();
-        let sid_recover = sess.id.clone();
         let selected = sessions.selected_session_id.as_deref() == Some(sess.id.as_str());
         let waiting = sess.is_waiting_user();
         let tone = ov::session_tone(sess);
@@ -191,112 +227,85 @@ pub(crate) fn render(
             .unwrap_or("");
         let title = ov::session_display_title(sess, Some(key_name));
         let subtitle = format!(
-            "{} · {} · state={} · ownership={}",
+            "{} · {} · state={}",
             if key_name.is_empty() { "—" } else { key_name },
             if sess.profile.is_empty() { "—" } else { &sess.profile },
             sess.state_label(),
-            if sess.ownership.is_empty() { "—" } else { &sess.ownership }
         );
         let row_card = div()
-                .id(named_id("session-row", &sess.id))
-                .w_full()
-                .p(px(10.0))
-                .bg(rgb(row_bg))
-                .border_1()
-                .border_color(rgb(border))
-                .rounded(px(11.0))
-                .flex()
-                .flex_col()
-                .gap(px(6.0))
-                .child(
-                    view.record_control(
-                        select_control_id,
-                        div()
-                            .id(named_id("session-select", &sess.id))
-                            .cursor_pointer()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(9.0))
-                            .on_click(cx.listener(move |view, _, _, cx| {
-                                view.open_session(cx, &sid);
-                            }))
-                            .child(avatar(theme, if key_name.is_empty() { &sess.key_id } else { key_name }))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w(px(0.0))
-                                    .flex()
-                                    .flex_col()
-                                    .child(
-                                        div()
-                                            .text_size(px(12.5))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(rgb(theme.text))
-                                            .truncate()
-                                            .child(title),
-                                    )
-                                    .child(faint(subtitle, theme)),
-                            )
-                            .child(
-                                status_pill(
-                                    if waiting {
-                                        "等待授权"
-                                    } else {
-                                        ov::session_state_label(sess)
-                                    },
-                                    tone,
-                                    theme,
-                                )
-                                .flex_none(),
-                            ),
-                    ),
-                )
-                .child(
+            .id(named_id("session-row", &sess.id))
+            .w_full()
+            .p(px(if dense { 8.0 } else { 10.0 }))
+            .bg(rgb(row_bg))
+            .border_1()
+            .border_color(rgb(border))
+            .rounded(px(10.0))
+            .flex()
+            .flex_col()
+            .gap(px(5.0))
+            .child(
+                view.record_control(
+                    select_control_id,
                     div()
+                        .id(named_id("session-select", &sess.id))
+                        .cursor_pointer()
                         .flex()
                         .flex_row()
                         .items_center()
-                        .justify_between()
+                        .gap(px(8.0))
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            view.open_session(cx, &sid);
+                        }))
+                        .when(!dense, |d| {
+                            d.child(avatar(
+                                theme,
+                                if key_name.is_empty() {
+                                    &sess.key_id
+                                } else {
+                                    key_name
+                                },
+                            ))
+                        })
                         .child(
                             div()
                                 .flex_1()
                                 .min_w(px(0.0))
-                                .truncate()
-                                .text_size(px(10.5))
-                                .font_family(crate::theme::mono_font_family())
-                                .text_color(rgb(theme.text_muted))
-                                .child(format!(
-                                    "url={}",
-                                    if sess.current_url.is_empty() { "-" } else { &sess.current_url }
-                                )),
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(theme.text))
+                                        .truncate()
+                                        .child(title),
+                                )
+                                .child(faint(subtitle, theme)),
                         )
                         .child(
-                            div()
-                                .flex_none()
-                                .flex()
-                                .flex_row()
-                                .gap(px(6.0))
-                                .child(
-                                    secondary_button("session-cancel", "取消在途调用", theme)
-                                        .on_click(cx.listener(move |view, _, _, cx| {
-                                            view.session_cancel(cx, &sid_cancel)
-                                        })),
-                                )
-                                .child(
-                                    danger_button("session-close", "关闭会话", theme)
-                                        .on_click(cx.listener(move |view, _, _, cx| {
-                                            view.session_close(cx, &sid_close)
-                                        })),
-                                )
-                                .child(
-                                    secondary_button("session-recover", "恢复会话", theme)
-                                        .on_click(cx.listener(move |view, _, _, cx| {
-                                            view.session_recover(cx, &sid_recover)
-                                        })),
-                                ),
+                            status_pill(
+                                if waiting {
+                                    "等待授权"
+                                } else {
+                                    ov::session_state_label(sess)
+                                },
+                                tone,
+                                theme,
+                            )
+                            .flex_none(),
                         ),
-                );
+                ),
+            )
+            .when(!dense && !sess.current_url.is_empty(), |d| {
+                d.child(
+                    div()
+                        .truncate()
+                        .text_size(px(10.5))
+                        .font_family(crate::theme::mono_font_family())
+                        .text_color(rgb(theme.text_muted))
+                        .child(format!("url={}", sess.current_url)),
+                )
+            });
         content = content.child(view.track_row_bounds(&sess.id, row_card));
     }
     content

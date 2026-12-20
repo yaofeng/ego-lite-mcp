@@ -238,7 +238,7 @@ pub(crate) fn render(
                             .font_family(crate::theme::mono_font_family())
                             .text_color(rgb(theme.text))
                             .child(if url.is_empty() {
-                                "（尚未获取）".to_string()
+                                "未设置可复制的外部接入 URL".to_string()
                             } else {
                                 url.clone()
                             }),
@@ -539,80 +539,148 @@ pub(crate) fn render(
     if recent.is_empty() {
         recent_card = recent_card.child(muted("暂无活动记录。", theme));
     } else {
-        for row in &recent {
+        for (idx, row) in recent.iter().enumerate() {
             let title = model
                 .sessions
                 .sessions
                 .iter()
                 .find(|s| s.id == row.browser_session_id)
                 .map(|s| ov::session_display_title(s, None))
-                .unwrap_or_else(|| row.browser_session_id.clone());
+                .unwrap_or_else(|| {
+                    if row.browser_session_id.is_empty() {
+                        "—".to_string()
+                    } else {
+                        ov::short_token(&row.browser_session_id)
+                    }
+                });
+            let key_label = if !row.key_name.is_empty() {
+                row.key_name.clone()
+            } else if !row.key_id.is_empty() {
+                ov::short_token(&row.key_id)
+            } else {
+                "—".to_string()
+            };
+            let method_tool = if row.tool.is_empty() {
+                row.mcp_method.clone()
+            } else {
+                row.tool.clone()
+            };
             let (label, tone) = if row.tool == "resume_request" && row.result_status == "success" {
                 ("待审批", StatusTone::Warning)
             } else if row.decision == "deny" || row.result_status == "denied" {
                 ("拒绝", StatusTone::Danger)
             } else if row.result_status == "success" {
                 ("成功", StatusTone::Success)
-            } else if row.result_status == "error" {
-                ("错误", StatusTone::Danger)
+            } else if row.result_status == "error" || row.result_status == "interrupted_unknown" {
+                ("失败", StatusTone::Danger)
+            } else if row.result_status == "timeout" {
+                ("超时", StatusTone::Danger)
             } else {
                 ("进行中", StatusTone::Neutral)
             };
+            let error_summary = if !row.error_code.is_empty() {
+                row.error_code.clone()
+            } else if !row.result_summary.is_empty() {
+                truncate_chars(&row.result_summary, 80)
+            } else {
+                String::new()
+            };
             let recent_id = row.id.clone();
-            recent_card = recent_card.child(
-                div()
-                    .id(named_id("overview-recent", &row.id))
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |view, _, _, cx| {
-                        view.view_history_audit(cx, &recent_id)
-                    }))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(10.0))
-                    .py(px(4.0))
-                    .child(
-                        div()
-                            .w(px(54.0))
-                            .text_size(px(10.5))
-                            .font_family(crate::theme::mono_font_family())
-                            .text_color(rgb(theme.text_muted))
-                            .child(ov::format_local_hms(
-                                &format_ts_rfc3339(row.ts),
-                                offset,
-                            )),
-                    )
-                    .child(
-                        div()
-                            .w(px(60.0))
-                            .text_size(px(10.5))
-                            .font_family(crate::theme::mono_font_family())
-                            .text_color(rgb(theme.text))
-                            .truncate()
-                            .child(if row.tool.is_empty() { row.mcp_method.clone() } else { row.tool.clone() }),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .text_size(px(11.0))
-                            .text_color(rgb(theme.text_muted))
-                            .truncate()
-                            .child(title),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(10.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(match tone {
-                                StatusTone::Success => theme.success,
-                                StatusTone::Warning => theme.warning,
-                                StatusTone::Danger => theme.danger,
-                                StatusTone::Neutral => theme.text_muted,
-                            }))
-                            .child(label),
-                    ),
-            );
+            let mut item = div()
+                .id(named_id("overview-recent", &row.id))
+                .cursor_pointer()
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    view.view_history_audit(cx, &recent_id)
+                }))
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .py(px(6.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .w(px(54.0))
+                                .flex_none()
+                                .text_size(px(10.5))
+                                .font_family(crate::theme::mono_font_family())
+                                .text_color(rgb(theme.text_muted))
+                                .child(ov::format_local_hms(
+                                    &format_ts_rfc3339(row.ts),
+                                    offset,
+                                )),
+                        )
+                        .child(
+                            div()
+                                .w(px(112.0))
+                                .flex_none()
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .font_family(crate::theme::mono_font_family())
+                                .text_color(rgb(theme.text))
+                                .truncate()
+                                .child(method_tool),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .text_size(px(11.5))
+                                .text_color(rgb(theme.text))
+                                .truncate()
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .w(px(88.0))
+                                .flex_none()
+                                .text_size(px(10.5))
+                                .text_color(rgb(theme.text_muted))
+                                .truncate()
+                                .child(key_label),
+                        )
+                        .child(
+                            div()
+                                .w(px(48.0))
+                                .flex_none()
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(match tone {
+                                    StatusTone::Success => theme.success,
+                                    StatusTone::Warning => theme.warning,
+                                    StatusTone::Danger => theme.danger,
+                                    StatusTone::Neutral => theme.text_muted,
+                                }))
+                                .child(label),
+                        )
+                        .child(
+                            div()
+                                .w(px(58.0))
+                                .flex_none()
+                                .text_size(px(10.5))
+                                .font_family(crate::theme::mono_font_family())
+                                .text_color(rgb(theme.text_muted))
+                                .child(format!("{} ms", row.duration_ms)),
+                        ),
+                );
+            if !error_summary.is_empty() {
+                item = item.child(
+                    div()
+                        .pl(px(64.0))
+                        .text_size(px(10.5))
+                        .text_color(rgb(theme.danger))
+                        .truncate()
+                        .child(format!("错误摘要：{error_summary}")),
+                );
+            }
+            if idx + 1 < recent.len() {
+                item = item.border_b_1().border_color(rgb(theme.border));
+            }
+            recent_card = recent_card.child(item);
         }
     }
     left = left.child(recent_card);
@@ -848,6 +916,14 @@ pub(crate) fn render(
     content = content
         .child(div().flex().flex_row().gap(px(15.0)).items_start().child(left).child(right));
     content
+}
+
+fn truncate_chars(text: &str, max: usize) -> String {
+    let mut out: String = text.chars().take(max).collect();
+    if text.chars().count() > max {
+        out.push('…');
+    }
+    out
 }
 
 fn format_ts_rfc3339(ts_ms: i64) -> String {

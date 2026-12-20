@@ -17,6 +17,7 @@ EgoLite MCP 的 Go sidecar 在本机提供 Streamable HTTP MCP 端点：`http://
 - 服务不内置 TLS。远程跨主机访问必须经 VPN 或 HTTPS 反向代理；不要在公网直接暴露明文 HTTP。
 - Host/Origin 校验：`Host` 白名单由监听地址、`127.0.0.1`/`localhost`/`[::1]`（同端口）及 `allowed_hosts` 组成；带 `Origin` 的浏览器请求必须匹配 `allowed_origins`，否则 403。反向代理域名应加入 `allowed_hosts`（必要时配置 `allowed_origins`）。
 - 请求体上限默认 1 MiB（`max_request_body_bytes`），与反向代理 `client_max_body_size` 保持一致。
+- **外部接入 URL（`external_url`）**：`reverse_proxy` 模式保存时必填 HTTPS `external_url`（如 `https://mcp.example.internal/mcp`），用于向客户端展示实际可复制 URL；该字段持久化在设置中。其他模式可选填，填了优先作为客户端接入 URL；监听 `0.0.0.0` / `::` 且未填写时，接入 URL 为空（不再显示伪造的 `127.0.0.1`），界面提示「未设置可复制的外部接入 URL」。`settings.get`/`settings.update`/`system.status` 同时返回 `url`（客户端接入）与 `local_url`（sidecar 本机绑定地址）。旧版已保存的 `reverse_proxy` 配置缺少 `external_url` 时仍可启动，界面显示待补充状态，保存更新时需补全。
 
 ## 2. 本机 HTTPS 反向代理（推荐）
 
