@@ -15,7 +15,7 @@
 //!   re-attaches event forwarding.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -121,6 +121,41 @@ struct PendingRowReveal {
     attempts: u8,
 }
 
+/// Confirmation required before closing or recovering a session from the
+/// detail action bar (design: 二次确认).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum SessionConfirmAction {
+    Close,
+    Recover,
+}
+
+impl SessionConfirmAction {
+    #[cfg_attr(not(feature = "acceptance"), allow(dead_code))]
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            SessionConfirmAction::Close => "close",
+            SessionConfirmAction::Recover => "recover",
+        }
+    }
+}
+
+/// Narrow-window session detail overlays opened from the context summary bar.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum SessionOverlay {
+    Info,
+    Preview,
+}
+
+impl SessionOverlay {
+    #[cfg_attr(not(feature = "acceptance"), allow(dead_code))]
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            SessionOverlay::Info => "info",
+            SessionOverlay::Preview => "preview",
+        }
+    }
+}
+
 pub(crate) struct AppView {
     pub(crate) model: SharedAppModel,
     pub(crate) slot: Arc<SidecarSlot>,
@@ -137,6 +172,15 @@ pub(crate) struct AppView {
     prefs_path: PathBuf,
     pub(crate) workspace_scroll: ScrollHandle,
     pub(crate) audit_scroll: ScrollHandle,
+    /// Independent scroll container for the session-detail left content area
+    /// (fixed viewport: only this area scrolls while the right column stays fixed).
+    pub(crate) session_detail_scroll: ScrollHandle,
+    pub(crate) session_confirm: Option<SessionConfirmAction>,
+    pub(crate) session_overlay: Option<SessionOverlay>,
+    /// Expanded long-text sections in request record details, keyed by
+    /// `"{row_id}:{field}"`.
+    pub(crate) audit_detail_expanded: Rc<RefCell<HashSet<String>>>,
+    audit_row_focus: Rc<RefCell<HashMap<String, FocusHandle>>>,
     pub(crate) notifications_open: bool,
     pub(crate) notification_filter: Option<NotificationLevel>,
     saved_notification_revision: u64,
@@ -208,6 +252,11 @@ impl AppView {
             prefs_path,
             workspace_scroll: ScrollHandle::new(),
             audit_scroll: ScrollHandle::new(),
+            session_detail_scroll: ScrollHandle::new(),
+            session_confirm: None,
+            session_overlay: None,
+            audit_detail_expanded: Rc::new(RefCell::new(HashSet::new())),
+            audit_row_focus: Rc::new(RefCell::new(HashMap::new())),
             notifications_open: false,
             notification_filter: None,
             saved_notification_revision: 0,
@@ -606,6 +655,23 @@ impl AppView {
         cx.notify();
     }
 
+    /// Lazily create/cache a focus handle for an audit request row so rows can
+    /// be expanded/collapsed with Enter/Space and Esc.
+    pub(crate) fn audit_row_focus(
+        &self,
+        id: &str,
+        cx: &mut Context<Self>,
+    ) -> FocusHandle {
+        if let Some(handle) = self.audit_row_focus.borrow().get(id) {
+            return handle.clone();
+        }
+        let handle = cx.focus_handle();
+        self.audit_row_focus
+            .borrow_mut()
+            .insert(id.to_string(), handle.clone());
+        handle
+    }
+
     pub(crate) fn field_focus(&self, id: TextFieldId) -> FocusHandle {
         self.field_focus.get(&id).cloned().expect("focus handle")
     }
@@ -756,14 +822,30 @@ impl AppView {
     /// dropdowns) together so no stale menu stays open behind a closed panel.
     fn handle_escape(&mut self) -> bool {
         let mut handled = self.model.borrow_mut().handle_escape();
-        if self.audit_filter_panel_open
-            || self.audit_status_menu_open
-            || self.audit_decision_menu_open
+        if !handled && self.session_confirm.is_some() {
+            self.session_confirm = None;
+            handled = true;
+        }
+        if !handled && self.session_overlay.is_some() {
+            self.session_overlay = None;
+            handled = true;
+        }
+        if !handled
+            && (self.audit_filter_panel_open
+                || self.audit_status_menu_open
+                || self.audit_decision_menu_open)
         {
             self.audit_filter_panel_open = false;
             self.audit_status_menu_open = false;
             self.audit_decision_menu_open = false;
             handled = true;
+        }
+        if !handled {
+            let mut m = self.model.borrow_mut();
+            if m.workspace == Workspace::History && m.audit.selected_id.is_some() {
+                m.audit.selected_id = None;
+                handled = true;
+            }
         }
         handled
     }
@@ -1250,6 +1332,25 @@ impl AppView {
         self.send_spec(cx, AppModel::screenshot_request(id));
     }
 
+    pub(crate) fn audit_collapse(&mut self, cx: &mut Context<Self>) {
+        let had = self.model.borrow_mut().audit.selected_id.take().is_some();
+        if had {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn audit_toggle_detail_section(&mut self, cx: &mut Context<Self>, key: &str) {
+        {
+            let mut expanded = self.audit_detail_expanded.borrow_mut();
+            if expanded.contains(key) {
+                expanded.remove(key);
+            } else {
+                expanded.insert(key.to_string());
+            }
+        }
+        cx.notify();
+    }
+
     pub(crate) fn toggle_audit_filter_panel(&mut self, cx: &mut Context<Self>) {
         self.audit_filter_panel_open = !self.audit_filter_panel_open;
         self.audit_status_menu_open = false;
@@ -1396,12 +1497,18 @@ impl AppView {
         // Always enter the detail page at the top so the title bar, back and
         // refresh controls stay visible below the fixed page header.
         self.workspace_scroll.set_offset(point(px(0.0), px(0.0)));
+        self.session_detail_scroll
+            .set_offset(point(px(0.0), px(0.0)));
+        self.session_confirm = None;
+        self.session_overlay = None;
         self.send_specs(cx, specs);
         cx.notify();
     }
 
     pub(crate) fn close_session_detail(&mut self, cx: &mut Context<Self>) {
         let was_open = self.model.borrow().sessions.detail_open;
+        self.session_confirm = None;
+        self.session_overlay = None;
         self.model.borrow_mut().close_session_detail();
         if was_open {
             if let Some(pending) = self.pending_row_reveal.clone() {
@@ -1451,12 +1558,55 @@ impl AppView {
         self.send_spec(cx, AppModel::session_cancel_request(id));
     }
 
-    pub(crate) fn session_close(&mut self, cx: &mut Context<Self>, id: &str) {
-        self.send_spec(cx, AppModel::session_close_request(id));
+    /// Close/recover require a second confirmation before issuing IPC.
+    pub(crate) fn session_close(&mut self, cx: &mut Context<Self>, _id: &str) {
+        self.session_confirm = Some(SessionConfirmAction::Close);
+        cx.notify();
     }
 
-    pub(crate) fn session_recover(&mut self, cx: &mut Context<Self>, id: &str) {
+    pub(crate) fn session_close_confirm(&mut self, cx: &mut Context<Self>, id: &str) {
+        self.session_confirm = None;
+        self.send_spec(cx, AppModel::session_close_request(id));
+        cx.notify();
+    }
+
+    pub(crate) fn session_recover(&mut self, cx: &mut Context<Self>, _id: &str) {
+        self.session_confirm = Some(SessionConfirmAction::Recover);
+        cx.notify();
+    }
+
+    pub(crate) fn session_recover_confirm(&mut self, cx: &mut Context<Self>, id: &str) {
+        self.session_confirm = None;
         self.send_spec(cx, AppModel::session_recover_request(id));
+        cx.notify();
+    }
+
+    pub(crate) fn session_confirm_cancel(&mut self, cx: &mut Context<Self>) {
+        self.session_confirm = None;
+        cx.notify();
+    }
+
+    pub(crate) fn session_open_overlay(&mut self, cx: &mut Context<Self>, overlay: SessionOverlay) {
+        self.session_overlay = Some(overlay);
+        cx.notify();
+    }
+
+    pub(crate) fn session_close_overlay(&mut self, cx: &mut Context<Self>) {
+        self.session_overlay = None;
+        cx.notify();
+    }
+
+    pub(crate) fn copy_session_url(&mut self, cx: &mut Context<Self>, url: &str) {
+        let trimmed = url.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        cx.write_to_clipboard(ClipboardItem::new_string(trimmed.to_string()));
+        self.model
+            .borrow_mut()
+            .note_clipboard(format!("已复制页面 URL：{trimmed}"));
+        self.persist_notifications_if_needed();
+        cx.notify();
     }
 
     pub(crate) fn approval_open(&mut self, cx: &mut Context<Self>, id: &str) {
@@ -1563,7 +1713,9 @@ impl Render for AppView {
         let theme = self.theme_state.theme.clone();
         let stopped = !model.sidecar_running && model.sidecar_line.contains("已停止");
         let window_width = window.viewport_size().width.as_f32();
-        let history_fixed = model.workspace == Workspace::History && !model.sessions.detail_open;
+        // Both the history list and the session-detail sub-page use a fixed
+        // viewport; each view owns its own inner scroll container.
+        let history_fixed = model.workspace == Workspace::History;
 
         // A programmatically-opened dropdown may render before its anchor
         // field has been painted once; request one follow-up frame to anchor it.

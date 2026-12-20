@@ -1123,6 +1123,458 @@ pub(crate) fn render(
     root
 }
 
+fn audit_status_display(row: &AuditRecord) -> &'static str {
+    if row.decision == "deny" || row.result_status == "denied" {
+        "拒绝"
+    } else if row.result_status == "success" {
+        "成功"
+    } else if row.result_status == "error" {
+        "失败"
+    } else if row.result_status == "timeout" {
+        "超时"
+    } else if row.result_status == "interrupted_unknown" {
+        "中断"
+    } else if row.result_status.is_empty() {
+        "—"
+    } else {
+        "进行中"
+    }
+}
+
+fn audit_duration_label(ms: i64) -> String {
+    if ms >= 1000 {
+        format!("{:.1}s", ms as f64 / 1000.0)
+    } else {
+        format!("{ms} ms")
+    }
+}
+
+fn audit_protocol_tag(row: &AuditRecord) -> String {
+    let mode = row.transport_mode.to_lowercase();
+    if mode.contains("sse") {
+        "SSE".to_string()
+    } else if mode.contains("websocket") || mode == "ws" || mode.contains("ws-") {
+        "WebSocket".to_string()
+    } else if !row.transport_mode.is_empty() || !row.protocol_version.is_empty() {
+        "HTTP".to_string()
+    } else {
+        "—".to_string()
+    }
+}
+
+fn audit_kv(
+    view: &AppView,
+    row_id: &str,
+    key: &'static str,
+    label: &str,
+    value: String,
+    mono: bool,
+    theme: &Theme,
+) -> impl IntoElement {
+    let hint_key = format!("audit-detail-kv-hint-{row_id}-{key}");
+    view.record_icon_hint(&hint_key, &value);
+    let full_value = value.clone();
+    let tip_theme = theme.clone();
+    let value_el = div()
+        .id(named_id("audit-detail-kv-value", &format!("{row_id}-{key}")))
+        .min_w(px(0.0))
+        .w_full()
+        .truncate()
+        .text_size(px(11.0))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(rgb(theme.text))
+        .when(mono, |d| d.font_family(crate::theme::mono_font_family()))
+        .tooltip(move |_window, cx| {
+            let label: gpui::SharedString = full_value.clone().into();
+            let theme = tip_theme.clone();
+            cx.new(|_| super::TooltipView { label, theme }).into()
+        })
+        .child(value);
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(1.0))
+        .min_w(px(150.0))
+        .flex_1()
+        .child(faint(label, theme))
+        .child(view.record_control_in_wrapper(
+            format!("audit-detail-kv-{row_id}-{key}"),
+            div().w_full().min_w(px(0.0)).flex().flex_col(),
+            value_el,
+        ))
+}
+
+fn audit_sep(theme: &Theme) -> Div {
+    div()
+        .flex_none()
+        .text_size(px(10.0))
+        .text_color(rgb(theme.text_faint))
+        .child("·")
+}
+
+fn collapse_summary(text: &str, max_chars: usize) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= max_chars {
+        text.to_string()
+    } else {
+        let head: String = chars[..max_chars].iter().collect();
+        format!("{head}…")
+    }
+}
+
+fn render_detail_text_block(
+    view: &AppView,
+    row_id: &str,
+    field: &'static str,
+    label: &'static str,
+    raw: &str,
+    is_error: bool,
+    theme: &Theme,
+    cx: &mut Context<AppView>,
+) -> impl IntoElement {
+    let key = format!("{row_id}:{field}");
+    let expanded = view.audit_detail_expanded.borrow().contains(&key);
+    let is_long = raw.chars().count() > 64;
+    let shown = if expanded || !is_long {
+        raw.to_string()
+    } else {
+        collapse_summary(raw, 64)
+    };
+    let text_color = if is_error {
+        rgb(theme.danger)
+    } else {
+        rgb(theme.text_muted)
+    };
+    let border = if is_error {
+        theme.danger
+    } else {
+        theme.border
+    };
+    let text_box = div()
+        .w_full()
+        .min_w(px(0.0))
+        .p(px(8.0))
+        .bg(rgb(theme.mono_bg))
+        .border_1()
+        .border_color(rgb(border))
+        .rounded(px(7.0))
+        .text_size(px(10.5))
+        .font_family(crate::theme::mono_font_family())
+        .text_color(text_color)
+        .child(shown);
+    let mut block = div()
+        .w_full()
+        .min_w(px(0.0))
+        .flex()
+        .flex_col()
+        .gap(px(3.0))
+        .child(faint(label, theme))
+        .child(view.record_control_in_wrapper(
+            format!("audit-detail-text-{row_id}-{field}"),
+            div().w_full().min_w(px(0.0)).flex().flex_col(),
+            text_box,
+        ));
+    if is_long {
+        let k = key.clone();
+        let btn_id = named_id("audit-detail-toggle", &format!("{row_id}-{field}"));
+        let btn = div()
+            .id(btn_id)
+            .flex_none()
+            .px(px(8.0))
+            .py(px(3.0))
+            .bg(rgb(theme.surface))
+            .text_color(rgb(theme.text_muted))
+            .text_size(px(10.5))
+            .font_weight(FontWeight::MEDIUM)
+            .border_1()
+            .border_color(rgb(theme.border))
+            .rounded(px(6.0))
+            .cursor_pointer()
+            .on_click(cx.listener(move |view, _event: &ClickEvent, _window, cx| {
+                cx.stop_propagation();
+                view.audit_toggle_detail_section(cx, &k);
+            }))
+            .child(if expanded { "收起" } else { "展开全文" });
+        block = block.child(view.record_control_in_wrapper(
+            format!("audit-detail-toggle-{row_id}-{field}"),
+            div().w_full().min_w(px(0.0)).flex().flex_row().items_center(),
+            btn,
+        ));
+    }
+    block
+}
+
+fn render_record_item(
+    view: &AppView,
+    model: &AppModel,
+    row: &AuditRecord,
+    selected: bool,
+    fresh: bool,
+    offset: i64,
+    tool_max_w: f32,
+    theme: &Theme,
+    cx: &mut Context<AppView>,
+) -> impl IntoElement {
+    let rid = row.id.clone();
+    let focus = view.audit_row_focus(&row.id, cx);
+    let focus_click = focus.clone();
+    let rid_click = rid.clone();
+    let rid_key = rid.clone();
+    let tone = audit_tone(row);
+    let (status_fg, _) = super::tone_colors(theme, tone);
+    let status_label = audit_status_display(row);
+    let tool_label = if row.tool.is_empty() {
+        row.mcp_method.clone()
+    } else {
+        row.tool.clone()
+    };
+    let key_label = if !row.key_name.is_empty() {
+        row.key_name.clone()
+    } else if !row.key_id.is_empty() {
+        ov::short_token(&row.key_id)
+    } else {
+        "—".to_string()
+    };
+    let session_label = if row.browser_session_id.is_empty() {
+        "—".to_string()
+    } else {
+        row.browser_session_id.clone()
+    };
+    let remote = if row.remote_addr.is_empty() {
+        "—".to_string()
+    } else {
+        row.remote_addr.clone()
+    };
+    let proto = audit_protocol_tag(row);
+    let time_label = ov::format_local_hms(&ts_to_rfc3339(row.ts), offset);
+    let duration_label = audit_duration_label(row.duration_ms);
+    let (bg, border) = if selected {
+        (theme.accent_soft, theme.accent)
+    } else if fresh {
+        (theme.success_soft, theme.success)
+    } else {
+        (theme.surface, theme.border)
+    };
+
+    let mut card = div()
+        .id(named_id("audit-row", &row.id))
+        .track_focus(&focus)
+        .aria_expanded(selected)
+        .aria_label(format!("请求记录 {tool_label} {status_label}"))
+        .w_full()
+        .min_w(px(0.0))
+        .bg(rgb(bg))
+        .border_1()
+        .border_color(rgb(border))
+        .rounded(px(9.0))
+        .overflow_hidden()
+        .cursor_pointer()
+        .flex()
+        .flex_row()
+        .items_stretch()
+        .on_click(cx.listener(move |view, _event: &ClickEvent, window, cx| {
+            cx.stop_propagation();
+            window.focus(&focus_click, cx);
+            view.audit_select(cx, &rid_click);
+        }))
+        .on_key_down(cx.listener(move |view, event: &KeyDownEvent, _window, cx| {
+            let key = event.keystroke.key.as_str();
+            if key == "enter" || key == "space" {
+                cx.stop_propagation();
+                view.audit_select(cx, &rid_key);
+            } else if key == "escape" {
+                cx.stop_propagation();
+                view.audit_collapse(cx);
+            }
+        }));
+    if selected {
+        card = card.child(view.record_control_in_wrapper(
+            format!("audit-row-stripe-{}", row.id),
+            div()
+                .w(px(3.0))
+                .flex_none()
+                .self_stretch()
+                .flex()
+                .flex_row(),
+            div()
+                .w_full()
+                .h_full()
+                .bg(rgb(theme.accent)),
+        ));
+    }
+
+    let line1 = div()
+        .w_full()
+        .min_w(px(0.0))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(7.0))
+        .child(view.record_control_in_wrapper(
+            format!("audit-row-status-{}", row.id),
+            div().flex_none().flex().flex_row().items_center().gap(px(4.0)),
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .w(px(8.0))
+                        .h(px(8.0))
+                        .flex_none()
+                        .rounded(px(999.0))
+                        .bg(rgb(status_fg)),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(status_fg))
+                        .child(status_label),
+                ),
+        ))
+        .child(view.record_control_in_wrapper(
+            format!("audit-row-tool-{}", row.id),
+            div().flex_none().min_w(px(0.0)).max_w(px(tool_max_w)),
+            div()
+                .flex_none()
+                .max_w(px(tool_max_w))
+                .truncate()
+                .text_size(px(13.0))
+                .font_weight(FontWeight::BOLD)
+                .font_family(crate::theme::mono_font_family())
+                .text_color(rgb(theme.text))
+                .child(tool_label),
+        ))
+        .child(div().flex_1().min_w(px(0.0)))
+        .child(view.record_control_flex_none(
+            format!("audit-row-duration-{}", row.id),
+            faint(duration_label, theme)
+                .flex_none()
+                .whitespace_nowrap(),
+        ))
+        .child(view.record_control_flex_none(
+            format!("audit-row-chevron-{}", row.id),
+            div()
+                .flex_none()
+                .text_size(px(13.0))
+                .text_color(rgb(if selected {
+                    theme.accent
+                } else {
+                    theme.text_muted
+                }))
+                .child(if selected { "⌃" } else { "⌄" }),
+        ));
+
+    let tip_remote = remote.clone();
+    let tip_theme = theme.clone();
+    let line2 = div()
+        .w_full()
+        .min_w(px(0.0))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(5.0))
+        .overflow_hidden()
+        .child(view.record_control_in_wrapper(
+            format!("audit-row-time-{}", row.id),
+            div().flex_none(),
+            div()
+                .flex_none()
+                .whitespace_nowrap()
+                .text_size(px(10.5))
+                .font_family(crate::theme::mono_font_family())
+                .text_color(rgb(theme.text_muted))
+                .child(time_label),
+        ))
+        .child(audit_sep(theme))
+        .child(
+            faint(format!("id {}", row.id), theme)
+                .flex_none()
+                .max_w(px(150.0))
+                .truncate(),
+        )
+        .child(audit_sep(theme))
+        .child(
+            faint(format!("Key {key_label}"), theme)
+                .max_w(px(120.0))
+                .truncate(),
+        )
+        .child(audit_sep(theme))
+        .child(
+            faint(format!("会话 {session_label}"), theme)
+                .max_w(px(150.0))
+                .truncate(),
+        )
+        .child(view.record_control_flex_none(
+            format!("audit-row-proto-{}", row.id),
+            div()
+                .flex_none()
+                .px(px(4.0))
+                .py(px(1.0))
+                .rounded(px(4.0))
+                .bg(rgb(theme.surface_alt))
+                .border_1()
+                .border_color(rgb(theme.border))
+                .text_size(px(9.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(theme.text_muted))
+                .child(proto),
+        ))
+        .child(
+            div()
+                .id(named_id("audit-row-remote", &row.id))
+                .flex_1()
+                .min_w(px(24.0))
+                .text_size(px(10.5))
+                .font_family(crate::theme::mono_font_family())
+                .text_color(rgb(theme.text_muted))
+                .truncate()
+                .tooltip(move |_window, cx| {
+                    let label: gpui::SharedString = tip_remote.clone().into();
+                    let theme = tip_theme.clone();
+                    cx.new(|_| super::TooltipView { label, theme }).into()
+                })
+                .child(remote),
+        );
+
+    let mut content = div()
+        .flex_1()
+        .min_w(px(0.0))
+        .flex()
+        .flex_col()
+        .child(
+            div()
+                .w_full()
+                .min_w(px(0.0))
+                .h(px(64.0))
+                .flex_none()
+                .px(px(12.0))
+                .py(px(8.0))
+                .flex()
+                .flex_col()
+                .justify_center()
+                .gap(px(6.0))
+                .child(line1)
+                .child(line2),
+        );
+    if selected {
+        content = content.child(view.record_control_in_wrapper(
+            format!("audit-detail-{}", row.id),
+            div().w_full().min_w(px(0.0)).flex().flex_col(),
+            render_detail(view, model, row, theme, cx),
+        ));
+    }
+    card = card.child(content);
+    view.record_control_in_wrapper(
+        format!("audit-row-card-{}", row.id),
+        div().w_full().min_w(px(0.0)).flex().flex_col(),
+        card,
+    )
+}
+
 fn render_records(
     view: &AppView,
     model: &AppModel,
@@ -1161,161 +1613,19 @@ fn render_records(
         );
     }
     for row in &audit.page.items {
-        let row = row.clone();
         let selected = audit.selected_id.as_deref() == Some(row.id.as_str());
         let fresh = fresh_ids.iter().any(|id| id == &row.id);
-        let rid = row.id.clone();
-        let tone = audit_tone(&row);
-        let key_label = if !row.key_name.is_empty() {
-            row.key_name.clone()
-        } else if !row.key_id.is_empty() {
-            ov::short_token(&row.key_id)
-        } else {
-            "—".to_string()
-        };
-        let session_label = if row.browser_session_id.is_empty() {
-            "—".to_string()
-        } else {
-            row.browser_session_id.clone()
-        };
-        let remote = if row.remote_addr.is_empty() {
-            "—".to_string()
-        } else {
-            row.remote_addr.clone()
-        };
-        let transport = match (
-            row.transport_mode.is_empty(),
-            row.protocol_version.is_empty(),
-        ) {
-            (false, false) => format!("{} / {}", row.transport_mode, row.protocol_version),
-            (false, true) => row.transport_mode.clone(),
-            (true, false) => row.protocol_version.clone(),
-            (true, true) => "—".to_string(),
-        };
-        let tool_label = if row.tool.is_empty() {
-            row.mcp_method.clone()
-        } else {
-            row.tool.clone()
-        };
-        let (bg, border) = if selected {
-            (theme.accent_soft, theme.accent)
-        } else if fresh {
-            (theme.success_soft, theme.success)
-        } else {
-            (theme.surface, theme.border)
-        };
-        let row_el = div()
-            .id(named_id("audit-row", &row.id))
-            .w_full()
-            .min_w(px(0.0))
-            .p(px(7.0))
-            .bg(rgb(bg))
-            .border_1()
-            .border_color(rgb(border))
-            .rounded(px(9.0))
-            .cursor_pointer()
-            .on_click(cx.listener(move |view, _, _, cx| view.audit_select(cx, &rid)))
-            .flex()
-            .flex_col()
-            .gap(px(3.0))
-            .child(
-                div()
-                    .w_full()
-                    .min_w(px(0.0))
-                    .flex()
-                    .flex_row()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(6.0))
-                    .child(view.record_control_in_wrapper(
-                        format!("audit-row-time-{}", row.id),
-                        div().flex_none(),
-                        div()
-                            .flex_none()
-                            .whitespace_nowrap()
-                            .text_size(px(10.5))
-                            .font_family(crate::theme::mono_font_family())
-                            .text_color(rgb(theme.text_muted))
-                            .child(ov::format_local_hms(&ts_to_rfc3339(row.ts), offset)),
-                    ))
-                    .child(view.record_control_in_wrapper(
-                        format!("audit-row-tool-{}", row.id),
-                        div().flex_none().max_w(px(tool_max_w)),
-                        div()
-                            .flex_none()
-                            .max_w(px(tool_max_w))
-                            .text_size(px(11.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .font_family(crate::theme::mono_font_family())
-                            .text_color(rgb(theme.text))
-                            .truncate()
-                            .child(tool_label),
-                    ))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(48.0))
-                            .text_size(px(10.5))
-                            .font_family(crate::theme::mono_font_family())
-                            .text_color(rgb(theme.text_muted))
-                            .truncate()
-                            .child(format!("id {}", row.id)),
-                    )
-                    .child(
-                        status_pill(
-                            if row.result_status.is_empty() {
-                                "—"
-                            } else {
-                                &row.result_status
-                            },
-                            tone,
-                            theme,
-                        )
-                        .flex_none(),
-                    )
-                    .child(faint(format!("{} ms", row.duration_ms), theme).flex_none()),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .min_w(px(0.0))
-                    .flex()
-                    .flex_row()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(
-                        faint(format!("Key {key_label}"), theme)
-                            .max_w(px(220.0))
-                            .truncate(),
-                    )
-                    .child(
-                        faint(format!("会话 {session_label}"), theme)
-                            .max_w(px(220.0))
-                            .truncate(),
-                    )
-                    .child(
-                        faint(format!("远端 {remote}"), theme)
-                            .max_w(px(220.0))
-                            .truncate(),
-                    )
-                    .child(
-                        faint(format!("协议/传输 {transport}"), theme)
-                            .max_w(px(220.0))
-                            .truncate(),
-                    )
-                    .when(!row.error_code.is_empty(), |d| {
-                        d.child(
-                            faint(format!("错误 {}", row.error_code), theme)
-                                .max_w(px(220.0))
-                                .truncate(),
-                        )
-                    }),
-            );
-        list = list.child(row_el);
-        if selected {
-            list = list.child(render_detail(view, model, &row, theme, cx));
-        }
+        list = list.child(render_record_item(
+            view,
+            model,
+            row,
+            selected,
+            fresh,
+            offset,
+            tool_max_w,
+            theme,
+            cx,
+        ));
     }
     let list = list.track_scroll(&view.audit_scroll);
     let list_wrapped = view.record_control_in_wrapper(
@@ -1395,27 +1705,53 @@ fn ts_to_rfc3339(ts_ms: i64) -> String {
 }
 
 pub(crate) fn render_detail(
-    _view: &AppView,
+    view: &AppView,
     model: &AppModel,
     row: &AuditRecord,
     theme: &Theme,
     cx: &mut Context<AppView>,
 ) -> impl IntoElement {
-    let mut detail = card_bg(theme)
+    let remote = if row.remote_addr.is_empty() {
+        "—".to_string()
+    } else {
+        row.remote_addr.clone()
+    };
+    let proto = audit_protocol_tag(row);
+    let key_text = if row.key_id.is_empty() && row.key_name.is_empty() {
+        "—".to_string()
+    } else if row.key_name.is_empty() {
+        row.key_id.clone()
+    } else if row.key_id.is_empty() {
+        row.key_name.clone()
+    } else {
+        format!("{} ({})", row.key_name, row.key_id)
+    };
+    let session_text = if row.browser_session_id.is_empty() {
+        "—".to_string()
+    } else {
+        row.browser_session_id.clone()
+    };
+    let time_text = format!(
+        "{} · {}",
+        ov::format_local_hms(&ts_to_rfc3339(row.ts), model.utc_offset_seconds()),
+        audit_duration_label(row.duration_ms)
+    );
+    let mut detail = div()
+        .id(named_id("audit-detail-inner", &row.id))
         .w_full()
         .min_w(px(0.0))
-        .p(px(10.0))
-        .bg(rgb(theme.surface_alt))
+        .px(px(12.0))
+        .pt(px(10.0))
+        .pb(px(12.0))
+        .border_t_1()
+        .border_color(rgb(theme.border))
         .flex()
         .flex_col()
-        .gap(px(7.0))
-        .overflow_hidden()
-        .child(
-            subheading(format!("记录详情：{}", row.id), theme)
-                .w_full()
-                .min_w(px(0.0))
-                .truncate(),
-        )
+        .gap(px(8.0))
+        .on_click(cx.listener(|_view, _event: &ClickEvent, _window, cx| {
+            // Read-only detail content must not bubble to the row toggle.
+            cx.stop_propagation();
+        }))
         .child(
             div()
                 .w_full()
@@ -1424,106 +1760,138 @@ pub(crate) fn render_detail(
                 .flex_row()
                 .flex_wrap()
                 .gap(px(10.0))
-                .child(faint(
-                    format!(
-                        "method {}",
-                        if row.mcp_method.is_empty() {
-                            "—"
-                        } else {
-                            &row.mcp_method
-                        }
-                    ),
+                .child(audit_kv(
+                    view,
+                    &row.id,
+                    "request_id",
+                    "请求 ID",
+                    row.id.clone(),
+                    true,
                     theme,
                 ))
-                .child(faint(
-                    format!("tool {}", if row.tool.is_empty() { "—" } else { &row.tool }),
+                .child(audit_kv(
+                    view,
+                    &row.id,
+                    "remote",
+                    "远端地址",
+                    format!("{remote} · {proto}"),
+                    true,
                     theme,
                 ))
-                .child(faint(
+                .child(audit_kv(
+                    view,
+                    &row.id,
+                    "key_session",
+                    "Key / 会话",
+                    format!("{key_text} · 会话 {session_text}"),
+                    true,
+                    theme,
+                ))
+                .child(audit_kv(
+                    view,
+                    &row.id,
+                    "time",
+                    "时间 / 耗时",
+                    time_text,
+                    true,
+                    theme,
+                )),
+        );
+    if !row.mcp_method.is_empty() || !row.decision.is_empty() || !row.profile.is_empty() {
+        detail = detail.child(
+            div()
+                .w_full()
+                .min_w(px(0.0))
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .gap(px(10.0))
+                .child(audit_kv(
+                    view,
+                    &row.id,
+                    "method_decision",
+                    "方法 / 决策",
                     format!(
-                        "decision {}",
+                        "{} · {}",
+                        if row.mcp_method.is_empty() { "—" } else { &row.mcp_method },
                         if row.decision.is_empty() { "—" } else { &row.decision }
                     ),
+                    true,
                     theme,
                 ))
-                .child(faint(
+                .child(audit_kv(
+                    view,
+                    &row.id,
+                    "protocol",
+                    "协议 / 传输",
+                    if row.transport_mode.is_empty() && row.protocol_version.is_empty() {
+                        "—".to_string()
+                    } else {
+                        format!("{} · {}", proto, row.transport_mode)
+                    },
+                    true,
+                    theme,
+                ))
+                .child(audit_kv(
+                    view,
+                    &row.id,
+                    "profile",
+                    "Profile",
+                    if row.profile.is_empty() { "—".to_string() } else { row.profile.clone() },
+                    false,
+                    theme,
+                ))
+                .child(audit_kv(
+                    view,
+                    &row.id,
+                    "status",
+                    "状态",
                     format!(
-                        "status {}",
-                        if row.result_status.is_empty() {
-                            "—"
-                        } else {
-                            &row.result_status
-                        }
+                        "{}（{}）",
+                        audit_status_display(row),
+                        if row.result_status.is_empty() { "—" } else { &row.result_status }
                     ),
+                    true,
                     theme,
-                ))
-                .child(faint(
-                    format!(
-                        "error {}",
-                        if row.error_code.is_empty() {
-                            "—"
-                        } else {
-                            &row.error_code
-                        }
-                    ),
-                    theme,
-                ))
-                .child(faint(format!("duration {} ms", row.duration_ms), theme)),
-        )
-        .child(
-            faint(
-                format!(
-                    "key={}（{}） session={} profile={} protocol={} transport={} remote={}",
-                    row.key_id,
-                    row.key_name,
-                    row.browser_session_id,
-                    row.profile,
-                    row.protocol_version,
-                    row.transport_mode,
-                    row.remote_addr
-                ),
-                theme,
-            )
-            .w_full()
-            .min_w(px(0.0))
-            .truncate(),
-        )
-        .child(subheading("脱敏参数（params_redacted）", theme))
-        .child(
-            div()
-                .w_full()
-                .min_w(px(0.0))
-                .p(px(8.0))
-                .bg(rgb(theme.mono_bg))
-                .rounded(px(8.0))
-                .text_size(px(11.0))
-                .font_family(crate::theme::mono_font_family())
-                .text_color(rgb(theme.text_muted))
-                .overflow_hidden()
-                .child(if row.params_redacted.is_empty() {
-                    "{}".to_string()
-                } else {
-                    row.params_redacted.clone()
-                }),
-        )
-        .child(subheading("结果摘要（result_summary，白名单元数据）", theme))
-        .child(
-            div()
-                .w_full()
-                .min_w(px(0.0))
-                .p(px(8.0))
-                .bg(rgb(theme.mono_bg))
-                .rounded(px(8.0))
-                .text_size(px(11.0))
-                .font_family(crate::theme::mono_font_family())
-                .text_color(rgb(theme.text_muted))
-                .overflow_hidden()
-                .child(if row.result_summary.is_empty() {
-                    "{}".to_string()
-                } else {
-                    row.result_summary.clone()
-                }),
+                )),
         );
+    }
+    if !row.params_redacted.is_empty() {
+        detail = detail.child(render_detail_text_block(
+            view,
+            &row.id,
+            "params",
+            "输入参数（params_redacted）",
+            &row.params_redacted,
+            false,
+            theme,
+            cx,
+        ));
+    }
+    if !row.result_summary.is_empty() {
+        detail = detail.child(render_detail_text_block(
+            view,
+            &row.id,
+            "result",
+            "输出摘要（result_summary）",
+            &row.result_summary,
+            false,
+            theme,
+            cx,
+        ));
+    }
+    if !row.error_code.is_empty() {
+        detail = detail.child(render_detail_text_block(
+            view,
+            &row.id,
+            "error",
+            "错误信息（error_code）",
+            &row.error_code,
+            true,
+            theme,
+            cx,
+        ));
+    }
     if row.has_screenshot() {
         let shot_id = row.screenshot_id.clone();
         detail = detail.child(
@@ -1535,16 +1903,15 @@ pub(crate) fn render_detail(
                 .flex_wrap()
                 .items_center()
                 .gap(px(8.0))
-                .child(
+                .child(view.record_control_flex_none(
+                    "audit-load-shot",
                     secondary_button("audit-load-shot", "加载截图预览", theme)
-                        .on_click(cx.listener(move |view, _, _, cx| {
-                            view.audit_screenshot(cx, &shot_id)
+                        .on_click(cx.listener(move |view, _event: &ClickEvent, _window, cx| {
+                            cx.stop_propagation();
+                            view.audit_screenshot(cx, &shot_id);
                         })),
-                )
-                .child(
-                    faint(format!("screenshot_id={}", row.screenshot_id), theme)
-                        .truncate(),
-                ),
+                ))
+                .child(faint(format!("screenshot_id={}", row.screenshot_id), theme).truncate()),
         );
     }
     if let Some(preview) = &model.audit.screenshot {

@@ -233,3 +233,28 @@ EGOMCP_EGO_BROWSER_PATH="$PWD/bin/fakeego" \
 - **R-05（概览复制按钮 inline）**：`overview-url` 外层不再使用 `flex_1` 撑满整行，文本容器按内容宽度显示并在空间不足时截断；复制图标紧邻 URL 文本后（间距 6px），长 URL 压力夹具下同样截断并保持按钮在窗口内可达。`run_overview_icon_actions` 将间距断言收紧至 `<=8.5px` 并新增 `1280x800-copy-inline.png` 截图与压力夹具（1280/720）断言。
 - **R-06（白名单 900px 断点）**：设置页 `allowed_hosts` / `allowed_origins` 改为严格按窗口宽度断点：`≥900px` 并排等宽（`flex_1`），`<900px` 折为等宽整行（`flex_col` 全宽）。`run_settings_layout` 新增 899/820px 用例与 `whitelist_wrap_threshold_900` 断言。
 - **R-07（设置页说明文字换行）**：顶部「监听模式与接入配置」说明文字改为 `flex_1 + min_w(0) + w_full` 约束宽度，720px 下在卡片内折为两行，不再溢出右边框；验收驱动记录 `settings-config-panel` / `settings-config-description` bounds，`run_settings_layout` 新增 `config_description_inside_panel`、窄窗换行断言与 `720x800-settings-config-wrapped.png` 截图。
+
+## 请求记录行与会话详情页重构（2026-12-20）
+
+按已确认设计稿重构活动历史请求记录行与会话详情页：
+
+- **请求记录行**：
+  - 折叠态固定两行（内容高 64px，含边框 66px）：第一行状态圆点 + 状态文字（成功/失败/拒绝/超时/中断/进行中）+ 工具名 + 右侧耗时与展开箭头；第二行时间 · 请求 ID · Key · 会话 · 协议标签（`HTTP` / `SSE` / `WebSocket`）+ 远端地址（超长省略并带悬浮完整提示）。
+  - 点击整行选中并展开内联详情（浅主题色背景 + 左侧 3px 强调线 + 向上箭头，同一时间仅展开一条）；详情含请求 ID/远端地址/Key/会话/时间耗时/方法决策/协议传输/Profile/状态键值信息，以及输入参数、输出摘要、错误摘要（>64 字默认折叠为摘要，可「展开全文/收起」），保留截图预览按钮与图片。
+  - 行支持键盘焦点：Enter/Space 展开/收起，Esc 收起（全局 Esc 在筛选浮层关闭后同样收起详情）；`aria-expanded` 表达状态；展开仅改变列表项高度，列表容器滚动责任不变。验收记录 `audit-row-card-*`/`audit-row-status-*`/`audit-row-duration-*`/`audit-row-proto-*`/`audit-row-stripe-*`/`audit-detail-*`/`audit-detail-toggle-*` bounds。
+- **会话详情页**：
+  - 固定视口：页面外层不再滚动（`scroll.max_y = 0`），仅左侧内容区使用独立 `session-detail-scroll` 滚动，右侧上下文栏在 `≥1000px` 为 300px、`760–999px` 为 240px 固定可见；宽度 `<760px` 时右侧收起为 34px 上下文摘要，会话信息与页面预览通过遮挡覆盖层打开，关闭后保留左侧滚动位置。
+  - 头部压缩为 56px：轻量「‹ 活动历史」返回导航、标题、状态胶囊、会话短 ID、刷新图标与右侧更新时间；移除 100px 摘要条与「已加载会话详情」提示条（模型仍保留加载结果用于通知/兼容断言）。
+  - 独立 44px 会话操作栏：取消在途调用（警示色描边；无在途调用或已关闭时禁用，关闭态标签/提示显示无在途调用/已结束）、关闭会话（中性描边，仅运行中显示）、恢复会话（主按钮，仅已关闭显示）；关闭/恢复保留二次确认对话框，取消不发送 IPC；待处理授权倒计时与「审核授权」入口保持在操作栏左侧。
+  - 44px 四等宽标签栏 + 2px 活动下划线（活动时间线 / 工具调用 / 页面与快照 / 审计详情），工具调用与页面与快照带数量徽标；切换标签不发 IPC。
+  - 左栏活动卡片包含状态色时间线圆点、工具名、状态胶囊、决策、时间/耗时、请求 ID/Key/会话/远端/协议信息与参数/结果摘要；右栏「会话信息」展示会话 ID/状态/Key/来源/快照/创建与最近活动时间，「页面预览」提供快照加载、占位预览、页面 URL、复制与在默认浏览器打开。
+  - 确认/信息/预览浮层与背景均使用 `.occlude()`，明暗主题全部沿用现有语义 token。
+- **验收**：`scripts/ui-theme-acceptance.py` 新增 `run_row_and_detail_redesign`（请求记录行折叠/选中/唯一展开/长文本折叠/键盘/滚动责任/截图；会话详情 1280/1100/720 的固定视口、头部/操作栏/标签栏尺寸、四等宽标签与徽标、左右独立滚动、窄窗摘要与覆盖层、关闭/恢复二次确认与关闭后按钮切换，以及 `1280x800-record-row-selected.png`、`720x720-record-row-collapsed.png`、`1280x800-session-detail-redesigned-{light,dark}.png`、`720x720-session-detail-narrow.png`、`720x720-session-preview-overlay.png` 截图）；`acceptance.rs` 布局 JSON 新增 `detail_scroll`，主题 JSON 暴露 `session_confirm`/`session_overlay`/`audit_detail_expanded`；既有历史详情导航/主题切换/响应式/压力断言同步更新为固定视口与 `detail_scroll`。
+
+### 请求记录行与会话详情页复测修复（R-08 / R-09 / R-10 / R-11）
+
+- **R-08**：会话详情操作栏在 760–999px 将左侧「浏览器任务 · Key」改为 `flex_1 + min_w(0) + truncate` 可收缩标题（窄屏隐藏），取消/关闭/恢复及授权按钮保持 `flex_none` 完整可见；实测 760/800/900/999/1000（普通与长 Key 压力夹具）及 760px 关闭态恢复按钮均在操作栏与窗口内可点击。
+- **R-11**：时间线卡片头部拆为工具名优先行（`flex_1 + min_w(72)` 截断，保证工具名可见）与状态/耗时分列，时间/决策移至第二行可换行；截图按钮移入内容列不再挤压工具名；760/800px 工具名完整可见。
+- **R-09**：请求记录展开详情的只读内容区域阻止点击冒泡（根节点 `stop_propagation`），点击键值区/参数摘要文本不再误收起当前行。
+- **R-10**：详情「展开全文/收起」包在 `flex_row` 记录容器内恢复内容宽度（实测 44px，不再整宽拉伸）；键值区改为 `min_w(150) + flex_wrap` 响应式列数（1280 为 4 列、720 为 2 列），键值文本全部带悬浮完整值 tooltip，Key/会话摘要含完整 Key ID 与会话 ID。
+- **文档/验收**：`docs/desktop-management.md` 右侧栏宽度口径修正为 `≥1000px` 300px、`760–999px` 240px；`run_row_and_detail_redesign` 增加会话详情 760/800/900/999/1000（普通与压力夹具）宽度矩阵、操作栏按钮 x 轴 bounds 与点击可达断言、760px 关闭态恢复按钮断言、工具名可见性、键值响应式列数/tooltip 与只读内容点击不折叠断言，并新增 760/800px 截图。

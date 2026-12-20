@@ -492,6 +492,27 @@ class Runner:
                          (bounds["y0"] + bounds["y1"]) / 2.0)
         return result, bounds
 
+    def scroll_into_list_view(self, d, control, scroll_key="audit_scroll", pad=6.0):
+        """Scroll the list container by the exact delta needed to bring a
+        recorded control fully inside its visible viewport (for clipped rows)."""
+        for _ in range(3):
+            lay = d.layout()
+            b = (lay.get("control_bounds") or {}).get(control)
+            sc = lay.get(scroll_key) or {}
+            if not b or not sc:
+                return b
+            top = sc.get("top", 0.0)
+            bottom = sc.get("bottom", 0.0)
+            x = (sc.get("left", 208.0) + sc.get("width", 400.0) / 2.0)
+            y = (top + bottom) / 2.0
+            if b["y1"] > bottom - pad:
+                d.scroll(x, y, -(b["y1"] - (bottom - pad)))
+            elif b["y0"] < top + pad:
+                d.scroll(x, y, top + pad - b["y0"])
+            else:
+                return b
+        return (d.layout().get("control_bounds") or {}).get(control)
+
     def assert_request(self, name, request, method, kind, params, origin="User"):
         expected = {"method": method, "kind": kind, "origin": origin, "params": params}
         actual = {k: (request or {}).get(k) for k in expected}
@@ -1091,9 +1112,29 @@ class Runner:
                         "sessions_last_result": opened_state["sessions"].get("last_result")})
             layout_top = d.layout()
             self.check(prefix + ".detail_scroll_reset_to_top",
-                       abs(layout_top["scroll"]["y"]) < 0.01
-                       and layout_top["scroll"]["max_y"] > 0,
-                       {"saved_list_y": saved_y, "detail_scroll": layout_top["scroll"]})
+                       abs(layout_top["detail_scroll"]["y"]) < 0.01
+                       and layout_top["detail_scroll"]["max_y"] > 0
+                       and abs(layout_top["scroll"]["max_y"]) < 0.5,
+                       {"saved_list_y": saved_y,
+                        "detail_scroll": layout_top["detail_scroll"],
+                        "page_scroll": layout_top["scroll"]})
+            cb_detail = layout_top.get("control_bounds") or {}
+            header_b = cb_detail.get("session-detail-header")
+            action_b = cb_detail.get("session-action-bar")
+            tabs_b = cb_detail.get("session-tabs")
+            right_b = cb_detail.get("session-right-panel")
+            info_b = cb_detail.get("session-info-card")
+            preview_b = cb_detail.get("session-preview-card")
+            self.check(prefix + ".detail_redesign_fixed_sections",
+                       bool(header_b) and abs(header_b["h"] - 56.0) <= 2.0
+                       and bool(action_b) and abs(action_b["h"] - 44.0) <= 2.0
+                       and bool(tabs_b) and abs(tabs_b["h"] - 44.0) <= 2.0
+                       and bool(right_b) and bool(info_b) and bool(preview_b)
+                       and right_b["x1"] <= W - 6.0 + 0.5
+                       and preview_b["y1"] <= H - 6.0 + 0.5,
+                       {"header": header_b, "action_bar": action_b,
+                        "tabs": tabs_b, "right": right_b,
+                        "info": info_b, "preview": preview_b})
             top_shot = shots_dir / ("%dx%d-%s-detail-top.png" % (W, H, mode))
             d.shot(str(top_shot))
             self.artifacts.setdefault("history_navigation_screenshots", []).append(top_shot.name)
@@ -1126,13 +1167,15 @@ class Runner:
                            == "已取消会话 %s 的在途调用（2 个）" % sid,
                            {"last_result": applied_body["sessions"].get("last_result"),
                             "sessions_error": applied_body["sessions"].get("error")})
+            right_before = (d.layout().get("control_bounds") or {}).get("session-right-panel")
+            page_scroll_before = d.layout()["scroll"]["max_y"]
             detail_moves = []
             for _ in range(4):
-                before = d.layout()["scroll"]
+                before = d.layout()["detail_scroll"]
                 if before["y"] <= -before["max_y"] + 0.5:
                     break
-                d.scroll(W - 80, H - 80, -min(240, before["max_y"] + before["y"]))
-                after = d.layout()["scroll"]
+                d.scroll(360, H / 2.0, -min(240, before["max_y"] + before["y"]))
+                after = d.layout()["detail_scroll"]
                 detail_moves.append({"before": before, "after": after})
                 if after["y"] >= before["y"]:
                     break
@@ -1140,18 +1183,26 @@ class Runner:
                        bool(detail_moves) and detail_moves[-1]["after"]["y"] < 0
                        and all(m["after"]["y"] <= m["before"]["y"] for m in detail_moves),
                        {"movements": detail_moves})
+            scrolled_layout = d.layout()
+            right_after = (scrolled_layout.get("control_bounds") or {}).get("session-right-panel")
+            self.check(prefix + ".detail_scroll_keeps_page_and_right_fixed",
+                       abs(scrolled_layout["scroll"]["y"]) < 0.01
+                       and abs(scrolled_layout["scroll"]["max_y"] - page_scroll_before) < 0.5
+                       and bool(right_after) and right_before == right_after,
+                       {"page_scroll": scrolled_layout["scroll"],
+                        "right_before": right_before, "right_after": right_after})
             body_shot = shots_dir / ("%dx%d-%s-detail-body.png" % (W, H, mode))
             d.shot(str(body_shot))
             self.artifacts.setdefault("history_navigation_screenshots", []).append(body_shot.name)
             for _ in range(16):
                 layout = d.layout()
-                if layout["scroll"]["y"] >= -0.01:
+                if layout["detail_scroll"]["y"] >= -0.01:
                     break
-                d.scroll(W - 80, H - 80, 340)
+                d.scroll(360, H / 2.0, 340)
             layout_back_top = d.layout()
             self.check(prefix + ".detail_scroll_back_to_top",
-                       abs(layout_back_top["scroll"]["y"]) < 0.01,
-                       {"scroll": layout_back_top["scroll"]})
+                       abs(layout_back_top["detail_scroll"]["y"]) < 0.01,
+                       {"detail_scroll": layout_back_top["detail_scroll"]})
             seq1 = d.state()["model_meta"]["next_request_seq"]
             result, _ = self.click_control(d, "session-refresh", W, H, prefix + ".refresh_detail")
             refreshed = d.state()
@@ -1318,8 +1369,12 @@ class Runner:
                         "last_error": opened_state.get("last_error"),
                         "clipboard_notice": opened_state.get("clipboard_notice")})
             self.check(prefix + ".detail_load_adds_no_global_banner",
-                       abs(layout_top["scroll"]["y"]) < 0.01,
-                       {"detail_scroll": layout_top["scroll"]})
+                       abs(layout_top["scroll"]["y"]) < 0.01
+                       and abs(layout_top["scroll"]["max_y"]) < 0.5
+                       and abs(layout_top["detail_scroll"]["y"]) < 0.01
+                       and layout_top["detail_scroll"]["max_y"] > 0,
+                       {"page_scroll": layout_top["scroll"],
+                        "detail_scroll": layout_top["detail_scroll"]})
             top_shot = shots_dir / ("%dx%d-%s-clean-detail-top.png" % (W, H, mode))
             d.shot(str(top_shot))
             self.artifacts.setdefault("history_navigation_screenshots", []).append(top_shot.name)
@@ -3216,6 +3271,578 @@ class Runner:
         finally:
             d.quit()
 
+    def run_row_and_detail_redesign(self, fixture):
+        """Request record row two-line layout + inline detail, and the
+        redesigned fixed-viewport session detail page (header/action bar/
+        tabs/fixed right column/narrow overlays/confirmations)."""
+        shots_dir = self.out / "screenshots" / "history"
+        shots_dir.mkdir(parents=True, exist_ok=True)
+        fixture_data = json.loads(Path(fixture).read_text(encoding="utf-8"))
+
+        # ---- Request record rows (collapsed 2-line + inline detail) ----
+        for W, H in [(1280, 800), (720, 720)]:
+            tag = "row-redesign-%dx%d" % (W, H)
+            d, _ = self.start_fixture(fixture, "history", tag, width=W, height=H)
+            try:
+                d.theme("light")
+                # Collapse the fixture's preselected row so every row starts folded.
+                d.cmd("key escape")
+                s0 = d.state()
+                layout0 = d.layout()
+                cb0 = layout0.get("control_bounds") or {}
+                prefix = "row_redesign.%dx%d" % (W, H)
+                card = cb0.get("audit-row-card-req_resume_01")
+                tool = cb0.get("audit-row-tool-req_resume_01")
+                status = cb0.get("audit-row-status-req_resume_01")
+                dur = cb0.get("audit-row-duration-req_resume_01")
+                time_b = cb0.get("audit-row-time-req_resume_01")
+                proto = cb0.get("audit-row-proto-req_resume_01")
+                chev = cb0.get("audit-row-chevron-req_resume_01")
+                self.check(prefix + ".collapsed_row_two_lines_64px",
+                           s0["audit"]["selected_id"] != "req_resume_01"
+                           and bool(card) and 58.0 <= card["h"] <= 72.0
+                           and bool(tool) and tool["h"] <= 28.0
+                           and bool(status) and status["x0"] < tool["x0"]
+                           and bool(dur) and dur["x0"] > tool["x1"]
+                           and bool(time_b) and time_b["h"] <= 20.0
+                           and time_b["y0"] >= tool["y1"] - 0.5
+                           and bool(proto) and proto["y0"] >= tool["y1"] - 0.5
+                           and bool(chev) and chev["x0"] > dur["x0"],
+                           {"card": card, "status": status, "tool": tool,
+                            "duration": dur, "time": time_b, "proto": proto,
+                            "chevron": chev})
+                self.check(prefix + ".page_fixed_only_list_scrolls",
+                           abs(layout0["scroll"]["max_y"]) < 0.5
+                           and layout0["audit_scroll"]["max_y"] > 0,
+                           {"page_scroll": layout0["scroll"],
+                            "audit_scroll": layout0["audit_scroll"]})
+                self.artifacts.setdefault("row_redesign_screenshots", [])
+                if (W, H) == (720, 720):
+                    p0 = shots_dir / "720x720-record-row-collapsed.png"
+                    r0 = d.shot(str(p0))
+                    self.check(prefix + ".collapsed_screenshot_dims",
+                               r0.get("dims") == [W * 2, H * 2], r0)
+                    self.artifacts["row_redesign_screenshots"].append(p0.name)
+
+                # Click to select and expand inside the list item.
+                self.click_control(d, "audit-row-card-req_resume_01", W, H,
+                                   prefix + ".click_select")
+                s1 = d.state()
+                layout1 = d.layout()
+                cb1 = layout1.get("control_bounds") or {}
+                card_sel = cb1.get("audit-row-card-req_resume_01")
+                stripe = cb1.get("audit-row-stripe-req_resume_01")
+                detail_b = cb1.get("audit-detail-req_resume_01")
+                toggle_b = cb1.get("audit-detail-toggle-req_resume_01-params")
+                scroll1 = layout1["audit_scroll"]
+                self.check(prefix + ".selected_row_expands_inline_with_stripe",
+                           s1["audit"]["selected_id"] == "req_resume_01"
+                           and bool(card_sel) and bool(card)
+                           and card_sel["h"] >= card["h"] + 100.0
+                           and bool(stripe) and abs(stripe["w"] - 3.0) <= 0.5
+                           and stripe["h"] >= card_sel["h"] - 4.0
+                           and bool(detail_b)
+                           and abs(detail_b["x0"] - (stripe["x1"] + 0.5)) <= 1.5
+                           and bool(toggle_b)
+                           and "audit-detail-req_handoff_01" not in cb1,
+                           {"card": card_sel, "stripe": stripe,
+                            "detail": detail_b, "toggle": toggle_b})
+                self.check(prefix + ".expand_keeps_scroll_container_responsibility",
+                           abs(layout1["scroll"]["max_y"]) < 0.5
+                           and abs(scroll1["height"] - layout0["audit_scroll"]["height"]) <= 0.5
+                           and scroll1["max_y"] > 0,
+                           {"page_scroll": layout1["scroll"],
+                            "list_before": layout0["audit_scroll"],
+                            "list_after": scroll1})
+                hints = (s1.get("theme") or {}).get("icon_hints") or {}
+                kv_keys = ("request_id", "remote", "key_session", "time",
+                           "method_decision", "protocol", "profile", "status")
+                kv_bounds = {k: cb1.get("audit-detail-kv-req_resume_01-" + k)
+                             for k in kv_keys}
+                first_y = kv_bounds["request_id"]["y0"] if kv_bounds.get("request_id") else None
+                first_row = [b for b in kv_bounds.values()
+                             if b and first_y is not None
+                             and abs(b["y0"] - first_y) <= 2.0]
+                expected_cols = 4 if W >= 1200 else 2
+                self.check(prefix + ".detail_toggle_content_width_and_kv_responsive",
+                           bool(detail_b) and bool(toggle_b)
+                           and toggle_b["w"] <= 120.0
+                           and toggle_b["w"] <= detail_b["w"] * 0.5
+                           and all(bool(b) for b in kv_bounds.values())
+                           and len(first_row) == expected_cols
+                           and all(b["x0"] >= detail_b["x0"] - 0.5
+                                   and b["x1"] <= detail_b["x1"] + 0.5
+                                   for b in kv_bounds.values())
+                           and "Claude Code (key_7f3a91c2e4b89c2e)" in
+                           (hints.get("audit-detail-kv-hint-req_resume_01-key_session") or "")
+                           and "sess_8043670578c7c15" in
+                           (hints.get("audit-detail-kv-hint-req_resume_01-key_session") or "")
+                           and hints.get("audit-detail-kv-hint-req_resume_01-remote")
+                           == "127.0.0.1:51111 · HTTP",
+                           {"toggle": toggle_b, "detail": detail_b,
+                            "first_row_cols": len(first_row),
+                            "expected_cols": expected_cols,
+                            "kv": kv_bounds,
+                            "hint_key_session": hints.get("audit-detail-kv-hint-req_resume_01-key_session"),
+                            "hint_remote": hints.get("audit-detail-kv-hint-req_resume_01-remote")})
+                # Clicking read-only detail content must not collapse the row.
+                self.click_control(d, "audit-detail-kv-req_resume_01-remote", W, H,
+                                   prefix + ".click_readonly_kv")
+                s_kv = d.state()
+                self.check(prefix + ".readonly_kv_click_keeps_row_expanded",
+                           s_kv["audit"]["selected_id"] == "req_resume_01",
+                           {"selected": s_kv["audit"]["selected_id"]})
+                self.scroll_into_list_view(
+                    d, "audit-detail-text-req_resume_01-params")
+                self.click_control(d, "audit-detail-text-req_resume_01-params", W, H,
+                                   prefix + ".click_readonly_params_text")
+                s_txt = d.state()
+                self.check(prefix + ".readonly_text_click_keeps_row_expanded",
+                           s_txt["audit"]["selected_id"] == "req_resume_01",
+                           {"selected": s_txt["audit"]["selected_id"]})
+                # Long text collapses by default and toggles expanded.
+                self.scroll_into_list_view(
+                    d, "audit-detail-toggle-req_resume_01-params")
+                self.check(prefix + ".long_text_collapsed_by_default",
+                           (s1.get("theme") or {}).get("audit_detail_expanded") == []
+                           and bool(toggle_b),
+                           {"expanded": (s1.get("theme") or {}).get("audit_detail_expanded")})
+                self.click_control(d, "audit-detail-toggle-req_resume_01-params", W, H,
+                                   prefix + ".toggle_params_expand")
+                s2 = d.state()
+                self.check(prefix + ".long_text_expands_and_collapses",
+                           "req_resume_01:params" in
+                           ((s2.get("theme") or {}).get("audit_detail_expanded") or [])
+                           and s2["audit"]["selected_id"] == "req_resume_01",
+                           {"expanded": (s2.get("theme") or {}).get("audit_detail_expanded"),
+                            "selected": s2["audit"]["selected_id"]})
+                self.click_control(d, "audit-detail-toggle-req_resume_01-params", W, H,
+                                   prefix + ".toggle_params_collapse")
+                s3 = d.state()
+                self.check(prefix + ".long_text_collapsed_again",
+                           ((s3.get("theme") or {}).get("audit_detail_expanded") or []) == [],
+                           {"expanded": (s3.get("theme") or {}).get("audit_detail_expanded")})
+                if (W, H) == (1280, 800):
+                    p1 = shots_dir / "1280x800-record-row-selected.png"
+                    r1 = d.shot(str(p1))
+                    self.check(prefix + ".selected_screenshot_dims",
+                               r1.get("dims") == [W * 2, H * 2], r1)
+                    self.artifacts["row_redesign_screenshots"].append(p1.name)
+                    # Selecting another row collapses the previous detail.
+                    self.click_control(d, "audit-row-card-req_handoff_01", W, H,
+                                       prefix + ".select_other_row")
+                    s4 = d.state()
+                    cb4 = d.layout().get("control_bounds") or {}
+                    details = [k for k in cb4
+                               if k.startswith("audit-detail-")
+                               and k.count("-") == 2]
+                    self.check(prefix + ".single_expanded_row_only",
+                               s4["audit"]["selected_id"] == "req_handoff_01"
+                               and details == ["audit-detail-req_handoff_01"],
+                               {"selected": s4["audit"]["selected_id"],
+                                "details": details})
+                # Return the list to the top so the collapsed row is visible for
+                # keyboard focus checks at narrow/short windows.
+                for _ in range(6):
+                    lay = d.layout()
+                    sc = lay["audit_scroll"]
+                    if sc["y"] >= -0.5:
+                        break
+                    d.scroll(300, (sc["top"] + sc["bottom"]) / 2.0, 220)
+                d.cmd("key escape")
+                # Keyboard: Enter/Space toggle, Esc collapses (row focused by click).
+                self.click_control(d, "audit-row-card-req_resume_01", W, H,
+                                   prefix + ".focus_row_for_keys")
+                d.cmd("key enter")
+                skeys = d.state()
+                self.check(prefix + ".keyboard_enter_collapses",
+                           skeys["audit"]["selected_id"] is None,
+                           {"selected": skeys["audit"]["selected_id"]})
+                d.cmd("key space")
+                skeys = d.state()
+                self.check(prefix + ".keyboard_space_expands",
+                           skeys["audit"]["selected_id"] == "req_resume_01",
+                           {"selected": skeys["audit"]["selected_id"]})
+                d.cmd("key escape")
+                skeys = d.state()
+                self.check(prefix + ".keyboard_escape_collapses",
+                           skeys["audit"]["selected_id"] is None,
+                           {"selected": skeys["audit"]["selected_id"]})
+            finally:
+                d.quit()
+
+        # ---- Session detail redesign (760..1000px matrix + narrow) ----
+        stress_fixture = Path(self.args.stress_fixture).resolve()
+        detail_cases = [
+            (1280, 800, fixture, "normal", 300),
+            (1100, 720, fixture, "normal", 300),
+            (1000, 800, fixture, "normal", 300),
+            (999, 800, fixture, "normal", 240),
+            (900, 800, fixture, "normal", 240),
+            (800, 800, fixture, "normal", 240),
+            (760, 800, fixture, "normal", 240),
+            (900, 800, stress_fixture, "stress", 240),
+            (800, 800, stress_fixture, "stress", 240),
+            (760, 800, stress_fixture, "stress", 240),
+            (720, 720, fixture, "normal", 0),
+        ]
+        for W, H, fx, kind, expected_right in detail_cases:
+            if not Path(fx).is_file():
+                continue
+            tag = "detail-redesign-%s-%dx%d" % (kind, W, H)
+            d, _ = self.start_fixture(fx, "session-detail", tag,
+                                      width=W, height=H)
+            try:
+                d.theme("light")
+                s0 = d.state()
+                layout0 = d.layout()
+                cb0 = layout0.get("control_bounds") or {}
+                prefix = "detail_redesign.%s.%dx%d" % (kind, W, H)
+                header = cb0.get("session-detail-header")
+                action = cb0.get("session-action-bar")
+                tabs = cb0.get("session-tabs")
+                back = cb0.get("session-back")
+                refresh = cb0.get("session-refresh")
+                right = cb0.get("session-right-panel")
+                info = cb0.get("session-info-card")
+                preview = cb0.get("session-preview-card")
+                self.check(prefix + ".fixed_viewport_compact_chrome",
+                           s0["sessions"].get("detail_open") is True
+                           and abs(layout0["scroll"]["max_y"]) < 0.5
+                           and layout0["detail_scroll"]["max_y"] > 0
+                           and layout0["detail_scroll"]["height"] > 100
+                           and bool(header) and abs(header["h"] - 56.0) <= 2.0
+                           and bool(action) and abs(action["h"] - 44.0) <= 2.0
+                           and bool(tabs) and abs(tabs["h"] - 44.0) <= 2.0
+                           and bool(back) and bool(refresh)
+                           and back["y0"] >= header["y0"] - 0.5
+                           and back["y1"] <= header["y1"] + 0.5
+                           and refresh["y0"] >= header["y0"] - 0.5
+                           and refresh["y1"] <= header["y1"] + 0.5,
+                           {"page_scroll": layout0["scroll"],
+                            "detail_scroll": layout0["detail_scroll"],
+                            "header": header, "action_bar": action,
+                            "tabs": tabs, "back": back, "refresh": refresh})
+                # Four equal-width tabs with active underline and count badges.
+                tab_bounds = [cb0.get("session-tab-" + tid) for tid in
+                              ("timeline", "tools", "pages", "audit")]
+                under_tl = cb0.get("session-tab-underline-timeline")
+                badges = [cb0.get("session-tab-badge-" + tid) for tid in
+                          ("tools", "pages")]
+                self.check(prefix + ".four_equal_tabs_underline_badges",
+                           all(tab_bounds)
+                           and max(b["w"] for b in tab_bounds) - min(b["w"] for b in tab_bounds) <= 1.0
+                           and all(abs(b["y0"] - tab_bounds[0]["y0"]) <= 0.5 for b in tab_bounds)
+                           and bool(under_tl) and abs(under_tl["w"] - tab_bounds[0]["w"]) <= 1.0
+                           and under_tl["h"] >= 1.5
+                           and all(badges),
+                           {"tabs": tab_bounds, "underline": under_tl, "badges": badges})
+                # Tab switching works.
+                for tab_id in ("tools", "pages", "audit", "timeline"):
+                    self.click_control(d, "session-tab-" + tab_id, W, H,
+                                       prefix + ".tab_" + tab_id)
+                    st_tab = d.state()
+                    self.check(prefix + ".tab_switches_" + tab_id,
+                               st_tab["sessions"].get("detail_tab") == tab_id,
+                               {"detail_tab": st_tab["sessions"].get("detail_tab")})
+                # Timeline tool name must stay visible at narrow desktop widths.
+                left_b = cb0.get("session-detail-content")
+                tool_b = cb0.get("session-audit-tool-req_resume_01")
+                self.check(prefix + ".timeline_tool_name_visible",
+                           bool(tool_b) and bool(left_b)
+                           and tool_b["w"] >= 90.0
+                           and tool_b["x0"] >= left_b["x0"] - 0.5
+                           and tool_b["x1"] <= left_b["x1"] + 0.5,
+                           {"tool": tool_b, "left": left_b})
+                # Screenshots for the new narrow-desktop / stress widths (taken
+                # before interactions so no toast overlaps the header).
+                self.artifacts.setdefault("detail_redesign_screenshots", [])
+                shot_name = None
+                if kind == "normal" and (W, H) in ((760, 800), (800, 800)):
+                    shot_name = "%dx%d-session-detail-%d.png" % (W, H, W)
+                elif kind == "stress" and (W, H) == (760, 800):
+                    shot_name = "760x800-session-detail-stress.png"
+                elif kind == "normal" and (W, H) == (1280, 800):
+                    shot_name = "1280x800-session-detail-redesigned-light.png"
+                if shot_name:
+                    p_shot = shots_dir / shot_name
+                    r_shot = d.shot(str(p_shot))
+                    self.check(prefix + ".redesign_screenshot_dims",
+                               r_shot.get("dims") == [W * 2, H * 2], r_shot)
+                    self.artifacts["detail_redesign_screenshots"].append(p_shot.name)
+                    if (W, H) == (1280, 800):
+                        d.theme("dark")
+                        p_dark = shots_dir / "1280x800-session-detail-redesigned-dark.png"
+                        r_dark = d.shot(str(p_dark))
+                        self.check(prefix + ".redesign_dark_screenshot_dims",
+                                   r_dark.get("dims") == [W * 2, H * 2], r_dark)
+                        self.artifacts["detail_redesign_screenshots"].append(p_dark.name)
+                        d.theme("light")
+                # Action bar buttons visible/reachable (x + y bounds and clicks).
+                cancel_b = cb0.get("session-cancel")
+                close_b = cb0.get("session-close")
+                in_flight_b = cb0.get("session-in-flight-count")
+                approval_b = cb0.get("approval-open-appr_q4_resume")
+                ab_ok = (bool(cancel_b) and bool(close_b) and bool(in_flight_b)
+                         and "session-recover" not in cb0
+                         and cancel_b["y0"] >= action["y0"]
+                         and cancel_b["y1"] <= action["y1"] + 0.5
+                         and close_b["y0"] >= action["y0"]
+                         and close_b["y1"] <= action["y1"] + 0.5
+                         and cancel_b["x0"] >= action["x0"] - 0.5
+                         and close_b["x1"] <= action["x1"] + 0.5
+                         and close_b["x1"] <= W - 6.0 + 0.5
+                         and cancel_b["x1"] <= close_b["x0"] + 0.5)
+                if approval_b:
+                    ab_ok = (ab_ok and approval_b["x0"] >= action["x0"] - 0.5
+                             and approval_b["x1"] <= cancel_b["x0"] + 0.5
+                             and approval_b["y1"] <= action["y1"] + 0.5)
+                self.check(prefix + ".action_bar_buttons_visible_x_bounds",
+                           ab_ok,
+                           {"action": action, "cancel": cancel_b, "close": close_b,
+                            "approval": approval_b, "in_flight": in_flight_b})
+                if W >= 760:
+                    sid = s0["sessions"]["selected_session_id"]
+                    seq_ab = s0["model_meta"]["next_request_seq"]
+                    self.click_control(d, "session-close", W, H,
+                                       prefix + ".click_close_reachable")
+                    s_pc = d.state()
+                    cb_pc = d.layout().get("control_bounds") or {}
+                    dialog_b = cb_pc.get("session-confirm-dialog")
+                    self.check(prefix + ".close_click_opens_confirm_inside_window",
+                               (s_pc.get("theme") or {}).get("session_confirm") == "close"
+                               and not self.requests_after(s_pc, seq_ab)
+                               and bool(dialog_b)
+                               and dialog_b["x0"] >= 208.0 - 0.5
+                               and dialog_b["x1"] <= W - 6.0 + 0.5
+                               and dialog_b["y1"] <= H - 6.0 + 0.5,
+                               {"theme": s_pc.get("theme"), "dialog": dialog_b})
+                    self.click_control(d, "session-confirm-cancel", W, H,
+                                       prefix + ".cancel_close_confirm")
+                    self.click_control(d, "session-cancel", W, H,
+                                       prefix + ".click_cancel_reachable")
+                    s_cc = d.state()
+                    cc_req = next((r for r in self.requests_after(s_cc, seq_ab)
+                                   if r.get("kind") == "SessionCancel"), None)
+                    self.assert_request(prefix + ".cancel_click_sends_request",
+                                        cc_req, "sessions.cancel", "SessionCancel",
+                                        {"id": sid})
+                    if cc_req:
+                        d.respond(cc_req["seq"], {"session_id": sid, "canceled": 1})
+                if W >= 760:
+                    self.check(prefix + ".right_column_fixed_visible",
+                               bool(right) and bool(info) and bool(preview)
+                               and abs(right["w"] - expected_right) <= 0.5
+                               and right["x0"] >= 208.0
+                               and right["x1"] <= W - 6.0 + 0.5
+                               and info["y1"] <= preview["y0"] + 0.5
+                               and preview["y1"] <= H - 6.0 + 0.5
+                               and "session-context-summary" not in cb0,
+                               {"right": right, "info": info, "preview": preview,
+                                "expected_right": expected_right})
+                    d.scroll(360, H / 2.0, -160)
+                    layout1 = d.layout()
+                    cb1 = layout1.get("control_bounds") or {}
+                    self.check(prefix + ".left_scrolls_right_stays_fixed",
+                               layout1["detail_scroll"]["y"] < -1.0
+                               and abs(layout1["scroll"]["max_y"]) < 0.5
+                               and cb1.get("session-right-panel") == right
+                               and cb1.get("session-info-card") == info
+                               and cb1.get("session-preview-card") == preview,
+                               {"detail_scroll": layout1["detail_scroll"],
+                                "page_scroll": layout1["scroll"],
+                                "right_after": cb1.get("session-right-panel")})
+                else:
+                    summary_b = cb0.get("session-context-summary")
+                    info_open = cb0.get("session-info-open")
+                    prev_open = cb0.get("session-preview-open")
+                    self.check(prefix + ".narrow_context_summary",
+                               bool(summary_b) and bool(info_open) and bool(prev_open)
+                               and "session-right-panel" not in cb0
+                               and "session-info-card" not in cb0
+                               and "session-preview-card" not in cb0
+                               and summary_b["x1"] <= W - 6.0 + 0.5,
+                               {"summary": summary_b, "info_open": info_open,
+                                "preview_open": prev_open})
+                    d.scroll(360, H / 2.0, -140)
+                    layout_pre = d.layout()
+                    y_scrolled = layout_pre["detail_scroll"]["y"]
+                    self.click_control(d, "session-preview-open", W, H,
+                                       prefix + ".open_preview_overlay")
+                    s_ov = d.state()
+                    cb_ov = d.layout().get("control_bounds") or {}
+                    ov_b = cb_ov.get("session-preview-overlay")
+                    self.check(prefix + ".preview_overlay_preserves_scroll",
+                               (s_ov.get("theme") or {}).get("session_overlay") == "preview"
+                               and bool(ov_b)
+                               and ov_b["x0"] >= 208.0 - 0.5
+                               and ov_b["x1"] <= W - 6.0 + 0.5
+                               and ov_b["y0"] >= 66.0 - 0.5
+                               and ov_b["y1"] <= H - 6.0 + 0.5
+                               and abs(d.layout()["detail_scroll"]["y"] - y_scrolled) <= 0.5,
+                               {"overlay": ov_b, "theme": s_ov.get("theme"),
+                                "y_scrolled": y_scrolled})
+                    if (W, H) == (720, 720):
+                        p_ov = shots_dir / "720x720-session-preview-overlay.png"
+                        d.shot(str(p_ov))
+                        self.artifacts.setdefault("detail_redesign_screenshots", []).append(p_ov.name)
+                    self.click_control(d, "session-overlay-close", W, H,
+                                       prefix + ".close_preview_overlay")
+                    s_cl = d.state()
+                    cb_cl = d.layout().get("control_bounds") or {}
+                    self.check(prefix + ".overlay_close_restores_content_scroll",
+                               (s_cl.get("theme") or {}).get("session_overlay") is None
+                               and "session-preview-overlay" not in cb_cl
+                               and abs(d.layout()["detail_scroll"]["y"] - y_scrolled) <= 0.5
+                               and abs(d.layout()["scroll"]["max_y"]) < 0.5,
+                               {"theme": s_cl.get("theme"),
+                                "detail_scroll": d.layout()["detail_scroll"]})
+                    self.click_control(d, "session-info-open", W, H,
+                                       prefix + ".open_info_overlay")
+                    s_info = d.state()
+                    cb_info = d.layout().get("control_bounds") or {}
+                    self.check(prefix + ".info_overlay_opens",
+                               (s_info.get("theme") or {}).get("session_overlay") == "info"
+                               and "session-info-overlay" in cb_info,
+                               {"theme": s_info.get("theme")})
+                    self.click_control(d, "session-overlay-close", W, H,
+                                       prefix + ".close_info_overlay")
+                    if (W, H) == (720, 720):
+                        d.theme("light")
+                        p_n = shots_dir / "720x720-session-detail-narrow.png"
+                        d.shot(str(p_n))
+                        self.artifacts["detail_redesign_screenshots"].append(p_n.name)
+            finally:
+                d.quit()
+
+        # ---- Confirmations + closed-session action states (1280x800) ----
+        d, _ = self.start_fixture(fixture, "session-detail", "detail-confirm-1280",
+                                  width=1280, height=800)
+        try:
+            d.theme("light")
+            st = d.state()
+            sid = st["sessions"]["selected_session_id"]
+            seq = st["model_meta"]["next_request_seq"]
+            self.click_control(d, "session-close", 1280, 800,
+                               "detail_redesign.confirm.close_click")
+            s_c = d.state()
+            reqs_c = self.requests_after(s_c, seq)
+            cb_c = d.layout().get("control_bounds") or {}
+            self.check("detail_redesign.confirm.close_requires_confirmation",
+                       (s_c.get("theme") or {}).get("session_confirm") == "close"
+                       and not reqs_c
+                       and bool(cb_c.get("session-confirm-dialog")),
+                       {"theme": s_c.get("theme"), "requests": reqs_c,
+                        "dialog": cb_c.get("session-confirm-dialog")})
+            self.click_control(d, "session-confirm-cancel", 1280, 800,
+                               "detail_redesign.confirm.cancel")
+            s_c = d.state()
+            self.check("detail_redesign.confirm.cancel_no_request",
+                       (s_c.get("theme") or {}).get("session_confirm") is None
+                       and not self.requests_after(s_c, seq),
+                       {"theme": s_c.get("theme")})
+            self.click_control(d, "session-close", 1280, 800,
+                               "detail_redesign.confirm.close_click2")
+            self.click_control(d, "session-close-confirm", 1280, 800,
+                               "detail_redesign.confirm.close_confirm")
+            s_c = d.state()
+            reqs_c = self.requests_after(s_c, seq)
+            close_req = next((r for r in reqs_c if r.get("kind") == "SessionClose"), None)
+            self.assert_request("detail_redesign.confirm.close_sends_request",
+                                close_req, "sessions.close", "SessionClose", {"id": sid})
+            closed = json.loads(json.dumps(
+                fixture_data["sessions"]["sessions"][0]))
+            closed["state"] = "closed"
+            closed["closed_at"] = "2026-12-18T14:40:00Z"
+            if close_req:
+                d.respond(close_req["seq"], {"session": closed})
+            s_closed = d.state()
+            cb_closed = d.layout().get("control_bounds") or {}
+            seq2 = s_closed["model_meta"]["next_request_seq"]
+            self.check("detail_redesign.closed_switches_to_recover",
+                       s_closed["sessions"]["selected_session"]["state"] == "closed"
+                       and "session-recover" in cb_closed
+                       and "session-close" not in cb_closed
+                       and "session-cancel" in cb_closed,
+                       {"state": s_closed["sessions"]["selected_session"]["state"],
+                        "recover": cb_closed.get("session-recover"),
+                        "close": cb_closed.get("session-close")})
+            self.click_control(d, "session-cancel", 1280, 800,
+                               "detail_redesign.closed.cancel_disabled_click")
+            s_nc = d.state()
+            self.check("detail_redesign.closed.cancel_disabled_no_ipc",
+                       not self.requests_after(s_nc, seq2),
+                       {"requests": self.requests_after(s_nc, seq2)})
+            self.click_control(d, "session-recover", 1280, 800,
+                               "detail_redesign.confirm.recover_click")
+            s_r = d.state()
+            self.check("detail_redesign.confirm.recover_requires_confirmation",
+                       (s_r.get("theme") or {}).get("session_confirm") == "recover"
+                       and not self.requests_after(s_r, seq2),
+                       {"theme": s_r.get("theme")})
+            self.click_control(d, "session-recover-confirm", 1280, 800,
+                               "detail_redesign.confirm.recover_confirm")
+            s_r = d.state()
+            rec_req = next((r for r in self.requests_after(s_r, seq2)
+                            if r.get("kind") == "SessionRecover"), None)
+            self.assert_request("detail_redesign.confirm.recover_sends_request",
+                                rec_req, "sessions.recover", "SessionRecover", {"id": sid})
+        finally:
+            d.quit()
+
+        # ---- Closed-state recover button visibility/click at 760px (R-08) ----
+        d, _ = self.start_fixture(fixture, "session-detail", "detail-confirm-760",
+                                  width=760, height=800)
+        try:
+            d.theme("light")
+            st = d.state()
+            sid = st["sessions"]["selected_session_id"]
+            seq = st["model_meta"]["next_request_seq"]
+            self.click_control(d, "session-close", 760, 800,
+                               "detail_redesign.760.confirm.close_click")
+            self.click_control(d, "session-close-confirm", 760, 800,
+                               "detail_redesign.760.confirm.close_confirm")
+            s_c = d.state()
+            close_req = next((r for r in self.requests_after(s_c, seq)
+                              if r.get("kind") == "SessionClose"), None)
+            self.assert_request("detail_redesign.760.confirm.close_sends_request",
+                                close_req, "sessions.close", "SessionClose", {"id": sid})
+            closed = json.loads(json.dumps(fixture_data["sessions"]["sessions"][0]))
+            closed["state"] = "closed"
+            closed["closed_at"] = "2026-12-18T14:40:00Z"
+            if close_req:
+                d.respond(close_req["seq"], {"session": closed})
+            s_cl = d.state()
+            lay = d.layout()
+            cb_cl = lay.get("control_bounds") or {}
+            action_b = cb_cl.get("session-action-bar")
+            rec_b = cb_cl.get("session-recover")
+            self.check("detail_redesign.760.closed_recover_visible_and_in_bounds",
+                       s_cl["sessions"]["selected_session"]["state"] == "closed"
+                       and bool(action_b) and bool(rec_b)
+                       and "session-close" not in cb_cl
+                       and rec_b["x0"] >= action_b["x0"] - 0.5
+                       and rec_b["x1"] <= action_b["x1"] + 0.5
+                       and rec_b["x1"] <= 760.0 - 6.0 + 0.5
+                       and rec_b["y0"] >= action_b["y0"] - 0.5
+                       and rec_b["y1"] <= action_b["y1"] + 0.5,
+                       {"action": action_b, "recover": rec_b})
+            self.click_control(d, "session-recover", 760, 800,
+                               "detail_redesign.760.closed.recover_click")
+            s_r = d.state()
+            cb_r = d.layout().get("control_bounds") or {}
+            dlg_b = cb_r.get("session-confirm-dialog")
+            self.check("detail_redesign.760.closed_recover_clickable",
+                       (s_r.get("theme") or {}).get("session_confirm") == "recover"
+                       and bool(dlg_b)
+                       and dlg_b["x0"] >= 208.0 - 0.5
+                       and dlg_b["x1"] <= 760.0 - 6.0 + 0.5,
+                       {"theme": s_r.get("theme"), "dialog": dlg_b})
+            self.click_control(d, "session-confirm-cancel", 760, 800,
+                               "detail_redesign.760.closed.cancel_confirm")
+        finally:
+            d.quit()
+
     def run_responsive_layouts(self, fixture, stress):
         """Responsive history layout across 720..1000px widths: scheme A below
         760px, scheme B at/above 760px; no horizontal clipping and all session/
@@ -3399,7 +4026,8 @@ class Runner:
                     # Row time/tool cells live inside the scrolling request
                     # list: they may be below the viewport (scrollable) but
                     # must stay inside the window horizontally.
-                    scroll_child = k.startswith("audit-row-")
+                    scroll_child = (k.startswith("audit-row-")
+                                    or k.startswith("audit-detail-"))
                     x_bad = b["x1"] > W + 0.5 or b["x0"] < -0.5
                     y_bad = (not scroll_child) and (b["y1"] > H + 0.5 or b["y0"] < -0.5)
                     if x_bad or y_bad:
@@ -3475,6 +4103,7 @@ def main():
             stress = Path(args.stress_fixture).resolve()
             runner.run_ppy44_features(fixture)
             runner.run_audit_filter_toolbar(fixture)
+            runner.run_row_and_detail_redesign(fixture)
             if stress.is_file():
                 runner.run_responsive_layouts(fixture, stress)
                 runner.run_overview_responsive_layouts(fixture, stress)
