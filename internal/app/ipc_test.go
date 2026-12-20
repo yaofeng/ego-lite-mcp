@@ -849,3 +849,126 @@ func TestSingleSidecarLock(t *testing.T) {
 	}
 	a3.Shutdown(context.Background())
 }
+
+func TestSettingsURLFieldsAndExternalURL(t *testing.T) {
+	a := openTestApp(t, newStubEgo())
+	cur := a.CurrentSettings()
+
+	got, ierr := callIPC(t, a, "settings.get", nil)
+	if ierr != nil {
+		t.Fatalf("settings.get: %v", ierr)
+	}
+	local, _ := got["local_url"].(string)
+	if local != fmt.Sprintf("http://%s/mcp", cur.ListenAddr()) {
+		t.Errorf("loopback local_url = %q, want http://%s/mcp", local, cur.ListenAddr())
+	}
+	if got["url"] != local {
+		t.Errorf("loopback url = %v, want %q", got["url"], local)
+	}
+	settingsMap, _ := got["settings"].(map[string]any)
+	if _, ok := settingsMap["external_url"]; !ok {
+		t.Errorf("settings.get missing external_url: %v", settingsMap)
+	}
+
+	// reverse_proxy requires an explicit https external_url on update.
+	if _, ierr := callIPC(t, a, "settings.update", map[string]any{"network_mode": "reverse_proxy"}); ierr == nil || ierr.Code != "external_url_required" {
+		t.Fatalf("reverse_proxy without external_url err = %v, want external_url_required", ierr)
+	}
+	if _, ierr := callIPC(t, a, "settings.update", map[string]any{"network_mode": "reverse_proxy", "external_url": "http://mcp.example.test/mcp"}); ierr == nil || ierr.Code != "invalid_external_url" {
+		t.Fatalf("reverse_proxy http external_url err = %v, want invalid_external_url", ierr)
+	}
+	updated, ierr := callIPC(t, a, "settings.update", map[string]any{
+		"network_mode": "reverse_proxy",
+		"external_url": "https://mcp.example.test/mcp",
+	})
+	if ierr != nil {
+		t.Fatalf("reverse_proxy update: %v", ierr)
+	}
+	if updated["url"] != "https://mcp.example.test/mcp" {
+		t.Errorf("reverse_proxy url = %v, want external_url", updated["url"])
+	}
+	localProxy, _ := updated["local_url"].(string)
+	if !strings.HasPrefix(localProxy, fmt.Sprintf("http://%s", cur.ListenAddr())) {
+		t.Errorf("reverse_proxy local_url = %q, want sidecar listen url", localProxy)
+	}
+	if a.URL() != "https://mcp.example.test/mcp" {
+		t.Errorf("App.URL() = %q, want external_url", a.URL())
+	}
+	if a.LocalURL() != localProxy {
+		t.Errorf("App.LocalURL() = %q, want %q", a.LocalURL(), localProxy)
+	}
+	got, ierr = callIPC(t, a, "settings.get", nil)
+	if ierr != nil {
+		t.Fatalf("settings.get after update: %v", ierr)
+	}
+	settingsMap, _ = got["settings"].(map[string]any)
+	if settingsMap["external_url"] != "https://mcp.example.test/mcp" {
+		t.Errorf("persisted external_url = %v", settingsMap["external_url"])
+	}
+	status, ierr := callIPC(t, a, "system.status", nil)
+	if ierr != nil {
+		t.Fatalf("system.status: %v", ierr)
+	}
+	if status["url"] != "https://mcp.example.test/mcp" || status["local_url"] != localProxy {
+		t.Errorf("status url/local_url = %v / %v", status["url"], status["local_url"])
+	}
+
+	// VPN wildcard listen has no unique client URL unless external_url is set.
+	_, wildcardPort := freeAddr(t)
+	updated, ierr = callIPC(t, a, "settings.update", map[string]any{
+		"network_mode":  "vpn",
+		"listen_host":   "0.0.0.0",
+		"listen_port":   wildcardPort,
+		"external_url":  "",
+	})
+	if ierr != nil {
+		t.Fatalf("vpn wildcard update: %v", ierr)
+	}
+	if updated["url"] != "" {
+		t.Errorf("vpn wildcard url = %v, want empty", updated["url"])
+	}
+	if updated["local_url"] != fmt.Sprintf("http://0.0.0.0:%d/mcp", wildcardPort) {
+		t.Errorf("vpn wildcard local_url = %v", updated["local_url"])
+	}
+	updated, ierr = callIPC(t, a, "settings.update", map[string]any{
+		"external_url": "http://mcp.lan.test:8080/mcp",
+	})
+	if ierr != nil {
+		t.Fatalf("vpn external url update: %v", ierr)
+	}
+	if updated["url"] != "http://mcp.lan.test:8080/mcp" {
+		t.Errorf("vpn custom external url = %v", updated["url"])
+	}
+
+	// dev_plaintext non-loopback still requires the explicit risk switch.
+	if _, ierr := callIPC(t, a, "settings.update", map[string]any{"network_mode": "dev_plaintext"}); ierr == nil || ierr.Code != "plaintext_remote_forbidden" {
+		t.Fatalf("dev_plaintext without ack err = %v, want plaintext_remote_forbidden", ierr)
+	}
+}
+
+func TestValidateStoredAllowsLegacyReverseProxyAtStartup(t *testing.T) {
+	dir := t.TempDir()
+	addr, port := freeAddr(t)
+	_ = addr
+	// Seed a legacy persisted reverse_proxy settings row without external_url.
+	st, err := store.Open(filepath.Join(dir, "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy := `{"listen_host":"127.0.0.1","listen_port":` + fmt.Sprint(port) + `,"network_mode":"reverse_proxy","retention_days":30,"screenshot_storage":"session_cache","upload_roots":[],"download_root":"","max_upload_bytes":1,"max_download_file_bytes":1,"max_download_session_bytes":1,"max_request_body_bytes":1,"handoff_approval_ttl_seconds":120,"mcp_session_idle_minutes":30,"max_sessions_per_key":4,"max_sessions_total":8}`
+	if err := st.SetSettings(map[string]string{"settings": legacy}); err != nil {
+		t.Fatal(err)
+	}
+	_ = st.Close()
+	a, err := Open(Options{DataDir: dir, Ego: newStubEgo(), DisableRetention: true})
+	if err != nil {
+		t.Fatalf("Open legacy reverse_proxy: %v", err)
+	}
+	defer a.Shutdown(context.Background())
+	if a.URL() != "" {
+		t.Errorf("legacy reverse_proxy url = %q, want empty (pending)", a.URL())
+	}
+	if a.CurrentSettings().ExternalURL != "" {
+		t.Errorf("legacy external_url = %q", a.CurrentSettings().ExternalURL)
+	}
+}

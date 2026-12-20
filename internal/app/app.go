@@ -161,7 +161,7 @@ func Open(opts Options) (*App, error) {
 		settings.ListenHost = host
 		settings.ListenPort = port
 	}
-	if err := settings.Validate(opts.DataDir); err != nil {
+	if err := settings.ValidateStored(opts.DataDir); err != nil {
 		st.Close()
 		lock.release()
 		code := config.ErrorCode(err)
@@ -220,12 +220,30 @@ func Open(opts Options) (*App, error) {
 	return a, nil
 }
 
-func advertisedURL(settings config.Settings) string {
-	host := settings.ListenHost
-	if host == "0.0.0.0" || host == "::" || host == "" {
-		host = "127.0.0.1"
+// localServiceURL is the sidecar's bound HTTP address (what the listener is
+// actually attached to), independent of any external proxy URL.
+func localServiceURL(settings config.Settings) string {
+	return "http://" + settings.ListenAddr() + "/mcp"
+}
+
+// accessURL is the client-facing endpoint. An explicit external_url wins;
+// reverse_proxy mode has no derivable client URL without it; wildcard
+// listen addresses (0.0.0.0 / ::) have no single client-reachable address, so
+// they return "" instead of fabricating 127.0.0.1.
+func accessURL(settings config.Settings) string {
+	if ext := strings.TrimSpace(settings.ExternalURL); ext != "" {
+		return ext
 	}
-	return "http://" + net.JoinHostPort(host, strconv.Itoa(settings.ListenPort)) + "/mcp"
+	switch settings.NetworkMode {
+	case "reverse_proxy":
+		return ""
+	default:
+		host := strings.TrimSpace(settings.ListenHost)
+		if host == "" || host == "0.0.0.0" || host == "::" {
+			return ""
+		}
+		return localServiceURL(settings)
+	}
 }
 
 func (a *App) startHTTP(settings config.Settings) error {
@@ -238,7 +256,7 @@ func (a *App) startHTTP(settings config.Settings) error {
 	a.listener = ln
 	a.httpServer = server
 	a.settings = settings
-	a.url = advertisedURL(settings)
+	a.url = accessURL(settings)
 	a.mu.Unlock()
 	go func() {
 		if err := server.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -279,11 +297,18 @@ func (a *App) CurrentSettings() config.Settings {
 	return a.settings
 }
 
-// URL returns the advertised MCP endpoint URL.
+// URL returns the client-facing MCP endpoint URL (may be empty when the
+// listen address is a wildcard without an external_url, or reverse_proxy
+// without external_url).
 func (a *App) URL() string {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return a.url
+}
+
+// LocalURL returns the sidecar's bound local HTTP endpoint URL.
+func (a *App) LocalURL() string {
+	return localServiceURL(a.CurrentSettings())
 }
 
 // DataDir returns the data directory.
@@ -444,7 +469,7 @@ func (a *App) ApplySettingsPatch(params json.RawMessage) (config.Settings, *ipc.
 		a.httpServer = newServer
 		a.listener = newLn
 		a.settings = next
-		a.url = advertisedURL(next)
+		a.url = accessURL(next)
 		a.mu.Unlock()
 		if oldServer != nil {
 			sctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -457,10 +482,10 @@ func (a *App) ApplySettingsPatch(params json.RawMessage) (config.Settings, *ipc.
 	} else {
 		a.mu.Lock()
 		a.settings = next
-		a.url = advertisedURL(next)
+		a.url = accessURL(next)
 		a.mu.Unlock()
 	}
-	a.emitEvent("settings.updated", map[string]any{"url": advertisedURL(next), "listen_addr": next.ListenAddr()})
-	a.emitEvent("service.updated", map[string]any{"url": advertisedURL(next), "listen_addr": next.ListenAddr()})
+	a.emitEvent("settings.updated", map[string]any{"url": accessURL(next), "local_url": localServiceURL(next), "listen_addr": next.ListenAddr()})
+	a.emitEvent("service.updated", map[string]any{"url": accessURL(next), "local_url": localServiceURL(next), "listen_addr": next.ListenAddr()})
 	return next, nil
 }
