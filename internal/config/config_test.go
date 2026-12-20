@@ -19,6 +19,7 @@ func TestSettingsDefaults(t *testing.T) {
 		{"ListenPort", s.ListenPort, 38471},
 		{"NetworkMode", s.NetworkMode, "loopback"},
 		{"DevAllowPlaintextRemote", s.DevAllowPlaintextRemote, false},
+		{"ExternalURL", s.ExternalURL, ""},
 		{"RetentionDays", s.RetentionDays, 30},
 		{"ScreenshotStorage", s.ScreenshotStorage, "session_cache"},
 		{"MaxUploadBytes", s.MaxUploadBytes, int64(100 << 20)},
@@ -68,8 +69,13 @@ func TestSettingsValidateNetworkMode(t *testing.T) {
 		}, ""},
 		{"non_loopback_vpn", func(s *Settings) { s.ListenHost = "192.168.1.10"; s.NetworkMode = "vpn" }, ""},
 		{"loopback_vpn", func(s *Settings) { s.NetworkMode = "vpn" }, ""},
-		{"reverse_proxy_non_loopback", func(s *Settings) { s.ListenHost = "192.168.1.10"; s.NetworkMode = "reverse_proxy" }, "reverse_proxy_requires_loopback"},
-		{"reverse_proxy_loopback", func(s *Settings) { s.NetworkMode = "reverse_proxy" }, ""},
+		{"reverse_proxy_non_loopback", func(s *Settings) { s.ListenHost = "192.168.1.10"; s.NetworkMode = "reverse_proxy"; s.ExternalURL = "https://mcp.example.test/mcp" }, "reverse_proxy_requires_loopback"},
+		{"reverse_proxy_loopback", func(s *Settings) { s.NetworkMode = "reverse_proxy"; s.ExternalURL = "https://mcp.example.test/mcp" }, ""},
+		{"reverse_proxy_missing_external_url", func(s *Settings) { s.NetworkMode = "reverse_proxy" }, "external_url_required"},
+		{"reverse_proxy_http_external_url", func(s *Settings) { s.NetworkMode = "reverse_proxy"; s.ExternalURL = "http://mcp.example.test/mcp" }, "invalid_external_url"},
+		{"reverse_proxy_invalid_external_url", func(s *Settings) { s.NetworkMode = "reverse_proxy"; s.ExternalURL = "https://" }, "invalid_external_url"},
+		{"loopback_custom_https_external_url", func(s *Settings) { s.ExternalURL = "https://mcp.example.test/mcp" }, ""},
+		{"loopback_invalid_external_url", func(s *Settings) { s.ExternalURL = "ftp://mcp.example.test/mcp" }, "invalid_external_url"},
 		{"invalid_host", func(s *Settings) { s.ListenHost = "not-an-ip" }, "invalid_listen_host"},
 		{"empty_host", func(s *Settings) { s.ListenHost = "" }, "invalid_listen_host"},
 		{"invalid_port_low", func(s *Settings) { s.ListenPort = 0 }, "invalid_listen_port"},
@@ -101,6 +107,26 @@ func TestSettingsValidateNetworkMode(t *testing.T) {
 				t.Errorf("code = %q, want %q (err=%v)", got, tc.wantErr, err)
 			}
 		})
+	}
+}
+
+func TestSettingsValidateStoredAllowsLegacyReverseProxy(t *testing.T) {
+	dataDir := t.TempDir()
+	s := Default(dataDir)
+	s.NetworkMode = "reverse_proxy"
+	if err := s.Validate(dataDir); ErrorCode(err) != "external_url_required" {
+		t.Fatalf("Validate() = %v, want external_url_required", err)
+	}
+	if err := s.ValidateStored(dataDir); err != nil {
+		t.Fatalf("ValidateStored() legacy reverse_proxy = %v, want nil", err)
+	}
+	s.ExternalURL = "http://mcp.example.test/mcp"
+	if err := s.ValidateStored(dataDir); ErrorCode(err) != "invalid_external_url" {
+		t.Fatalf("ValidateStored() invalid external URL = %v, want invalid_external_url", err)
+	}
+	s.ExternalURL = "https://mcp.example.test/mcp"
+	if err := s.ValidateStored(dataDir); err != nil {
+		t.Fatalf("ValidateStored() valid external URL = %v, want nil", err)
 	}
 }
 

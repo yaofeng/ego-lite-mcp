@@ -81,6 +81,14 @@ fn model_json(m: &AppModel) -> Value {
         "decided_at": a.decided_at,
     })).collect();
     let dialog_can_submit = m.sessions.build_decision_params(true).is_ok();
+    let settings_preview = m.settings.form.url_preview();
+    let settings_validation_error = m.settings.form.pre_validate().err();
+    let toast_ids: Vec<u64> = m
+        .notifications
+        .toasts(m.now_unix_ms())
+        .iter()
+        .map(|n| n.id)
+        .collect();
     json!({
         "workspace": format!("{:?}", m.workspace),
         "model_meta": {
@@ -99,6 +107,15 @@ fn model_json(m: &AppModel) -> Value {
         "clipboard_notice": m.clipboard_notice,
         "events": m.events.lines(),
         "connection_url": m.current_url(),
+        "notifications": {
+            "unread": m.notifications.unread_count(),
+            "toasts": toast_ids,
+            "items": m.notifications.items.iter().map(|n| json!({
+                "id": n.id, "level": n.level.id(), "source": n.source, "body": n.body,
+                "created_at_ms": n.created_at_ms, "read": n.read, "dismissed": n.dismissed,
+                "sticky": n.sticky,
+            })).collect::<Vec<_>>(),
+        },
         "overview": {
             "status": m.overview.status,
             "doctor_summary": m.overview.doctor.as_ref().map(|d| d.summary()),
@@ -178,6 +195,7 @@ fn model_json(m: &AppModel) -> Value {
                 "listen_host": m.settings.form.listen_host,
                 "listen_port": m.settings.form.listen_port,
                 "network_mode": m.settings.form.network_mode,
+                "external_url": m.settings.form.external_url,
                 "dev_allow_plaintext_remote": m.settings.form.dev_allow_plaintext_remote,
                 "retention_days": m.settings.form.retention_days,
                 "screenshot_storage": m.settings.form.screenshot_storage,
@@ -190,8 +208,21 @@ fn model_json(m: &AppModel) -> Value {
                 "allowed_origins": m.settings.form.allowed_origins,
             },
             "url": m.settings.url,
+            "local_url": m.settings.local_url,
             "effective_url": m.settings.effective_url(),
             "listen_addr": m.settings.listen_addr,
+            "preview": {
+                "local_url": settings_preview.local_url,
+                "access_url": settings_preview.access_url,
+                "pending": settings_preview.pending,
+                "host_suggestion": settings_preview.host_suggestion,
+                "origin_suggestion": settings_preview.origin_suggestion,
+            },
+            "chain_preview": m.settings.form.chain_preview_text(),
+            "validation_error": settings_validation_error,
+            "mode_changes": m.settings.mode_changes.iter().map(|c| json!({
+                "field": c.field, "before": c.before, "after": c.after,
+            })).collect::<Vec<_>>(),
             "loaded": m.settings.loaded,
             "last_result": m.settings.last_result,
             "error": m.settings.error,
@@ -200,12 +231,12 @@ fn model_json(m: &AppModel) -> Value {
             "filter_form": {
                 "tool": m.audit.filter_form.tool, "key_id": m.audit.filter_form.key_id,
                 "session_id": m.audit.filter_form.session_id,
-                "status": m.audit.filter_form.status, "decision": m.audit.filter_form.decision,
+                "statuses": m.audit.filter_form.statuses, "decisions": m.audit.filter_form.decisions,
             },
             "filter": {
                 "tool": m.audit.filter.tool, "key_id": m.audit.filter.key_id,
                 "session_id": m.audit.filter.session_id,
-                "status": m.audit.filter.status, "decision": m.audit.filter.decision,
+                "statuses": m.audit.filter.statuses, "decisions": m.audit.filter.decisions,
             },
             "page": {
                 "items": audit_items,
@@ -235,6 +266,13 @@ fn model_json(m: &AppModel) -> Value {
             })),
             "last_result": m.audit.last_result,
             "error": m.audit.error,
+            "new_ids": m.audit.new_ids,
+            "last_refreshed_ms": m.audit.last_refreshed_ms,
+            "labels": {
+                "status": m.audit.filter_form.status_label(),
+                "decision": m.audit.filter_form.decision_label(),
+                "match_count": crate::model::audit::audit_match_count_label(m.audit.page.total),
+            },
         },
         "sessions": {
             "sessions": sessions,
@@ -366,7 +404,7 @@ fn parse_driver_args() -> (Option<PathBuf>, Option<FixtureScreen>, f32, f32) {
             "--screen" => screen = args.next().and_then(|s| FixtureScreen::parse(&s)),
             "--width" => {
                 if let Some(w) = args.next().and_then(|s| s.parse::<f32>().ok()) {
-                    if w >= 800.0 {
+                    if w >= 600.0 {
                         width = w;
                     }
                 }
@@ -384,7 +422,7 @@ fn parse_driver_args() -> (Option<PathBuf>, Option<FixtureScreen>, f32, f32) {
                     let parts: Vec<&str> = lower.split(['x', '*']).collect();
                     if parts.len() == 2 {
                         if let (Ok(w), Ok(h)) = (parts[0].parse::<f32>(), parts[1].parse::<f32>()) {
-                            if w >= 800.0 && h >= 600.0 {
+                            if w >= 600.0 && h >= 600.0 {
                                 width = w;
                                 height = h;
                             }
@@ -486,6 +524,10 @@ pub fn run_cli() {
 
         let model: SharedAppModel = Rc::new(RefCell::new(AppModel::new(tray_line)));
         let view = cx.new(|cx| AppView::new(cx, model.clone(), slot.clone()));
+        let view_for_notifs = view.clone();
+        let _ = view_for_notifs.update(&mut cx, |view, cx| {
+            view.load_persisted_notifications(cx);
+        });
         view.update(&mut cx, |view, cx| {
             view.attach_events(cx, slot.current());
         });
@@ -840,21 +882,32 @@ pub fn run_cli() {
             },
             "message" => {
                 let msg: Value = serde_json::from_str(arg).unwrap_or(Value::Null);
+                let mut background_specs = Vec::new();
                 let changed = {
                     let mut m = model.borrow_mut();
-                    match msg.get("type").and_then(|v| v.as_str()) {
-                        Some("push_event") => {
+                    let msg_type = msg.get("type").and_then(|v| v.as_str());
+                    match msg_type {
+                        Some("push_event") | Some("push_event_refresh") => {
                             let ev = crate::ipc::Event {
                                 v: 1,
                                 event: msg.get("event").and_then(|v| v.as_str()).unwrap_or("test.event").to_string(),
                                 seq: msg.get("seq").and_then(|v| v.as_u64()).unwrap_or(0),
                                 data: msg.get("data").cloned(),
                             };
-                            m.push_event(&ev)
+                            let pushed = m.push_event(&ev);
+                            if pushed && msg_type == Some("push_event_refresh") {
+                                background_specs = m.background_specs_for_event(&ev);
+                            }
+                            pushed
                         }
                         _ => false,
                     }
                 };
+                if !background_specs.is_empty() {
+                    let _ = window.update(&mut cx, |view, _window, cx| {
+                        view.send_specs(cx, background_specs);
+                    });
+                }
                 let _ = window.update(&mut cx, |_view, _window, cx| cx.notify());
                 cx.run_until_parked();
                 ok(id, json!({"changed": changed}))
@@ -960,11 +1013,18 @@ pub fn run_cli() {
 fn window_theme_json(window: &WindowHandle<AppView>, cx: &mut VisualTestAppContext) -> Value {
     window
         .read_with(cx, |view, _cx| {
+            let icon_hints = view.icon_hints.borrow().clone();
             json!({
                 "preference": view.theme_preference().as_str(),
                 "mode": view.theme_mode().as_str(),
                 "system_mode": view.system_mode().as_str(),
                 "focused_field": view.focused_field.map(|f| f.key()),
+                "notifications_open": view.notifications_open,
+                "notification_filter": view.notification_filter.map(|l| l.id()),
+                "audit_filter_panel_open": view.audit_filter_panel_open,
+                "audit_status_menu_open": view.audit_status_menu_open,
+                "audit_decision_menu_open": view.audit_decision_menu_open,
+                "icon_hints": icon_hints,
                 "appearance_notifications": view.appearance_notifications,
                 "appearance_observer_registered": view.appearance_observer_registered(),
                 "render_count": view.render_count,
@@ -979,6 +1039,9 @@ fn window_layout_json(window: &WindowHandle<AppView>, cx: &mut VisualTestAppCont
             let offset = view.workspace_scroll.offset();
             let max_offset = view.workspace_scroll.max_offset();
             let viewport = view.workspace_scroll.bounds();
+            let audit_offset = view.audit_scroll.offset();
+            let audit_max = view.audit_scroll.max_offset();
+            let audit_viewport = view.audit_scroll.bounds();
             let controls = view.control_bounds.borrow();
             let control_bounds: serde_json::Map<String, Value> = controls.iter().map(|(id, bounds)| {
                 (id.clone(), json!({
@@ -995,6 +1058,14 @@ fn window_layout_json(window: &WindowHandle<AppView>, cx: &mut VisualTestAppCont
                     "bottom": viewport.bottom().as_f32(),
                     "width": viewport.size.width.as_f32(),
                     "height": viewport.size.height.as_f32(),
+                },
+                "audit_scroll": {
+                    "x": audit_offset.x.as_f32(), "y": audit_offset.y.as_f32(),
+                    "max_x": audit_max.x.as_f32(), "max_y": audit_max.y.as_f32(),
+                    "left": audit_viewport.origin.x.as_f32(), "top": audit_viewport.origin.y.as_f32(),
+                    "bottom": audit_viewport.bottom().as_f32(),
+                    "width": audit_viewport.size.width.as_f32(),
+                    "height": audit_viewport.size.height.as_f32(),
                 },
                 "control_bounds": control_bounds,
             })

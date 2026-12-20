@@ -29,6 +29,7 @@ pub struct FixtureDrafts {
     pub settings_network_mode: Option<String>,
     pub settings_listen_host: Option<String>,
     pub settings_listen_port: Option<String>,
+    pub settings_external_url: Option<String>,
     pub settings_retention: Option<String>,
     pub settings_upload_roots: Option<String>,
     pub settings_download_root: Option<String>,
@@ -132,6 +133,7 @@ pub fn parse_text_field(key: &str) -> Option<TextFieldId> {
         "key-edit-domains" => TextFieldId::KeyEditDomains,
         "settings-host" => TextFieldId::SettingsHost,
         "settings-port" => TextFieldId::SettingsPort,
+        "settings-external-url" => TextFieldId::SettingsExternalUrl,
         "settings-retention" => TextFieldId::SettingsRetention,
         "settings-upload-roots" => TextFieldId::SettingsUploadRoots,
         "settings-download-root" => TextFieldId::SettingsDownloadRoot,
@@ -175,6 +177,7 @@ impl UiFixture {
         let _ = model.sessions.apply_sessions_list(&self.sessions);
         let _ = model.sessions.apply_approvals_list(&self.approvals);
         let _ = model.audit.apply_page_result(&self.audit_page, super::audit::PageApplyMode::First);
+        model.audit.mark_refreshed(self.now_unix.saturating_mul(1000));
         let _ = model.audit.apply_stats_result(&self.audit_stats);
         let _ = model.settings.apply_get_result(&self.settings);
         let _ = model.overview.apply_today_stats(&self.today_stats);
@@ -221,6 +224,9 @@ impl UiFixture {
         if let Some(v) = &d.settings_listen_port {
             model.settings.form.listen_port = v.clone();
         }
+        if let Some(v) = &d.settings_external_url {
+            model.settings.form.external_url = v.clone();
+        }
         if let Some(v) = &d.settings_retention {
             model.settings.form.retention_days = v.clone();
         }
@@ -243,10 +249,18 @@ impl UiFixture {
             model.audit.filter_form.session_id = v.clone();
         }
         if let Some(v) = &d.audit_status {
-            model.audit.filter_form.status = v.clone();
+            model.audit.filter_form.statuses = v
+                .split(',')
+                .map(|part| part.trim().to_string())
+                .filter(|part| !part.is_empty())
+                .collect();
         }
         if let Some(v) = &d.audit_decision {
-            model.audit.filter_form.decision = v.clone();
+            model.audit.filter_form.decisions = v
+                .split(',')
+                .map(|part| part.trim().to_string())
+                .filter(|part| !part.is_empty())
+                .collect();
         }
         if let Some(id) = &d.audit_selected_id {
             model.audit.select(id);

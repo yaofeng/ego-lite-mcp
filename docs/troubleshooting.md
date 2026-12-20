@@ -24,6 +24,7 @@
 | HTTP 403 `host_not_allowed` / `origin_not_allowed` | 反向代理域名加入 `allowed_hosts`；浏览器 Origin 加入 `allowed_origins` |
 | 设置保存报 `listen_failed` | 端口被占用/无权限；旧监听与旧配置保持不变（原子回滚）。改端口或释放占用后重试 |
 | 设置保存报 `plaintext_remote_forbidden` / `reverse_proxy_requires_loopback` | `loopback` 只能监听回环；`reverse_proxy` 必须监听回环；`dev_plaintext` 非回环需确认 `dev_allow_plaintext_remote=true` |
+| 设置保存报 `external_url_required` / `invalid_external_url` | `reverse_proxy` 模式必须填写 HTTPS 外部接入 URL（如 `https://mcp.example.test/mcp`）；非空 `external_url` 必须是带主机的 http(s) URL |
 | 2026-07-28 请求 400/406 | 检查 `MCP-Protocol-Version: 2026-07-28`、`Mcp-Method`、`Mcp-Name`（tools/call）、`params._meta` 的协议版本与 clientCapabilities；或使用支持 Streamable HTTP 的客户端 SDK |
 | SSE 响应不返回/超时 | 反向代理需 `proxy_buffering off`、`X-Accel-Buffering: no`、HTTP/1.1、读写超时 ≥120s（见 `docs/remote-access.md`） |
 | 非回环无法访问 | 检查 `network_mode`、防火墙/安全组、监听地址是否为可达网卡 IP、代理是否绑定正确 |

@@ -128,15 +128,17 @@ func (s *Store) AppendAuditStep(step AuditStep) error {
 
 // AuditFilter selects audit rows.
 type AuditFilter struct {
-	KeyID     string `json:"key_id"`
-	Tool      string `json:"tool"`
-	Status    string `json:"status"`
-	Decision  string `json:"decision"`
-	SessionID string `json:"session_id"`
-	FromMs    int64  `json:"from_ms"`
-	ToMs      int64  `json:"to_ms"`
-	Limit     int    `json:"limit"`
-	Cursor    string `json:"cursor"`
+	KeyID     string   `json:"key_id"`
+	Tool      string   `json:"tool"`
+	Status    string   `json:"status"`
+	Statuses  []string `json:"statuses"`
+	Decision  string   `json:"decision"`
+	Decisions []string `json:"decisions"`
+	SessionID string   `json:"session_id"`
+	FromMs    int64    `json:"from_ms"`
+	ToMs      int64    `json:"to_ms"`
+	Limit     int      `json:"limit"`
+	Cursor    string   `json:"cursor"`
 }
 
 func auditWhere(f AuditFilter) (string, []any) {
@@ -152,10 +154,24 @@ func auditWhere(f AuditFilter) (string, []any) {
 	if f.Tool != "" {
 		add("tool = ?", f.Tool)
 	}
-	if f.Status != "" {
+	if len(f.Statuses) > 0 {
+		placeholders := make([]string, len(f.Statuses))
+		for i, st := range f.Statuses {
+			placeholders[i] = "?"
+			args = append(args, st)
+		}
+		clauses = append(clauses, "result_status IN ("+strings.Join(placeholders, ", ")+")")
+	} else if f.Status != "" {
 		add("result_status = ?", f.Status)
 	}
-	if f.Decision != "" {
+	if len(f.Decisions) > 0 {
+		placeholders := make([]string, len(f.Decisions))
+		for i, d := range f.Decisions {
+			placeholders[i] = "?"
+			args = append(args, d)
+		}
+		clauses = append(clauses, "decision IN ("+strings.Join(placeholders, ", ")+")")
+	} else if f.Decision != "" {
 		add("decision = ?", f.Decision)
 	}
 	if f.SessionID != "" {
@@ -206,8 +222,8 @@ func (s *Store) QueryAudit(f AuditFilter) (AuditPage, error) {
 	if limit <= 0 {
 		limit = 50
 	}
-	if limit > 200 {
-		limit = 200
+	if limit > 500 {
+		limit = 500
 	}
 	where, args := auditWhere(f)
 	if f.Cursor != "" {

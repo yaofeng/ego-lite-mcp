@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -53,6 +54,7 @@ type Settings struct {
 	ListenHost                string   `json:"listen_host"`
 	ListenPort                int      `json:"listen_port"`
 	NetworkMode               string   `json:"network_mode"`
+	ExternalURL               string   `json:"external_url"`
 	DevAllowPlaintextRemote   bool     `json:"dev_allow_plaintext_remote"`
 	AllowedHosts              []string `json:"allowed_hosts"`
 	AllowedOrigins            []string `json:"allowed_origins"`
@@ -77,6 +79,7 @@ func Default(dataDir string) Settings {
 		ListenHost:                DefaultListenHost,
 		ListenPort:                DefaultListenPort,
 		NetworkMode:               DefaultNetworkMode,
+		ExternalURL:               "",
 		DevAllowPlaintextRemote:   false,
 		AllowedHosts:              []string{},
 		AllowedOrigins:            []string{},
@@ -107,8 +110,20 @@ func (s Settings) IsLoopbackListen() bool {
 	return ip != nil && ip.IsLoopback()
 }
 
-// Validate enforces R-NET and value range rules.
+// Validate enforces R-NET and value range rules for a settings update.
 func (s Settings) Validate(dataDir string) error {
+	return s.validate(dataDir, true)
+}
+
+// ValidateStored validates settings loaded from state.db at startup. Legacy
+// reverse_proxy configs saved before external_url existed are accepted (the
+// GUI shows the external URL as pending instead of blocking startup); any
+// non-empty external_url is still validated.
+func (s Settings) ValidateStored(dataDir string) error {
+	return s.validate(dataDir, false)
+}
+
+func (s Settings) validate(dataDir string, requireExternalURL bool) error {
 	host := strings.TrimSpace(s.ListenHost)
 	if host == "" {
 		return &Error{Code: "invalid_listen_host", Message: "listen host is empty"}
@@ -136,8 +151,23 @@ func (s Settings) Validate(dataDir string) error {
 		if !loopback {
 			return &Error{Code: "reverse_proxy_requires_loopback", Message: "reverse_proxy mode must listen on loopback"}
 		}
+		if requireExternalURL && strings.TrimSpace(s.ExternalURL) == "" {
+			return &Error{Code: "external_url_required", Message: "reverse_proxy mode requires external_url (https://host/path)"}
+		}
 	default:
 		return &Error{Code: "invalid_network_mode", Message: fmt.Sprintf("unknown network_mode %q", s.NetworkMode)}
+	}
+	if ext := strings.TrimSpace(s.ExternalURL); ext != "" {
+		if strings.ContainsAny(ext, " \t\r\n") {
+			return &Error{Code: "invalid_external_url", Message: fmt.Sprintf("external_url %q contains whitespace", ext)}
+		}
+		u, err := url.Parse(ext)
+		if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+			return &Error{Code: "invalid_external_url", Message: fmt.Sprintf("external_url %q must be an http(s) URL with a host", ext)}
+		}
+		if s.NetworkMode == "reverse_proxy" && u.Scheme != "https" {
+			return &Error{Code: "invalid_external_url", Message: fmt.Sprintf("reverse_proxy external_url %q must use https", ext)}
+		}
 	}
 	if s.RetentionDays < MinRetentionDays || s.RetentionDays > MaxRetentionDays {
 		return &Error{Code: "invalid_retention_days", Message: fmt.Sprintf("retention_days %d out of range %d..%d", s.RetentionDays, MinRetentionDays, MaxRetentionDays)}

@@ -1,6 +1,9 @@
 package ipc
 
 import (
+	"sync"
+	"context"
+	"bytes"
 	"encoding/json"
 	"strings"
 	"testing"
@@ -97,5 +100,40 @@ func TestEventShape(t *testing.T) {
 	}
 	if ev.V != 1 || ev.Event != "service.started" || ev.Seq != 3 {
 		t.Errorf("unexpected event: %+v", ev)
+	}
+}
+
+func TestServerEmitConcurrentOrdered(t *testing.T) {
+	var buf bytes.Buffer
+	srv := NewServer(func(ctx context.Context, method string, params json.RawMessage) (any, *Error) {
+		return map[string]any{}, nil
+	}, &buf)
+	const n = 200
+	var wg sync.WaitGroup
+	wg.Add(n)
+	for i := 0; i < n; i++ {
+		go func() {
+			defer wg.Done()
+			srv.Emit("tick", map[string]any{"ok": true})
+		}()
+	}
+	wg.Wait()
+	lines := strings.Split(strings.TrimSpace(buf.String()), "\n")
+	if len(lines) != n {
+		t.Fatalf("emitted lines = %d, want %d", len(lines), n)
+	}
+	last := uint64(0)
+	for i, line := range lines {
+		var ev Event
+		if err := json.Unmarshal([]byte(line), &ev); err != nil {
+			t.Fatalf("line %d invalid json: %v", i, err)
+		}
+		if ev.Seq <= last {
+			t.Fatalf("line %d seq %d not greater than previous %d", i, ev.Seq, last)
+		}
+		last = ev.Seq
+	}
+	if last != n {
+		t.Errorf("last seq = %d, want %d", last, n)
 	}
 }

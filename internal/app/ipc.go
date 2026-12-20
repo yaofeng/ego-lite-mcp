@@ -69,13 +69,13 @@ func (a *App) DispatchIPC(ctx context.Context, method string, params json.RawMes
 		return map[string]any{"stopping": true}, nil
 	case "settings.get":
 		cur := a.CurrentSettings()
-		return map[string]any{"settings": cur, "url": a.URL(), "listen_addr": cur.ListenAddr()}, nil
+		return map[string]any{"settings": cur, "url": a.URL(), "local_url": a.LocalURL(), "listen_addr": cur.ListenAddr()}, nil
 	case "settings.update":
 		next, err := a.ApplySettingsPatch(params)
 		if err != nil {
 			return nil, err
 		}
-		return map[string]any{"settings": next, "url": advertisedURL(next), "listen_addr": next.ListenAddr()}, nil
+		return map[string]any{"settings": next, "url": accessURL(next), "local_url": localServiceURL(next), "listen_addr": next.ListenAddr()}, nil
 	case "keys.list":
 		keys, err := a.st.ListKeys()
 		if err != nil {
@@ -248,6 +248,7 @@ func (a *App) ipcStatus() map[string]any {
 		"children":         children,
 		"go_version":       runtime.Version(),
 		"url":              a.URL(),
+		"local_url":        localServiceURL(cur),
 		"listen_addr":      cur.ListenAddr(),
 		"network_mode":     cur.NetworkMode,
 		"paused":           a.Paused(),

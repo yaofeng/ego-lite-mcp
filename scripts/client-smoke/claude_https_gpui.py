@@ -495,14 +495,16 @@ def main():
         su = h_ipc(h, "settings.update", {
             "handoff_approval_ttl_seconds": TTL,
             "network_mode": "reverse_proxy",
+            "external_url": https_url,
             "allowed_hosts": ["localhost", "mcp.localhost"],
             "allowed_origins": ["https://localhost", "https://mcp.localhost",
                                 "https://localhost:%d" % proxy.port, "https://mcp.localhost:%d" % proxy.port],
         })
         settings = su.get("settings") or {}
         RESULTS["extra"]["settings"] = {k: settings.get(k) for k in
-                                        ("network_mode", "allowed_hosts", "allowed_origins", "handoff_approval_ttl_seconds")}
+                                        ("network_mode", "external_url", "allowed_hosts", "allowed_origins", "handoff_approval_ttl_seconds")}
         check("proxy.settings_applied", settings.get("network_mode") == "reverse_proxy" and
+              settings.get("external_url") == https_url and
               "localhost" in (settings.get("allowed_hosts") or []) and
               ("https://localhost:%d" % proxy.port) in (settings.get("allowed_origins") or []) and
               settings.get("handoff_approval_ttl_seconds") == TTL,

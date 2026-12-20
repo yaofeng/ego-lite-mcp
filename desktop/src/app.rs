@@ -37,6 +37,7 @@ use tray_icon::TrayIconBuilder;
 use crate::instance::SingleInstance;
 use crate::ipc::Event;
 use crate::model::{AdvancedCap, AppModel, ProfileField, RequestSpec, TextFieldId, Workspace};
+use crate::notifications::{NotificationCenter, NotificationLevel};
 use crate::sidecar::{Sidecar, SidecarConfig, SidecarError, SidecarState};
 use crate::sidecar_slot::SidecarSlot;
 use crate::theme::{self, SystemAppearance, Theme, ThemeMode, ThemePreference, ThemeState};
@@ -50,7 +51,7 @@ const SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
 
 pub(crate) type SharedAppModel = Rc<RefCell<AppModel>>;
 
-const TEXT_FIELDS: [TextFieldId; 18] = [
+const TEXT_FIELDS: [TextFieldId; 19] = [
     TextFieldId::KeyName,
     TextFieldId::KeyProfile,
     TextFieldId::KeyDomains,
@@ -58,6 +59,7 @@ const TEXT_FIELDS: [TextFieldId; 18] = [
     TextFieldId::KeyEditDomains,
     TextFieldId::SettingsHost,
     TextFieldId::SettingsPort,
+    TextFieldId::SettingsExternalUrl,
     TextFieldId::SettingsRetention,
     TextFieldId::SettingsUploadRoots,
     TextFieldId::SettingsDownloadRoot,
@@ -134,12 +136,28 @@ pub(crate) struct AppView {
     appearance_window: Option<WindowId>,
     prefs_path: PathBuf,
     pub(crate) workspace_scroll: ScrollHandle,
+    pub(crate) audit_scroll: ScrollHandle,
+    pub(crate) notifications_open: bool,
+    pub(crate) notification_filter: Option<NotificationLevel>,
+    saved_notification_revision: u64,
+    notifications_path: PathBuf,
+    pub(crate) audit_status_menu_open: bool,
+    pub(crate) audit_decision_menu_open: bool,
+    /// Scheme-B (narrow) filter panel visibility.
+    pub(crate) audit_filter_panel_open: bool,
+    /// Last painted bounds of the History filter toolbar, used to anchor the
+    /// scheme-B filter overlay panel below the toolbar.
+    pub(crate) audit_toolbar_bounds: Rc<RefCell<Option<Bounds<gpui::Pixels>>>>,
     /// Painted bounds of History session rows (keyed by session id), tracked
     /// in all builds so returning from detail can keep the target row visible.
     session_row_bounds: Rc<RefCell<HashMap<String, Bounds<gpui::Pixels>>>>,
     pending_row_reveal: Option<PendingRowReveal>,
     #[cfg(feature = "acceptance")]
     pub(crate) control_bounds: Rc<RefCell<HashMap<String, Bounds<gpui::Pixels>>>>,
+    /// Acceptance-only metadata map for icon buttons: control id → label used
+    /// for both tooltip and aria-label.
+    #[cfg(feature = "acceptance")]
+    pub(crate) icon_hints: Rc<RefCell<HashMap<String, String>>>,
     #[cfg(feature = "acceptance")]
     simulated_system_appearance: Option<SystemAppearance>,
     #[cfg(feature = "acceptance")]
@@ -189,10 +207,21 @@ impl AppView {
             appearance_window: None,
             prefs_path,
             workspace_scroll: ScrollHandle::new(),
+            audit_scroll: ScrollHandle::new(),
+            notifications_open: false,
+            notification_filter: None,
+            saved_notification_revision: 0,
+            notifications_path: crate::notifications::default_path(),
+            audit_status_menu_open: false,
+            audit_decision_menu_open: false,
+            audit_filter_panel_open: false,
+            audit_toolbar_bounds: Rc::new(RefCell::new(None)),
             session_row_bounds: Rc::new(RefCell::new(HashMap::new())),
             pending_row_reveal: None,
             #[cfg(feature = "acceptance")]
             control_bounds: Rc::new(RefCell::new(HashMap::new())),
+            #[cfg(feature = "acceptance")]
+            icon_hints: Rc::new(RefCell::new(HashMap::new())),
             #[cfg(feature = "acceptance")]
             simulated_system_appearance: None,
             #[cfg(feature = "acceptance")]
@@ -268,6 +297,21 @@ impl AppView {
         self.theme_state.system_mode
     }
 
+    /// Record the tooltip/aria label of an icon-only action button for
+    /// acceptance assertions (no-op in production builds).
+    pub(crate) fn record_icon_hint(
+        &self,
+        #[cfg_attr(not(feature = "acceptance"), allow(unused_variables))] id: &str,
+        #[cfg_attr(not(feature = "acceptance"), allow(unused_variables))] label: &str,
+    ) {
+        #[cfg(feature = "acceptance")]
+        {
+            self.icon_hints
+                .borrow_mut()
+                .insert(id.to_string(), label.to_string());
+        }
+    }
+
     /// Record the painted bounds of a named control in acceptance builds.
     /// Production builds return the element unchanged.
     pub(crate) fn record_control(
@@ -285,6 +329,33 @@ impl AppView {
         element: impl IntoElement,
     ) -> impl IntoElement {
         self.record_control_inner(id, element, true)
+    }
+
+    /// Record a control's child bounds inside a caller-supplied layout wrapper
+    /// (kept identical in production and acceptance builds).
+    pub(crate) fn record_control_in_wrapper(
+        &self,
+        #[cfg_attr(not(feature = "acceptance"), allow(unused_variables))]
+        id: impl Into<String>,
+        wrapper: gpui::Div,
+        element: impl IntoElement,
+    ) -> impl IntoElement {
+        #[cfg(feature = "acceptance")]
+        {
+            let id = id.into();
+            let controls = self.control_bounds.clone();
+            wrapper
+                .on_children_prepainted(move |children, _window, _cx| {
+                    if let Some(bounds) = children.first() {
+                        controls.borrow_mut().insert(id.clone(), *bounds);
+                    }
+                })
+                .child(element)
+        }
+        #[cfg(not(feature = "acceptance"))]
+        {
+            wrapper.child(element)
+        }
     }
 
     fn record_control_inner(
@@ -461,6 +532,80 @@ impl AppView {
         self.model.borrow().clone()
     }
 
+    /// Load persisted notification history once at startup (fixture/acceptance
+    /// isolation is preserved because callers opt into this explicitly).
+    pub(crate) fn load_persisted_notifications(&mut self, cx: &mut Context<Self>) {
+        let loaded = NotificationCenter::load(&self.notifications_path);
+        let has_items = !loaded.items.is_empty();
+        let revision = {
+            let mut model = self.model.borrow_mut();
+            if has_items {
+                model.notifications = loaded;
+            }
+            model.notifications.revision
+        };
+        self.saved_notification_revision = revision;
+        if has_items {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn persist_notifications_if_needed(&mut self) {
+        let (revision, snapshot) = {
+            let model = self.model.borrow();
+            (model.notifications.revision, model.notifications.clone())
+        };
+        if revision != self.saved_notification_revision {
+            if let Err(err) = snapshot.save(&self.notifications_path) {
+                eprintln!("ego-lite-mcp-desktop: save notifications failed: {err}");
+            }
+            self.saved_notification_revision = revision;
+        }
+    }
+
+    pub(crate) fn toggle_notifications_drawer(&mut self, cx: &mut Context<Self>) {
+        self.notifications_open = !self.notifications_open;
+        cx.notify();
+    }
+
+    pub(crate) fn close_notifications_drawer(&mut self, cx: &mut Context<Self>) {
+        self.notifications_open = false;
+        cx.notify();
+    }
+
+    pub(crate) fn set_notification_filter(
+        &mut self,
+        cx: &mut Context<Self>,
+        filter: Option<NotificationLevel>,
+    ) {
+        self.notification_filter = filter;
+        cx.notify();
+    }
+
+    pub(crate) fn dismiss_notification(&mut self, cx: &mut Context<Self>, id: u64) {
+        self.model.borrow_mut().notifications.dismiss(id);
+        self.persist_notifications_if_needed();
+        cx.notify();
+    }
+
+    pub(crate) fn mark_notification_read(&mut self, cx: &mut Context<Self>, id: u64) {
+        self.model.borrow_mut().notifications.mark_read(id);
+        self.persist_notifications_if_needed();
+        cx.notify();
+    }
+
+    pub(crate) fn mark_all_notifications_read(&mut self, cx: &mut Context<Self>) {
+        self.model.borrow_mut().notifications.mark_all_read();
+        self.persist_notifications_if_needed();
+        cx.notify();
+    }
+
+    pub(crate) fn clear_notifications(&mut self, cx: &mut Context<Self>) {
+        self.model.borrow_mut().notifications.clear();
+        self.persist_notifications_if_needed();
+        cx.notify();
+    }
+
     pub(crate) fn field_focus(&self, id: TextFieldId) -> FocusHandle {
         self.field_focus.get(&id).cloned().expect("focus handle")
     }
@@ -597,13 +742,30 @@ impl AppView {
     ) {
         if event.keystroke.key.as_str() == "escape" {
             let had_dialog = self.model.borrow().keys.profile_dialog.is_some();
-            if self.model.borrow_mut().handle_escape() {
+            if self.handle_escape() {
                 if had_dialog {
                     self.restore_profile_dialog_focus(window, cx);
                 }
                 cx.notify();
             }
         }
+    }
+
+    /// Escape closes the top-most overlay: Profile dialog/dropdown first, then
+    /// History filter overlays (scheme-B panel and scheme-A/B multi-select
+    /// dropdowns) together so no stale menu stays open behind a closed panel.
+    fn handle_escape(&mut self) -> bool {
+        let mut handled = self.model.borrow_mut().handle_escape();
+        if self.audit_filter_panel_open
+            || self.audit_status_menu_open
+            || self.audit_decision_menu_open
+        {
+            self.audit_filter_panel_open = false;
+            self.audit_status_menu_open = false;
+            self.audit_decision_menu_open = false;
+            handled = true;
+        }
+        handled
     }
 
     fn focus_profile_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -730,6 +892,7 @@ impl AppView {
 
     fn fail_local(&mut self, cx: &mut Context<Self>, workspace: Workspace, message: String) {
         self.model.borrow_mut().record_local_failure(workspace, message);
+        self.persist_notifications_if_needed();
         cx.notify();
     }
 
@@ -748,6 +911,7 @@ impl AppView {
                     let mut model = view.model.borrow_mut();
                     model.apply_response(&spec, result);
                 }
+                view.persist_notifications_if_needed();
                 view.flush_model_requests(cx);
             });
         })
@@ -825,6 +989,7 @@ impl AppView {
         if let Some(url) = url {
             cx.write_to_clipboard(ClipboardItem::new_string(url));
         }
+        self.persist_notifications_if_needed();
         cx.notify();
     }
 
@@ -902,6 +1067,7 @@ impl AppView {
                 .borrow_mut()
                 .note_clipboard("已复制一次性 secret 并清除界面显示，请妥善保存。");
         }
+        self.persist_notifications_if_needed();
         cx.notify();
     }
 
@@ -994,7 +1160,33 @@ impl AppView {
     }
 
     pub(crate) fn set_network_mode(&mut self, cx: &mut Context<Self>, mode: &str) {
-        self.model.borrow_mut().settings.form.network_mode = mode.to_string();
+        let changed = {
+            let mut m = self.model.borrow_mut();
+            if m.settings.form.network_mode == mode {
+                false
+            } else {
+                m.settings.apply_network_mode(mode);
+                true
+            }
+        };
+        if changed {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn set_listen_host(&mut self, cx: &mut Context<Self>, host: &str) {
+        self.model.borrow_mut().settings.form.listen_host = host.to_string();
+        cx.notify();
+    }
+
+    pub(crate) fn apply_url_suggestions(&mut self, cx: &mut Context<Self>) {
+        let changed = self.model.borrow_mut().settings.apply_url_suggestions();
+        if changed {
+            self.model
+                .borrow_mut()
+                .notify(NotificationLevel::Info, "监听与权限", "已将 URL 建议加入白名单草稿");
+            self.persist_notifications_if_needed();
+        }
         cx.notify();
     }
 
@@ -1018,15 +1210,20 @@ impl AppView {
             let s = m.audit_stats_request().background();
             (q, s)
         };
+        self.audit_status_menu_open = false;
+        self.audit_decision_menu_open = false;
+        self.audit_filter_panel_open = false;
         self.send_specs(cx, vec![query, stats]);
         cx.notify();
     }
 
+    #[allow(dead_code)]
     pub(crate) fn audit_next(&mut self, cx: &mut Context<Self>) {
         let result = self.model.borrow_mut().audit_next_request();
         self.send_opt(cx, Workspace::History, result);
     }
 
+    #[allow(dead_code)]
     pub(crate) fn audit_prev(&mut self, cx: &mut Context<Self>) {
         let result = self.model.borrow_mut().audit_prev_request();
         self.send_opt(cx, Workspace::History, result);
@@ -1038,7 +1235,14 @@ impl AppView {
     }
 
     pub(crate) fn audit_select(&mut self, cx: &mut Context<Self>, id: &str) {
-        self.model.borrow_mut().audit.select(id);
+        {
+            let mut m = self.model.borrow_mut();
+            if m.audit.selected_id.as_deref() == Some(id) {
+                m.audit.selected_id = None;
+            } else {
+                m.audit.select(id);
+            }
+        }
         cx.notify();
     }
 
@@ -1046,18 +1250,109 @@ impl AppView {
         self.send_spec(cx, AppModel::screenshot_request(id));
     }
 
-    pub(crate) fn set_audit_status_filter(&mut self, cx: &mut Context<Self>, value: &str) {
-        self.model.borrow_mut().audit.filter_form.status = value.to_string();
+    pub(crate) fn toggle_audit_filter_panel(&mut self, cx: &mut Context<Self>) {
+        self.audit_filter_panel_open = !self.audit_filter_panel_open;
+        self.audit_status_menu_open = false;
+        self.audit_decision_menu_open = false;
         cx.notify();
     }
 
-    pub(crate) fn set_audit_decision_filter(&mut self, cx: &mut Context<Self>, value: &str) {
-        self.model.borrow_mut().audit.filter_form.decision = value.to_string();
+    pub(crate) fn toggle_audit_status_menu(&mut self, cx: &mut Context<Self>) {
+        self.audit_status_menu_open = !self.audit_status_menu_open;
+        self.audit_decision_menu_open = false;
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_audit_decision_menu(&mut self, cx: &mut Context<Self>) {
+        self.audit_decision_menu_open = !self.audit_decision_menu_open;
+        self.audit_status_menu_open = false;
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_audit_status(&mut self, cx: &mut Context<Self>, value: &str) {
+        self.model.borrow_mut().audit.filter_form.toggle_status(value);
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_audit_decision(&mut self, cx: &mut Context<Self>, value: &str) {
+        self.model.borrow_mut().audit.filter_form.toggle_decision(value);
+        cx.notify();
+    }
+
+    pub(crate) fn audit_status_select_all(&mut self, cx: &mut Context<Self>) {
+        self.model
+            .borrow_mut()
+            .audit
+            .filter_form
+            .select_all_statuses();
+        cx.notify();
+    }
+
+    pub(crate) fn audit_status_clear_selection(&mut self, cx: &mut Context<Self>) {
+        self.model
+            .borrow_mut()
+            .audit
+            .filter_form
+            .clear_statuses();
+        cx.notify();
+    }
+
+    pub(crate) fn audit_decision_select_all(&mut self, cx: &mut Context<Self>) {
+        self.model
+            .borrow_mut()
+            .audit
+            .filter_form
+            .select_all_decisions();
+        cx.notify();
+    }
+
+    pub(crate) fn audit_decision_clear_selection(&mut self, cx: &mut Context<Self>) {
+        self.model
+            .borrow_mut()
+            .audit
+            .filter_form
+            .clear_decisions();
+        cx.notify();
+    }
+
+    /// Clear restores every condition to its default and immediately refreshes
+    /// the unfiltered list/stats.
+    pub(crate) fn audit_clear_filters(&mut self, cx: &mut Context<Self>) {
+        let (query, stats) = {
+            let mut m = self.model.borrow_mut();
+            m.audit.filter_form.clear();
+            let q = m.audit_query_request();
+            let s = m.audit_stats_request().background();
+            (q, s)
+        };
+        self.audit_status_menu_open = false;
+        self.audit_decision_menu_open = false;
+        self.audit_filter_panel_open = false;
+        self.send_specs(cx, vec![query, stats]);
+        cx.notify();
+    }
+
+    /// Manual refresh for the History workspace: re-query the applied filter
+    /// plus stats and the sessions/approvals lists.
+    pub(crate) fn history_refresh(&mut self, cx: &mut Context<Self>) {
+        let specs = {
+            let m = self.model.borrow();
+            let mut specs = vec![m.audit_manual_refresh_request()];
+            specs.push(m.audit_stats_request().background());
+            specs.push(AppModel::sessions_list_request().background());
+            specs.push(AppModel::approvals_list_request().background());
+            specs
+        };
+        self.audit_status_menu_open = false;
+        self.audit_decision_menu_open = false;
+        self.audit_filter_panel_open = false;
+        self.send_specs(cx, specs);
         cx.notify();
     }
 
     // ---- sessions / approvals actions --------------------------------------
 
+    #[allow(dead_code)]
     pub(crate) fn sessions_refresh(&mut self, cx: &mut Context<Self>) {
         self.send_specs(
             cx,
@@ -1076,10 +1371,9 @@ impl AppView {
     /// Open the session detail sub-page (from overview, history or approval
     /// list): switches to the History workspace and loads detail + audit rows.
     pub(crate) fn open_session(&mut self, cx: &mut Context<Self>, id: &str) {
-        let save_list_offset = {
-            let m = self.model.borrow();
-            m.workspace == Workspace::History && !m.sessions.detail_open
-        };
+        // The History list is a fixed-viewport layout with its own record
+        // list scroll; there is no shared workspace scroll position to restore.
+        let save_list_offset = false;
         if save_list_offset {
             let viewport = self.workspace_scroll.bounds();
             self.pending_row_reveal = Some(PendingRowReveal {
@@ -1149,6 +1443,7 @@ impl AppView {
             m.audit.select(id);
         }
         self.reset_workspace_scroll();
+        self.audit_scroll.set_offset(point(px(0.0), px(0.0)));
         cx.notify();
     }
 
@@ -1211,6 +1506,7 @@ impl AppView {
                         }
                     };
                     view.send_specs(cx, specs);
+                    view.persist_notifications_if_needed();
                     cx.notify();
                 });
             }
@@ -1220,6 +1516,7 @@ impl AppView {
 
     pub(crate) fn restart_sidecar(&mut self, cx: &mut Context<Self>) {
         self.model.borrow_mut().note_sidecar_restarting();
+        self.persist_notifications_if_needed();
         cx.notify();
         let slot = self.slot.clone();
         cx.spawn(async move |this, cx| {
@@ -1239,6 +1536,7 @@ impl AppView {
                     }
                     Err(err) => view.model.borrow_mut().note_sidecar_restart_failed(&err.to_string()),
                 }
+                view.persist_notifications_if_needed();
                 cx.notify();
             });
         })
@@ -1251,8 +1549,12 @@ impl Render for AppView {
         #[cfg(feature = "acceptance")]
         {
             self.render_count += 1;
+            // Bounds are reported per painted frame; drop controls that are no
+            // longer rendered (closed menus/panels, navigated-away screens).
+            self.control_bounds.borrow_mut().clear();
         }
         self.ensure_appearance_observer(window, cx);
+        self.persist_notifications_if_needed();
         let reveal_more = self.apply_pending_row_reveal();
         if reveal_more {
             cx.notify();
@@ -1260,6 +1562,9 @@ impl Render for AppView {
         let model = self.snapshot();
         let theme = self.theme_state.theme.clone();
         let stopped = !model.sidecar_running && model.sidecar_line.contains("已停止");
+        let window_width = window.viewport_size().width.as_f32();
+        let history_fixed = model.workspace == Workspace::History && !model.sessions.detail_open;
+
         // A programmatically-opened dropdown may render before its anchor
         // field has been painted once; request one follow-up frame to anchor it.
         let overlay_missing_bounds = model.keys.profile_dropdown.as_ref().is_some_and(|dd| {
@@ -1274,27 +1579,42 @@ impl Render for AppView {
             self.profile_overlay_notify_pending = false;
         }
 
-        let mut banners = div().flex().flex_col().gap(px(8.0)).px(px(22.0)).pt(px(10.0));
-        if let Some(err) = model.global_error_banner() {
-            banners = banners.child(views::error_box(&err, &theme));
-        } else if model.last_error.is_none() {
-            if let Some(action) = &model.last_action {
-                banners = banners.child(views::ok_box(&format!("执行结果：{action}"), &theme));
-            }
-        }
-        if let Some(notice) = &model.clipboard_notice {
-            banners = banners.child(views::info_box(notice, &theme));
-        }
-
-        let workspace_scroll = div()
-            .id("workspace-scroll")
-            .flex_1()
-            .min_h(px(0.0))
-            .overflow_y_scroll()
-            .px(px(22.0))
-            .py(px(18.0))
-            .child(views::render_workspace(self, &model, &theme, cx));
-        let workspace_scroll = workspace_scroll.track_scroll(&self.workspace_scroll);
+        let workspace_body: gpui::AnyElement = if history_fixed {
+            div()
+                .flex_1()
+                .min_h(px(0.0))
+                .min_w(px(0.0))
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                .px(px(22.0))
+                .py(px(10.0))
+                .child(views::render_workspace(
+                    self,
+                    &model,
+                    &theme,
+                    cx,
+                    window_width,
+                ))
+                .into_any_element()
+        } else {
+            div()
+                .id("workspace-scroll")
+                .flex_1()
+                .min_h(px(0.0))
+                .overflow_y_scroll()
+                .px(px(22.0))
+                .py(px(18.0))
+                .child(views::render_workspace(
+                    self,
+                    &model,
+                    &theme,
+                    cx,
+                    window_width,
+                ))
+                .track_scroll(&self.workspace_scroll)
+                .into_any_element()
+        };
 
         let content_area = div()
             .flex_1()
@@ -1304,9 +1624,15 @@ impl Render for AppView {
             .flex_col()
             .overflow_hidden()
             .child(views::shell::page_header(self, &model, &theme, cx))
-            .child(banners)
-            .child(workspace_scroll);
+            .child(workspace_body);
 
+        let toasts = views::notifications::render_toasts(self, &model, &theme, cx);
+        let drawer = views::notifications::render_drawer(self, &model, &theme, cx);
+        let filter_panel_overlay = if history_fixed {
+            views::history::render_filter_panel_overlay(self, &model, &theme, cx, window_width)
+        } else {
+            None
+        };
         let profile_dropdown_overlay =
             self.render_profile_dropdown_overlay(&model, &theme, cx);
         let approval_modal = if model.sessions.dialog.is_some() {
@@ -1347,6 +1673,9 @@ impl Render for AppView {
             }))
             .child(views::shell::sidebar(self, &model, &theme, cx))
             .child(content_area)
+            .when_some(filter_panel_overlay, |el, overlay| el.child(overlay))
+            .child(toasts)
+            .child(drawer)
             .when_some(profile_dropdown_overlay, |el, overlay| el.child(overlay))
             .when_some(approval_modal, |el, modal| el.child(modal))
             .when_some(profile_modal, |el, modal| el.child(modal))
@@ -1415,6 +1744,7 @@ fn start(cx: &mut App) -> Result<(), String> {
 
     let model: SharedAppModel = Rc::new(RefCell::new(AppModel::new(tray_line)));
     let view = cx.new(|cx| AppView::new(cx, model.clone(), slot.clone()));
+    view.update(cx, |view, cx| view.load_persisted_notifications(cx));
     cx.set_global(AppState {
         sidecar: slot.clone(),
         view: view.clone(),
@@ -1529,6 +1859,7 @@ pub(crate) fn wire_status_loop(
                     if let Some(specs) = specs {
                         view.send_specs(cx, specs);
                     }
+                    view.persist_notifications_if_needed();
                     cx.notify();
                 });
             });
@@ -1577,7 +1908,7 @@ fn show_window(cx: &mut App) {
     let opening = cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
-            window_min_size: Some(size(px(1100.0), px(720.0))),
+            window_min_size: Some(size(px(720.0), px(720.0))),
             titlebar: Some(titlebar),
             #[cfg(target_os = "macos")]
             app_owns_titlebar_drag: true,
@@ -1603,6 +1934,8 @@ fn begin_quit(cx: &mut App) {
         return;
     }
     cx.global_mut::<QuitState>().quitting = true;
+    let view = cx.global::<AppState>().view.clone();
+    let _ = view.update(cx, |view, _| view.persist_notifications_if_needed());
     let slot = cx.global::<AppState>().sidecar.clone();
     let (done_tx, done_rx) = async_channel::bounded::<()>(1);
     std::thread::spawn(move || {

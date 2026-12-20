@@ -88,8 +88,23 @@ func (s *Server) writeLine(v any) {
 }
 
 // Emit writes a sidecar-initiated event with the next sequence number.
+// Sequence assignment and the write share outMu so concurrent emitters can
+// never deliver event N+1 ahead of event N.
 func (s *Server) Emit(name string, data any) {
-	s.writeLine(NewEvent(s.seq.Add(1), name, data))
+	s.outMu.Lock()
+	defer s.outMu.Unlock()
+	line, err := EncodeLine(NewEvent(s.seq.Add(1), name, data))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "egomcp ipc: encode frame: %v\n", err)
+		return
+	}
+	if _, err := s.out.Write(line); err != nil {
+		fmt.Fprintf(os.Stderr, "egomcp ipc: write: %v\n", err)
+		return
+	}
+	if err := s.out.Flush(); err != nil {
+		fmt.Fprintf(os.Stderr, "egomcp ipc: flush: %v\n", err)
+	}
 }
 
 func (s *Server) handleLine(ctx context.Context, line []byte) {

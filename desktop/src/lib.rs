@@ -11,6 +11,7 @@ pub mod instance;
 pub mod ipc;
 pub mod locate;
 pub mod model;
+pub mod notifications;
 pub mod sidecar;
 pub mod sidecar_slot;
 pub mod theme;

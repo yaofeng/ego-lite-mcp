@@ -398,13 +398,46 @@ fn four_workspaces_drive_real_go_sidecar() {
     run_spec(&sidecar, &mut model, ok_spec).expect("settings.update after error");
     assert_eq!(model.settings.current.as_ref().unwrap().retention_days, 50);
     assert!(model.settings.error.is_none());
-    eprintln!("PASS workspace.settings: get/update/risk/error display/rollback: {}", model.settings.risk().title);
+
+    // reverse_proxy requires an explicit persisted external HTTPS URL; the
+    // sidecar returns it as the client-facing url while local_url stays local.
+    model.settings.form.network_mode = "reverse_proxy".into();
+    model.settings.form.listen_host = "127.0.0.1".into();
+    model.settings.form.external_url = "https://mcp.example.test/mcp".into();
+    let reverse_spec = model.settings_update_request().expect("reverse_proxy spec");
+    run_spec(&sidecar, &mut model, reverse_spec).expect("settings.update reverse_proxy");
+    assert_eq!(model.settings.effective_url(), "https://mcp.example.test/mcp");
+    assert_eq!(model.current_url(), "https://mcp.example.test/mcp");
+    assert_eq!(model.settings.local_url, format!("http://127.0.0.1:{port}/mcp"));
+    assert_eq!(model.settings.current.as_ref().unwrap().external_url, "https://mcp.example.test/mcp");
+    // Missing external_url is rejected by the sidecar in reverse_proxy mode.
+    model.settings.form.external_url.clear();
+    let missing_url = model.settings_update_request().expect_err("missing external_url");
+    assert!(missing_url.contains("external_url_required"), "{missing_url}");
+    // Restore loopback for the remaining MCP checks.
+    model.settings.form.network_mode = "loopback".into();
+    model.settings.form.external_url.clear();
+    model.settings.form.allowed_hosts.clear();
+    model.settings.form.allowed_origins.clear();
+    let restore_spec = model.settings_update_request().expect("restore loopback spec");
+    run_spec(&sidecar, &mut model, restore_spec).expect("settings.update loopback");
+    assert_eq!(model.settings.effective_url(), format!("http://127.0.0.1:{port}/mcp"));
+    eprintln!("PASS workspace.settings: get/update/risk/error display/rollback/external_url: {}", model.settings.risk().title);
 
     // ---- workspace 4: 活动历史与会话 (MCP session + approvals + audit) -----
     model.workspace = Workspace::History;
     let created = mcp_tool(port, &token, "session_create", json!({})).expect("MCP session_create");
     let sid = created["session_id"].as_str().expect("session id").to_string();
-    let _ = drain_events(&ts, &mut model, &sidecar);
+    let created_events = drain_events(&ts, &mut model, &sidecar);
+    assert!(
+        created_events.iter().any(|name| name == "audit.updated"),
+        "MCP session_create must emit audit.updated: {created_events:?}"
+    );
+    assert!(
+        model.audit.page.items.iter().any(|r| r.tool == "session_create"),
+        "audit.updated background refresh must surface the new request: {:?}",
+        model.audit.page.items.iter().map(|r| &r.tool).collect::<Vec<_>>()
+    );
     assert!(
         model.sessions.sessions.iter().any(|s| s.id == sid && s.state == "active"),
         "MCP session_create must auto-sync desktop session list: {:?}",

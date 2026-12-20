@@ -91,18 +91,21 @@ pub(crate) fn render_dialog(
         footer_left = footer_left.child(faint("请关闭对话框并让 Agent 重新发起", theme));
     }
     let footer_right = if expired {
-        div().flex().flex_row().gap(px(8.0)).child(
+        div().flex().flex_row().gap(px(8.0)).child(view.record_control_flex_none(
+            "approval-close-expired",
             secondary_button("approval-close-expired", "关闭", theme)
                 .on_click(cx.listener(|view, _, _, cx| view.approval_close(cx))),
-        )
+        ))
     } else {
         div()
             .flex()
             .flex_row()
             .gap(px(8.0))
-            .child(
+            .child(view.record_control_flex_none(
+                "approval-reject",
                 div()
                     .id("approval-reject")
+                    .flex_none()
                     .px(px(18.0))
                     .py(px(9.0))
                     .bg(rgb(theme.dialog_reject_bg))
@@ -115,7 +118,7 @@ pub(crate) fn render_dialog(
                     .cursor_pointer()
                     .on_click(cx.listener(|view, _, _, cx| view.approval_decide(cx, false)))
                     .child("拒绝恢复"),
-            )
+            ))
             .child(
                 view.record_control(
                     "approval-approve",
@@ -192,9 +195,11 @@ pub(crate) fn render_dialog(
                                     theme,
                                 )),
                         )
-                        .child(
+                        .child(view.record_control_flex_none(
+                            "approval-cancel",
                             div()
                                 .id("approval-cancel")
+                                .flex_none()
                                 .w(px(28.0))
                                 .h(px(28.0))
                                 .rounded(px(8.0))
@@ -207,7 +212,7 @@ pub(crate) fn render_dialog(
                                 .cursor_pointer()
                                 .on_click(cx.listener(|view, _, _, cx| view.approval_close(cx)))
                                 .child("×"),
-                        ),
+                        )),
                 )
                 // Agent reason box
                 .child(
@@ -280,6 +285,7 @@ pub(crate) fn render_dialog(
         .id("approval-overlay")
         .absolute()
         .inset_0()
+        .occlude()
         .flex()
         .items_center()
         .justify_center()

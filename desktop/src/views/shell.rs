@@ -450,11 +450,22 @@ pub(crate) fn page_header(
         Workspace::History => {
             actions = actions.child(view.record_control_flex_none(
                 "sessions-refresh",
-                secondary_button("sessions-refresh", "刷新会话", theme)
-                    .on_click(cx.listener(|view, _, _, cx| view.sessions_refresh(cx))),
+                secondary_button("sessions-refresh", "刷新", theme)
+                    .on_click(cx.listener(|view, _, _, cx| view.history_refresh(cx))),
             ));
         }
     }
+    let unread = model.notifications.unread_count();
+    let bell_label = if unread > 0 {
+        format!("消息 {unread}")
+    } else {
+        "消息".to_string()
+    };
+    actions = actions.child(view.record_control_flex_none(
+        "notifications-bell",
+        secondary_button("notifications-bell", bell_label, theme)
+            .on_click(cx.listener(|view, _, _, cx| view.toggle_notifications_drawer(cx))),
+    ));
 
     let title_block = div()
         .flex()

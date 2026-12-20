@@ -155,6 +155,7 @@ EGOMCP_EGO_BROWSER_PATH="$PWD/bin/fakeego" \
 
 桌面端已按定稿方案 1 改版：208px 侧栏 + 66px 页头 + 概览/API Key 与接入端/监听与权限/活动历史与会话四工作区、会话详情子页、620px 居中授权模态框；支持“跟随系统 / 浅色 / 深色”三态并持久化到 `desktop-ui.json`（默认跟随系统）。语义主题令牌、对比度门槛、外观观察者、审批框事件处理（主题切换保留草稿/焦点/倒计时；远程关闭会话或撤销 Key 取消审批时自动关框并清除等待提示）与验收工具见 `docs/desktop-theme.md` 与 `docs/acceptance/desktop-theme.md`。
 
+
 ## 应用图标与品牌标识（2026-12-20）
 
 - **最终图标**：用户确认的方案 2「Remote Window / 远程之窗」调整版——全窗口蓝色浏览器卡片（顶部红绿灯/地址栏）、白色 Ego-Lite 官方三镜片路径、窗口内部右下角远程圆环。源文件：`design/app-icon.svg`（1024 透明留白，macOS）与 `design/app-icon-fullbleed.svg`（裁切 76..948，Windows/侧栏/托盘）。
@@ -164,3 +165,71 @@ EGOMCP_EGO_BROWSER_PATH="$PWD/bin/fakeego" \
 - **主界面左上角图标**：`desktop/src/views/shell.rs` 品牌位改为 `gpui::img(brand::sidebar_icon_image())` 32×32 全彩内嵌 PNG（`desktop/assets/app-icon-128.png`，2x 清晰），替换原渐变大写 `E`；不依赖 GPUI AssetSource，离屏验收驱动同样渲染。亮/暗主题下均显示同一图标。
 - **托盘图标**：`desktop/src/app.rs::build_tray_icon` 改为 `brand::tray_icon_rgba()` 解码 `desktop/assets/tray-icon-32.png` 后交给 `tray_icon::Icon::from_rgba`，替换原手绘蓝底白 `E` 圆标。
 - **验证**：`cargo test`（新增 `brand::tests` 校验内嵌 PNG 尺寸与 `.icns`/`.ico` 格式/来源）、`scripts/test-package-scripts.sh`（新增缺图标静态失败回归）、`cargo check --target x86_64-pc-windows-msvc`（真实 `llvm-rc` 编译图标资源）；资产清单与生成说明见 `packaging/icons/README.md`。真机 Dock/资源管理器/托盘视觉与新版侧栏截图仍按 Task 21 真机验收清单复核。
+
+## PPY-44 GUI 交互修复（通知中心 / 监听联动 / 实时历史 / 布局）
+
+对应需求 PPY-44，按已确认的需求方案与 UI/UX 设计实现：
+
+- **统一通知与消息中心**：用户操作反馈、复制 URL、Key 操作、监听失败、sidecar 生命周期与实时请求完成统一进入 `AppModel.notifications`（`desktop/src/notifications.rs`）。成功/信息 Toast 4s、警告/错误 8s，进行中任务为 sticky 直至完成/失败；顶部最多 3 条 Toast 且可逐条关闭；页头铃铛打开右侧消息中心抽屉，保留最近 100 条并永久保存到 `desktop-notifications.json`（与 `desktop-ui.json` 同目录，支持按级别过滤、全部标记已读、清空历史；损坏/缺失文件回退为空历史）。页面顶部不再渲染常驻全局横幅。
+- **监听模式与接入配置**：设置页合并为单一「监听模式与接入配置」面板。四种模式以卡片 + 约束摘要呈现；选中模式立即改写草稿中的监听 IP、`dev_allow_plaintext_remote`、`external_url`、`allowed_hosts`、`allowed_origins`，并展示字段新旧值摘要。面板提供本机服务地址/实际接入 URL、外部接入 URL 输入、Host/Origin 建议写入、前端预校验与配置链路预览（保存时 sidecar 仍做最终校验）。通配监听（`0.0.0.0` / `::`）未填外部接入 URL 或 `reverse_proxy` 未填 `external_url` 时显示「未设置可复制的外部接入 URL」，不再伪造 `127.0.0.1`。
+- **接入 URL 与监听模式联动**：sidecar 持久化 `settings.external_url`（`reverse_proxy` 更新必填 HTTPS，启动时兼容旧版缺失字段）；`settings.get` / `settings.update` / `system.status` 同时返回客户端接入 `url` 与 sidecar 本机绑定 `local_url`。
+- **最近活动与请求记录实时刷新**：`audit.updated` 在审计记录进入终态（HTTP 请求完成或本地 IPC 审计事件写入）时发出；桌面端收到事件后后台刷新已应用筛选的请求列表、统计与概览最近活动（不覆盖筛选草稿、选中行或最近用户反馈），并保留每 8 次状态轮询（约 12s）的低频兜底刷新。新增记录短暂高亮。概览最近活动展示时间、工具/方法、会话标题、Key 名、状态、耗时与错误摘要；请求记录行展示时间、工具、请求 ID、状态、耗时、Key、会话、远端地址、协议/传输与错误码，详情在列表行内展开。
+- **筛选工具栏合并与 500 条上限**：去掉「筛选与分页」标题、上一页/下一页与游标文案；工具名、Key ID、会话 ID、状态多选下拉、决策多选下拉、查询、清除与匹配总数合并为一个工具栏。桌面端单次查询最近 500 条，sidecar `audit.query` 上限同步提升到 500；后端游标分页保留兼容。
+- **活动历史固定视口布局**：活动历史页不再整页滚动，仅请求记录列表内部滚动（独立 ScrollHandle）；会话/审批使用紧凑行，不设独立滚动容器，全部会话与审批控件保持在窗口内可达。桌面端（窗口宽度 ≥ 760px）默认方案 B：请求记录在左、会话/审批在右；侧栏在宽屏为 300px，在 760–900px 窄桌面临时收窄至 210px 左右以保证左列请求记录可读。窄窗口（< 760px）自动折叠为方案 A：请求记录在上、会话/审批在下（最小高度 142px）。窗口最小宽度调整为 720px，使方案 A 折叠可实际触发；720×720 时请求记录列表保留可滚动空间且会话/审批全部可见。页头历史刷新按钮按已应用筛选刷新请求记录（不提交未查询的筛选草稿）、统计与会话/审批。
+
+
+## PPY-44 验收修复（D-01..D-04 / T-01..T-03）
+
+- **D-01**：会话/审批面板重排为宽度受约束的紧凑布局（`w_full + min_w(0) + truncate`，无独立滚动），修复右侧面板横向溢出裁剪；`audit-list` 通过非滚动 wrapper 记录真实 bounds。
+- **D-02**：历史页在 720–1000px 宽度下无横向裁剪：统计行改为 4 个可收缩卡片 + 独立状态分布行，工具栏/行内容自动换行，侧栏宽度在 760–900px 自适应收窄（≥桌面宽度恢复 300px）；<760px 方案 A 下 720×720 仍保证请求列表可滚动且会话/审批全部在窗口内。概览页同步支持窄窗折行/堆叠。
+- **D-03**：消息中心遮罩层增加 GPUI `.occlude()`，打开时阻止点击穿透到底层控件（Toast 仅在关闭按钮处阻断点击，避免遮挡下方操作按钮）。
+- **D-04**：配置链路预览空 URL 使用「待配置」占位（`SettingsForm::chain_preview_text()`），复制按钮空态文案不再拼入链路。
+- **T-01**：`acceptance` 驱动宽度下限由 800 调整为 600；`ui-theme-acceptance.py` 新增 PPY-44 功能用例（通知 TTL/持久化/抽屉阻断、模式联动/external_url、多选筛选/500、`audit.updated` 后台刷新）与 720/759/760/900/1000 响应式布局用例。
+- **T-02**：`audit-list`、审计下拉/查询/清除/选项、模式卡片、抽屉按钮/chips、toast 关闭、设置建议按钮/快捷地址/勾选框、审批按钮、会话选择等控件均记录 bounds。
+- **T-03**：Go 测试 `freeAddr` 改为 `0.0.0.0:0` 探测端口并对 wildcard 绑定做重试，降低并行测试端口竞争。
+
+## PPY-44 回归复测修复（R-01 / R-02 / N-01）
+
+- **R-01/R-03**：概览页在窗口宽度 <925px 时指标卡改为 2×2 布局；`≥925px` 保持单行 4 卡（900–924px 临界宽度也使用 2×2，避免第 4 张卡辅助文案被截断）。卡片内数值与辅助文案受 `min_w(0) + truncate` 约束，文案不再溢出卡片边框，720/760/800px 下全部卡片位于窗口内。`run_overview_responsive_layouts` 补充 720/720×720/760/800/899/900/924/925 × normal/stress 的验收断言（卡片、数值、辅助文案均在卡片/窗口内，窄窗 2×2、宽窗单行）。
+- **R-02**：活动历史请求记录行时间戳恢复自然宽度 + `whitespace_nowrap`（单行不折行）；工具名列宽自适应（1280 宽屏最大 220px、窄窗 160px，长工具名如 `resume_request` 在桌面端完整显示）。
+- **N-01**：审批模态框 `approval-reject`、`approval-cancel`（及 `approval-close-expired`）均注册 `control_bounds`，补充验收断言。
+
+## 概览「服务已就绪」卡片图标操作（2026-12-20）
+
+- 概览页 Hero 卡片的 4 个操作改为 26×26 小型纯图标按钮（`views::icon_button`），均带 GPUI `.tooltip(...)` 悬停提示与 `.role(Button).aria_label(...)` 无障碍标签：
+  - **复制**（`ov-copy-url`，图标 `❐`）：紧邻 MCP 接入地址右侧 inline 显示，tooltip/aria-label 为「复制接入地址」，点击/剪贴板/空 URL 告警逻辑不变。
+  - **刷新状态**（`ov-refresh`，`↻`，tooltip「刷新状态」）、**运行 Doctor 诊断**（`ov-doctor`，`✚`，tooltip「运行 Doctor 诊断」）、**暂停/恢复服务**（`ov-pause`，运行中 `‖`「暂停服务」，暂停后 `▶`「恢复服务」；sidecar 停止时显示 `ov-restart` `⟳`「重新启动服务」）作为紧凑操作组固定在卡片右上角。
+- 状态摘要、风险提示与 URL 显示逻辑保持不变；窄窗口下操作组不溢出且 4 个按钮均在窗口内可点击。
+- 验收：验收驱动 `theme.icon_hints` 暴露图标按钮的 tooltip/aria-label 元数据，`control_bounds` 记录 `overview-url` 及 4 个按钮；`scripts/ui-theme-acceptance.py` 新增 `run_overview_icon_actions`（1280/720/760/800 宽度，检查尺寸、位置 inline/右上角、点击行为与暂停/恢复提示切换）。
+
+## 消息中心抽屉与设置页布局优化（2026-12-20）
+
+- **消息中心抽屉**：
+  - 「全部标记已读」（`☑`）与「清空历史」（`⌫`）改为 26×26 小型纯图标按钮，与关闭按钮（`×`）一起位于抽屉标题栏右侧（关闭按钮最右），保留 tooltip / aria-label 与原有点击行为，移除原第二行操作栏。
+  - 状态筛选「全部（中性灰 `≡`）/ 成功（绿 `✓`）/ 信息（蓝 `ⓘ`）/ 警告（琥珀 `⚠`）/ 错误（红 `✕`）」在文字前显示对应颜色图标，选中态使用对应强调色；整行右对齐（`justify_end + flex_wrap`，换行时仍右对齐）。
+- **设置页「监听模式与接入配置」**：
+  - 4 个监听模式卡片统一固定高度（116px、统一内边距、说明最多 2 行 `line_clamp`），宽屏 `≥1100px` 4 列单行、`<1100px` 2×2 折行；同一行等高、底边对齐，选中边框不撑高卡片，文字不贴底/不溢出。
+  - 新增统一 `settings_field`（标签 + 8px 间距 + 全宽输入框，记录 `field-*` bounds）。监听地址 / 监听端口 / 快捷监听地址同一行按比例分配列宽（快捷 chips 两端对齐铺满列宽）；外部接入 URL 独占整行；`allowed_hosts` 与 `allowed_origins` 并排等宽（`≥900px`）并在窄窗（`<900px`）自动折为等宽整行；数据策略区同步使用统一字段间距并记录布局。
+  - 验收脚本新增 `run_settings_layout`（1280/1100/900/760/720 × normal/stress，含 720×720），断言模式卡片等高与 4×1/2×2、字段行对齐、外部 URL 整行、白名单等宽/折行、所有字段可滚动可达。
+
+## 活动历史筛选工具栏优化（2026-12-20）
+
+用户确认采用「桌面端方案 A + 窄窗口方案 B」的筛选工具栏布局：
+
+- **方案 A（窗口宽度 `≥1120px`，桌面默认单行紧凑筛选栏）**：
+  - 标签折叠为控件内前缀/占位符：`全部工具`、`输入 Key ID`、`输入会话 ID`，状态/决策下拉分别显示 `全部状态` / `全部决策`，有选择时显示 `状态 · N` / `决策 · N`（选中态使用强调色边框与浅底）。
+  - 五个筛选控件保持单行 32px 高度；筛选区与操作区使用 1px 竖分隔线分组，右侧固定「查询 / 清除 / 匹配数」；匹配数超过 500 显示 `500+ 条`，下方保留「最多 500 条」提示。
+  - 状态/决策多选下拉内提供逐项复选框及「全选 / 清空」，选项变化实时更新草稿。
+- **方案 B（窗口宽度 `<1120px`，摘要栏 + 悬浮筛选面板）**：
+  - 摘要栏固定保留「筛选」开关、已选条件摘要（无筛选显示「全部记录」；否则显示 `工具 · …`、`Key · …`、`会话 · …`、`状态 · N`、`决策 · N`，窄窗自动折行）、分隔线及「查询 / 清除 / 匹配数」。
+  - 点击「筛选」在工具栏下方以根级悬浮层（`.occlude()`）展开筛选面板，不会压缩固定视口的请求记录列表与会话/审批区；`≥760px` 为两列网格（工具/Key、会话/状态、决策），`<760px` 自动折为单列，字段带完整标签。
+  - 面板内状态/决策多选包含「全选 / 清空」与逐项复选框；查询或清除后自动收起面板，Esc/再次点击「筛选」关闭并同步收起下拉。
+- **统一行为**：查询应用当前筛选草稿并刷新列表/统计；实时事件只更新已应用筛选结果，不改写草稿；清除恢复全部默认值并立即刷新未筛选列表/统计。`acceptance.rs` 暴露 `audit.labels` 与 `audit_filter_panel_open` / 菜单状态，并在每帧重新收集 `control_bounds`（关闭后的面板/下拉不再残留旧 bounds）。
+- **验收**：`scripts/ui-theme-acceptance.py` 新增 `run_audit_filter_toolbar`（1280 方案 A 单行/分隔线/排序/500+ 上限；720×720 方案 B 摘要、悬浮面板不压缩列表、单列、全选/清空、查询摘要与清除刷新；新增 `1280x800-scheme-a-filter-toolbar.png`、`720x720-scheme-b-filter-panel.png`、`720x720-scheme-b-summary-active.png` 截图）并扩展 `run_responsive_layouts` 覆盖 720–1120px（含 1119/1120 临界宽度、760 两列/单列切换与 720×720 悬浮面板可达性）。
+
+## PPY-44 复测收尾修复（R-04 / R-05 / R-06 / R-07）
+
+- **R-04（Esc 关闭浮层）**：`AppView::handle_escape()` 在原有 Profile 弹窗/下拉之后覆盖筛选浮层：按 Esc 同步关闭方案 A 状态/决策多选下拉，以及方案 B 筛选面板与其内部已展开的下拉（关闭面板后不残留展开的下拉状态与旧 `control_bounds`）；再次点击筛选、查询、清除行为保持不变。`run_audit_filter_toolbar` 新增方案 A 下拉与方案 B 面板/面板+下拉的 Esc 断言。
+- **R-05（概览复制按钮 inline）**：`overview-url` 外层不再使用 `flex_1` 撑满整行，文本容器按内容宽度显示并在空间不足时截断；复制图标紧邻 URL 文本后（间距 6px），长 URL 压力夹具下同样截断并保持按钮在窗口内可达。`run_overview_icon_actions` 将间距断言收紧至 `<=8.5px` 并新增 `1280x800-copy-inline.png` 截图与压力夹具（1280/720）断言。
+- **R-06（白名单 900px 断点）**：设置页 `allowed_hosts` / `allowed_origins` 改为严格按窗口宽度断点：`≥900px` 并排等宽（`flex_1`），`<900px` 折为等宽整行（`flex_col` 全宽）。`run_settings_layout` 新增 899/820px 用例与 `whitelist_wrap_threshold_900` 断言。
+- **R-07（设置页说明文字换行）**：顶部「监听模式与接入配置」说明文字改为 `flex_1 + min_w(0) + w_full` 约束宽度，720px 下在卡片内折为两行，不再溢出右边框；验收驱动记录 `settings-config-panel` / `settings-config-description` bounds，`run_settings_layout` 新增 `config_description_inside_panel`、窄窗换行断言与 `720x800-settings-config-wrapped.png` 截图。
