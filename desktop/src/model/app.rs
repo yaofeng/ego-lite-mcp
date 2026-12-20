@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::ipc::Event;
+use crate::notifications::{NotificationCenter, NotificationLevel};
 use crate::sidecar::{SidecarError, SidecarState};
 
 use super::audit::{AuditRecord, AuditStats, AuditState, PageApplyMode};
@@ -482,6 +483,9 @@ pub struct AppModel {
     pub audit: AuditState,
     pub sessions: SessionsState,
     pub connection_url: String,
+    /// Unified notification history (toasts + message center, persisted by the
+    /// desktop shell).
+    pub notifications: NotificationCenter,
     pub clipboard_notice: Option<String>,
     pub last_action: Option<String>,
     /// Whether `last_action` is an error banner rather than explicit success
@@ -537,6 +541,7 @@ impl AppModel {
             audit: AuditState::new(),
             sessions: SessionsState::new(),
             connection_url: String::new(),
+            notifications: NotificationCenter::new(),
             clipboard_notice: None,
             last_action: None,
             last_action_is_error: false,
@@ -562,6 +567,60 @@ impl AppModel {
                 .map(|d| d.as_secs() as i64)
                 .unwrap_or(0)
         })
+    }
+
+    /// Current Unix time in milliseconds (fixture clock override when set).
+    pub fn now_unix_ms(&self) -> i64 {
+        self.clock_unix_override
+            .map(|secs| secs.saturating_mul(1000))
+            .unwrap_or_else(unix_now_ms)
+    }
+
+    /// Push one notification into the unified queue.
+    pub fn notify(&mut self, level: NotificationLevel, source: &str, body: impl Into<String>) {
+        let now_ms = self.now_unix_ms();
+        self.notifications.push(level, source, &body.into(), now_ms);
+    }
+
+    fn workspace_source(workspace: Workspace) -> &'static str {
+        match workspace {
+            Workspace::Overview => "概览",
+            Workspace::Keys => "API Key",
+            Workspace::Settings => "监听与权限",
+            Workspace::History => "活动历史",
+        }
+    }
+
+    fn kind_source(kind: &RequestKind) -> &'static str {
+        match kind {
+            RequestKind::Status
+            | RequestKind::Doctor
+            | RequestKind::Pause
+            | RequestKind::OverviewTodayStats
+            | RequestKind::OverviewYesterdayStats
+            | RequestKind::OverviewRecent => "概览",
+            RequestKind::KeysList
+            | RequestKind::ProfilesList
+            | RequestKind::KeyCreate
+            | RequestKind::KeyRotate { .. }
+            | RequestKind::KeySetDisabled { .. }
+            | RequestKind::KeyUpdate
+            | RequestKind::KeyRevoke { .. } => "API Key",
+            RequestKind::SettingsGet | RequestKind::SettingsUpdate => "监听与权限",
+            RequestKind::AuditQuery
+            | RequestKind::AuditNextPage
+            | RequestKind::AuditPrevPage
+            | RequestKind::AuditStats
+            | RequestKind::Screenshot { .. } => "活动历史",
+            RequestKind::SessionsList
+            | RequestKind::ApprovalsList
+            | RequestKind::SessionDetail { .. }
+            | RequestKind::SessionAudit { .. }
+            | RequestKind::ApprovalDecide { .. }
+            | RequestKind::SessionCancel { .. }
+            | RequestKind::SessionClose { .. }
+            | RequestKind::SessionRecover { .. } => "会话与审批",
+        }
     }
 
     /// Local UTC offset in seconds (fixture override when set).
@@ -594,20 +653,60 @@ impl AppModel {
     pub fn copy_connection_url(&mut self) -> Option<String> {
         let url = self.current_url();
         if url.is_empty() {
+            let msg = "未设置可复制的接入 URL，请先在“监听与权限”中配置监听模式与外部接入 URL。";
+            self.clipboard_notice = Some(msg.to_string());
+            self.notify(NotificationLevel::Warning, "剪贴板", msg);
             return None;
         }
-        self.clipboard_notice = Some(format!("已复制接入 URL：{url}"));
+        let msg = format!("已复制接入 URL：{url}");
+        self.clipboard_notice = Some(msg.clone());
+        self.notifications
+            .push(NotificationLevel::Info, "剪贴板", &msg, self.now_unix_ms());
         Some(url)
     }
 
     pub fn note_clipboard(&mut self, message: impl Into<String>) {
-        self.clipboard_notice = Some(message.into());
+        let message = message.into();
+        self.clipboard_notice = Some(message.clone());
+        self.notifications
+            .push(NotificationLevel::Info, "剪贴板", &message, self.now_unix_ms());
     }
 
     pub fn push_event(&mut self, event: &Event) -> bool {
         let accepted = self.events.push(event);
         if accepted {
             self.sessions.observe_event(event);
+            if event.event == "audit.updated" {
+                let data = event.data.as_ref();
+                let field = |key: &str| {
+                    data.and_then(|d| d.get(key))
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                };
+                let tool = field("tool");
+                let method = field("mcp_method");
+                let status = field("result_status");
+                let label = if !tool.is_empty() {
+                    tool
+                } else if !method.is_empty() {
+                    method
+                } else {
+                    "请求"
+                };
+                let level = match status {
+                    "success" => NotificationLevel::Success,
+                    "error" | "denied" | "timeout" | "interrupted_unknown" => {
+                        NotificationLevel::Error
+                    }
+                    _ => NotificationLevel::Info,
+                };
+                let body = if status.is_empty() {
+                    format!("{label} 已完成")
+                } else {
+                    format!("{label} · {status}")
+                };
+                self.notify(level, "实时请求", body);
+            }
         }
         accepted
     }
@@ -622,6 +721,13 @@ impl AppModel {
         self.sidecar_running = false;
         self.initial_loaded = false;
         self.status_poll_count = 0;
+        let now_ms = self.now_unix_ms();
+        self.notifications.push_sticky(
+            NotificationLevel::Info,
+            "服务",
+            "sidecar 正在重新启动…",
+            now_ms,
+        );
     }
 
     pub fn note_sidecar_restart_submitted(&mut self) {
@@ -636,6 +742,7 @@ impl AppModel {
         self.last_error = Some(self.status_line.clone());
         self.last_action = Some(self.status_line.clone());
         self.last_action_is_error = true;
+        self.notify(NotificationLevel::Error, "服务", self.status_line.clone());
     }
 
     /// Called by the status polling loop. Returns true the first time the
@@ -650,6 +757,7 @@ impl AppModel {
             SidecarState::Running => {
                 self.sidecar_running = true;
                 self.sidecar_line = "sidecar: 运行中".into();
+                self.notifications.resolve_sticky("服务");
                 match result {
                     Ok(value) => {
                         if let Err(err) = self.apply_status_value_quiet(&value) {
@@ -667,11 +775,19 @@ impl AppModel {
                 }
             }
             SidecarState::Stopped { reason } => {
+                let already_stopped = self.sidecar_line.contains("已停止");
                 self.sidecar_running = false;
                 self.initial_loaded = false;
                 self.sidecar_line = format!("sidecar: 已停止（{reason}）");
                 self.status_line =
                     "sidecar 已退出；可点击“重新启动服务”或退出并重新启动应用。".into();
+                if !already_stopped {
+                    self.notify(
+                        NotificationLevel::Error,
+                        "服务",
+                        format!("sidecar 已停止（{reason}）"),
+                    );
+                }
             }
         }
         false
@@ -686,7 +802,7 @@ impl AppModel {
         self.overview.last_result = last_result;
         self.overview.error = error;
         self.status_line = self.overview.summary_line.clone();
-        if !status.url.is_empty() && self.settings.url.is_empty() {
+        if self.settings.url.is_empty() {
             self.connection_url = status.url.clone();
         }
         Ok(())
@@ -1284,6 +1400,11 @@ impl AppModel {
         self.last_action = Some(format!("操作失败：{message}"));
         self.last_action_is_error = true;
         self.last_error = Some(message.clone());
+        self.notify(
+            NotificationLevel::Error,
+            Self::workspace_source(workspace),
+            format!("操作失败：{message}"),
+        );
         match workspace {
             Workspace::Overview => self.overview.set_error(message),
             Workspace::Keys => self.keys.set_error(message),
@@ -1301,6 +1422,11 @@ impl AppModel {
         self.last_error = Some(message.clone());
         self.last_action = Some(format!("操作失败：{message}"));
         self.last_action_is_error = true;
+        self.notify(
+            NotificationLevel::Error,
+            Self::kind_source(kind),
+            format!("操作失败：{message}"),
+        );
         match kind {
             RequestKind::Status
             | RequestKind::Doctor
@@ -1334,12 +1460,13 @@ impl AppModel {
         }
     }
 
-    fn succeed(&mut self, message: impl Into<String>) {
+    fn succeed(&mut self, kind: &RequestKind, message: impl Into<String>) {
         let message = message.into();
         self.last_error = None;
         self.last_action = Some(message.clone());
         self.last_action_is_error = false;
-        self.last_non_error_action = Some(message);
+        self.last_non_error_action = Some(message.clone());
+        self.notify(NotificationLevel::Success, Self::kind_source(kind), message);
     }
 
     /// A silent/state-only success (e.g. SessionDetail/SessionAudit) resolves
@@ -1363,6 +1490,8 @@ impl AppModel {
                 self.overview.last_result = Some(msg.clone());
                 if !status.url.is_empty() {
                     self.connection_url = status.url.clone();
+                } else if self.settings.url.is_empty() {
+                    self.connection_url.clear();
                 }
                 Ok(Some(msg))
             }
@@ -1377,6 +1506,8 @@ impl AppModel {
                 self.overview.status = Some(status.clone());
                 if !status.url.is_empty() {
                     self.connection_url = status.url.clone();
+                } else if self.settings.url.is_empty() {
+                    self.connection_url.clear();
                 }
                 let msg = if status.paused {
                     "服务已全局暂停：新调用将被拒绝，在途调用已取消"
@@ -1796,10 +1927,10 @@ impl AppModel {
                             if msg.is_empty() {
                                 // failure already recorded
                             } else {
-                                self.succeed(msg);
+                                self.succeed(&kind, msg);
                             }
                         } else {
-                            self.succeed("操作已完成");
+                            self.succeed(&kind, "操作已完成");
                         }
                         if seq > 0 {
                             self.last_feedback_seq = seq;
@@ -1812,7 +1943,7 @@ impl AppModel {
                         Ok(message) => {
                             if feedback_allowed {
                                 if let Some(msg) = message {
-                                    self.succeed(msg);
+                                    self.succeed(&kind, msg);
                                 } else {
                                     self.clear_failure_feedback_after_success();
                                 }
@@ -2571,6 +2702,97 @@ mod tests {
         assert_eq!(copied, long_url);
         assert!(model.clipboard_notice.as_deref().unwrap_or("").contains(long_url));
         assert!(model.clipboard_notice.as_deref().unwrap_or("").len() > long_url.len());
+    }
+
+    #[test]
+    fn test_notifications_for_user_feedback_and_realtime_audit() {
+        use crate::notifications::NotificationLevel;
+        let mut model = AppModel::default();
+        // Empty model: copying when no URL is configured warns instead of copying.
+        assert_eq!(model.copy_connection_url(), None);
+        assert_eq!(model.notifications.items.len(), 1);
+        assert_eq!(model.notifications.items[0].level, NotificationLevel::Warning);
+        assert!(model.notifications.items[0].body.contains("未设置"));
+
+        // User operation success raises one notification; background refresh does not.
+        let status = model.issue_request(AppModel::status_request());
+        model.apply_response(
+            &status,
+            Ok(json!({"version": "0.1.0", "pid": 1, "url": "http://127.0.0.1:38471/mcp"})),
+        );
+        let before = model.notifications.items.len();
+        assert_eq!(model.notifications.items[0].level, NotificationLevel::Success);
+        assert_eq!(model.notifications.items[0].source, "概览");
+        assert!(model.notifications.items[0].body.contains("已刷新状态"));
+        let bg = model.issue_request(AppModel::overview_recent_request().background());
+        model.apply_response(&bg, Ok(json!({"items": []})));
+        assert_eq!(model.notifications.items.len(), before, "background refresh stays silent");
+
+        // User failure raises an error notification with the workspace source.
+        let failing = model.issue_request(model.settings_update_request().unwrap());
+        model.apply_response(
+            &failing,
+            Err(SidecarError::Remote(crate::ipc::IpcError {
+                code: "listen_failed".into(),
+                message: "address already in use".into(),
+            })),
+        );
+        assert_eq!(model.notifications.items[0].level, NotificationLevel::Error);
+        assert_eq!(model.notifications.items[0].source, "监听与权限");
+        assert!(model.notifications.items[0].body.contains("listen_failed"));
+
+        // Local validation failures also use the same queue.
+        model.record_local_failure(Workspace::Settings, "invalid_listen_port: bad port");
+        assert_eq!(model.notifications.items[0].level, NotificationLevel::Error);
+        assert_eq!(model.notifications.items[0].source, "监听与权限");
+        assert!(model.notifications.items[0].body.contains("invalid_listen_port"));
+
+        // Realtime audit completion events notify once and duplicate seq is dropped.
+        let ev = Event {
+            v: IPC_VERSION,
+            event: "audit.updated".into(),
+            seq: 1,
+            data: Some(json!({"id": "req_1", "tool": "browser.open", "result_status": "success"})),
+        };
+        let count = model.notifications.items.len();
+        assert!(model.push_event(&ev));
+        assert_eq!(model.notifications.items.len(), count + 1);
+        assert_eq!(model.notifications.items[0].source, "实时请求");
+        assert_eq!(model.notifications.items[0].level, NotificationLevel::Success);
+        assert!(model.notifications.items[0].body.contains("browser.open"));
+        assert!(!model.push_event(&ev), "duplicate event ignored");
+        assert_eq!(model.notifications.items.len(), count + 1);
+        let err_ev = Event {
+            v: IPC_VERSION,
+            event: "audit.updated".into(),
+            seq: 2,
+            data: Some(json!({"id": "req_2", "mcp_method": "tools/call", "result_status": "error"})),
+        };
+        assert!(model.push_event(&err_ev));
+        assert_eq!(model.notifications.items[0].level, NotificationLevel::Error);
+        assert!(model.notifications.items[0].body.contains("tools/call"));
+
+        // Copy URL success notification.
+        model.settings.url = "https://mcp.example.test/mcp".into();
+        let copied = model.copy_connection_url().expect("copy url");
+        assert_eq!(copied, "https://mcp.example.test/mcp");
+        assert_eq!(model.notifications.items[0].level, NotificationLevel::Info);
+        assert_eq!(model.notifications.items[0].source, "剪贴板");
+        assert!(model.notifications.items[0].body.contains("https://mcp.example.test/mcp"));
+
+        // Sidecar restart sticky resolves once the sidecar is running again.
+        model.note_sidecar_restarting();
+        assert!(model.notifications.items[0].sticky);
+        assert_eq!(model.notifications.items[0].source, "服务");
+        assert!(model.apply_status_poll(SidecarState::Running, Ok(json!({"version": "0.1.0"}))));
+        assert!(!model.notifications.items[0].sticky || model.notifications.items[0].dismissed);
+        let sticky_left = model
+            .notifications
+            .items
+            .iter()
+            .filter(|n| n.sticky && n.source == "服务" && !n.dismissed)
+            .count();
+        assert_eq!(sticky_left, 0);
     }
 
 }
