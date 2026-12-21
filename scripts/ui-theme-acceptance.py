@@ -2032,6 +2032,137 @@ class Runner:
         finally:
             d3.quit()
 
+    def run_ime_text_input(self, fixture):
+        """IME composition, caret movement/click positioning and selection editing."""
+        d, _ = self.start_fixture(fixture, "settings", "ime-input")
+        try:
+            def ti():
+                return (d.state().get("theme") or {}).get("text_input") or {}
+
+            def ime(op):
+                return d.cmd("ime " + op).get("text_input") or {}
+
+            s = ti()
+            self.check("ime.settings_initial", s.get("field") == "settings-port"
+                       and s.get("value") == "38999" and s.get("cursor_offset") == 5, s)
+            d.cmd("key left")
+            d.cmd("key left")
+            s = ti()
+            self.check("ime.settings_arrow_moves_caret", s.get("value") == "38999"
+                       and s.get("selected_range") == [3, 3], s)
+            s = ime("mark zhong")
+            self.check("ime.settings_mark_in_middle", s.get("value") == "389zhong99"
+                       and s.get("marked_utf16") == [3, 8], s)
+            s = ime("commit 中")
+            self.check("ime.settings_commit_in_middle", s.get("value") == "389中99"
+                       and s.get("marked_range") is None and s.get("selected_utf16") == [4, 4], s)
+            g = s.get("geometry") or {}
+            self.check("ime.settings_geometry_matches", g.get("line_matches") is True, g)
+            d.cmd("key cmd-a")
+            d.cmd("type XY")
+            s = ti()
+            self.check("ime.settings_type_replaces_selection_once",
+                       s.get("value") == "XY" and s.get("selected_range") == [2, 2], s)
+            g = s.get("geometry") or {}
+            d.cmd("click %.1f %.1f" % (g.get("left", 0) + 1.0,
+                                        (g.get("top", 0) + g.get("bottom", 0)) / 2.0))
+            s = ti()
+            self.check("ime.settings_click_sets_caret", s.get("cursor_offset") == 0, s)
+            d.cmd("type a")
+            s = ti()
+            self.check("ime.settings_type_after_click_no_duplicate", s.get("value") == "aXY", s)
+            d.cmd("key left")
+            d.cmd("key shift-right")
+            s = ti()
+            self.check("ime.settings_shift_right_selects",
+                       s.get("selected_range") == [0, 1] and s.get("reversed") is False, s)
+            s = ime("mark ni")
+            self.check("ime.settings_mark_replaces_selection",
+                       s.get("value") == "niXY" and s.get("marked_utf16") == [0, 2], s)
+            s = ime("commit 你")
+            self.check("ime.settings_commit_replaces_selection",
+                       s.get("value") == "你XY" and s.get("marked_range") is None, s)
+        finally:
+            d.quit()
+
+        d, _ = self.start_fixture(fixture, "history", "ime-history")
+        try:
+            def ti():
+                return (d.state().get("theme") or {}).get("text_input") or {}
+
+            def ime(op):
+                return d.cmd("ime " + op).get("text_input") or {}
+
+            d.cmd("focus audit-key-id")
+            s = ime("mark ceshi")
+            self.check("ime.history_mark_empty_field",
+                       s.get("field") == "audit-key-id" and s.get("value") == "ceshi"
+                       and s.get("marked_utf16") == [0, 5], s)
+            s = ime("commit 测试")
+            self.check("ime.history_commit_empty_field",
+                       s.get("value") == "测试" and s.get("marked_range") is None, s)
+            d.cmd("focus audit-tool")
+            for _ in range(4):
+                d.cmd("key left")
+            s = ti()
+            self.check("ime.history_arrow_moves_caret", s.get("cursor_offset") == 4, s)
+            s = ime("mark shu")
+            self.check("ime.history_mark_in_middle",
+                       s.get("value") == "navishugate" and s.get("marked_utf16") == [4, 7], s)
+            s = ime("commit 树")
+            self.check("ime.history_commit_in_middle", s.get("value") == "navi树gate", s)
+        finally:
+            d.quit()
+
+        d, _ = self.start_fixture(fixture, "keys", "ime-keys")
+        try:
+            def ti():
+                return (d.state().get("theme") or {}).get("text_input") or {}
+
+            def ime(op):
+                return d.cmd("ime " + op).get("text_input") or {}
+
+            d.cmd("focus key-name")
+            for _ in range(6):
+                d.cmd("key left")
+            s = ti()
+            self.check("ime.keys_arrow_moves_caret",
+                       s.get("field") == "key-name" and s.get("cursor_offset") == 7, s)
+            s = ime("mark ce")
+            self.check("ime.keys_mark_in_middle",
+                       s.get("value") == "stagingce-agent" and s.get("marked_utf16") == [7, 9], s)
+            s = ime("commit 测")
+            self.check("ime.keys_commit_in_middle",
+                       s.get("value") == "staging测-agent" and s.get("marked_range") is None, s)
+            d.cmd("focus key-profile")
+            s = ime("mark ying")
+            self.check("ime.keys_profile_mark_during_dropdown",
+                       s.get("value") == "工作ying" and s.get("marked_utf16") == [2, 6], s)
+            s = ime("commit 英")
+            self.check("ime.keys_profile_commit", s.get("value") == "工作英", s)
+            d.cmd("key escape")
+            s = ti()
+            self.check("ime.keys_profile_escape_keeps_text", s.get("value") == "工作英", s)
+        finally:
+            d.quit()
+
+        d, _ = self.start_fixture(fixture, "overview", "ime-frp")
+        try:
+            d.nav("tunnel")
+            d.cmd("frp-tab config")
+            d.cmd("focus frp-listen-host")
+            d.cmd("key left")
+            d.cmd("key left")
+            s = d.cmd("ime mark dian").get("text_input") or {}
+            self.check("ime.frp_config_mark_in_middle",
+                       s.get("field") == "frp-listen-host"
+                       and s.get("value") == "127.0.0dian.1", s)
+            s = d.cmd("ime commit 点").get("text_input") or {}
+            self.check("ime.frp_config_commit_in_middle",
+                       s.get("value") == "127.0.0点.1", s)
+        finally:
+            d.quit()
+
     def run_runtime_phase(self):
         if not self.args.egomcp or not self.args.ego_browser:
             self.skip("runtime.real_sidecar_theme_switch", "pass --egomcp and --ego-browser to enable")
@@ -4401,6 +4532,7 @@ def main():
                 runner.run_remote_cancel_events(fixture)
             if not args.skip_persistence:
                 runner.run_persistence(fixture)
+            runner.run_ime_text_input(fixture)
             if not args.skip_stress:
                 stress = Path(args.stress_fixture).resolve()
                 if stress.is_file():

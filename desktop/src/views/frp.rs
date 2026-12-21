@@ -9,9 +9,9 @@ use gpui::{
 use super::{
     approval_primary_button, badge, button, card_bg, checkbox_row, danger_button, error_box, faint,
     muted, named_id, overlay, secondary_button, selectable_chip, status_pill, subheading,
-    text_field,
+    text_field, text_input_overlay,
 };
-use crate::app::AppView;
+use crate::app::{AppView, FieldRef};
 use crate::model::{
     AppModel, FRP_MAX_LABEL_LEN, FrpAddressField, FrpConfirm, FrpTabs, StatusTone, TextFieldId,
     client_state_label, client_state_tone, format_unix_hms, proxy_protocol_label,
@@ -108,7 +108,7 @@ fn address_input(
     let display: SharedString = if empty {
         placeholder.to_string().into()
     } else {
-        value.into()
+        value.clone().into()
     };
     let text_color = if empty {
         rgb(theme.text_muted)
@@ -125,6 +125,7 @@ fn address_input(
         rgb(theme.border_strong)
     };
     let focus = view.frp_address_focus(field);
+    let field_ref = FieldRef::FrpAddress { index, field };
     div()
         .id(ElementId::Name(SharedString::from(format!(
             "frp-address-{}-{index}",
@@ -133,8 +134,15 @@ fn address_input(
         .track_focus(&focus)
         .on_mouse_down(
             MouseButton::Left,
-            cx.listener(move |view, _: &gpui::MouseDownEvent, window, cx| {
-                view.focus_frp_address(index, field, window, cx);
+            cx.listener(move |view, event: &gpui::MouseDownEvent, window, cx| {
+                view.focus_frp_address_at(
+                    index,
+                    field,
+                    event.position,
+                    event.modifiers.shift,
+                    window,
+                    cx,
+                );
             }),
         )
         .on_key_down(cx.listener(move |view, event: &gpui::KeyDownEvent, window, cx| {
@@ -150,7 +158,19 @@ fn address_input(
         .border_color(border)
         .rounded(px(8.0))
         .cursor_text()
-        .child(display)
+        .child(
+            div()
+                .relative()
+                .child(display)
+                .child(text_input_overlay(
+                    view,
+                    cx,
+                    field_ref,
+                    theme,
+                    placeholder,
+                    &value,
+                )),
+        )
 }
 
 fn address_field(

@@ -9,8 +9,11 @@ use gpui::{
     img, prelude::*, px, rgb,
 };
 
-use super::{card_bg, error_box, faint, info_box, muted, named_id, secondary_button, status_pill, subheading};
-use crate::app::AppView;
+use super::{
+    card_bg, error_box, faint, info_box, muted, named_id, secondary_button, status_pill,
+    subheading, text_input_overlay,
+};
+use crate::app::{AppView, FieldRef};
 use crate::model::audit::{
     AUDIT_DECISION_VALUES, AUDIT_STATUS_VALUES, AuditFilterForm, audit_match_count_label,
     audit_status_label,
@@ -54,13 +57,14 @@ fn compact_filter_text_field(
     let display: gpui::SharedString = if empty {
         placeholder.to_string().into()
     } else {
-        value.into()
+        value.clone().into()
     };
     let text_color = if empty {
         rgb(theme.text_muted)
     } else {
         rgb(theme.text)
     };
+    let field_ref = FieldRef::Text(id);
     div()
         .id(gpui::ElementId::Name(gpui::SharedString::from(format!(
             "field-{}",
@@ -69,8 +73,8 @@ fn compact_filter_text_field(
         .track_focus(&focus)
         .on_mouse_down(
             MouseButton::Left,
-            cx.listener(move |view, _: &gpui::MouseDownEvent, window, cx| {
-                view.focus_field(id, window, cx);
+            cx.listener(move |view, event: &gpui::MouseDownEvent, window, cx| {
+                view.focus_field_at(id, event.position, event.modifiers.shift, window, cx);
             }),
         )
         .on_key_down(cx.listener(move |view, event: &KeyDownEvent, window, cx| {
@@ -93,7 +97,17 @@ fn compact_filter_text_field(
         })
         .rounded(px(7.0))
         .cursor_text()
-        .child(div().min_w(px(0.0)).flex_1().truncate().child(display))
+        .child(
+            div()
+                .min_w(px(0.0))
+                .flex_1()
+                .relative()
+                .truncate()
+                .child(display)
+                .child(text_input_overlay(
+                    view, cx, field_ref, theme, placeholder, &value,
+                )),
+        )
 }
 
 fn filter_dropdown_control(
