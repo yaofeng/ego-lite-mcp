@@ -18,6 +18,27 @@ use crate::model::{
 };
 use crate::theme::Theme;
 
+const FRP_METRIC_MIN_WIDTH: f32 = 130.0;
+const FRP_METRIC_GAP: f32 = 8.0;
+
+/// Pick the metric column count for the available hero inner width and return
+/// an equal per-card width. The width is floored to GPUI's 0.5px layout grid
+/// so three equal columns never round up past the available width and trigger
+/// an unexpected `flex_wrap` row.
+fn metric_layout(hero_inner_width: f32) -> (usize, f32) {
+    let columns = if hero_inner_width >= 3.0 * FRP_METRIC_MIN_WIDTH + 2.0 * FRP_METRIC_GAP {
+        3
+    } else if hero_inner_width >= 2.0 * FRP_METRIC_MIN_WIDTH + FRP_METRIC_GAP {
+        2
+    } else {
+        1
+    };
+    let gaps = FRP_METRIC_GAP * (columns as f32 - 1.0);
+    let available = (hero_inner_width - gaps).max(0.0);
+    let width = (available / columns as f32 * 2.0).floor() / 2.0;
+    (columns, width)
+}
+
 fn warning_box(message: &str, theme: &Theme) -> Div {
     div()
         .p(px(10.0))
@@ -346,19 +367,13 @@ fn hero(
     // Three metrics share one width per row; when the card is too narrow
     // they wrap to 2 or 1 columns without the wrapped item stretching wider.
     let hero_inner_width = (window_width - 208.0 - 44.0 - 34.0).max(0.0);
-    let metric_width = if hero_inner_width >= 3.0 * 130.0 + 16.0 {
-        (hero_inner_width - 16.0) / 3.0
-    } else if hero_inner_width >= 2.0 * 130.0 + 8.0 {
-        (hero_inner_width - 8.0) / 2.0
-    } else {
-        hero_inner_width
-    };
+    let (_, metric_width) = metric_layout(hero_inner_width);
     hero = hero.child(
         div()
             .flex()
             .flex_row()
             .flex_wrap()
-            .gap(px(8.0))
+            .gap(px(FRP_METRIC_GAP))
             .child(metric_card(
                 view,
                 "online-clients",
@@ -1501,7 +1516,11 @@ pub(crate) fn render(
             .flex()
             .flex_col()
             .gap(px(14.0))
-            .child(services_tab(view, model, theme, cx))
+            .child(view.record_control_in_wrapper(
+                "frp-services-card",
+                div().w_full().min_w(px(0.0)).flex().flex_col(),
+                services_tab(view, model, theme, cx),
+            ))
             .child(events_card(model, theme)),
         FrpTabs::Clients => div()
             .flex()
@@ -1618,4 +1637,37 @@ pub(crate) fn render_confirm_dialog(
             dialog,
         ))
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn metric_layout_keeps_three_equal_columns_within_width() {
+        for window_width in [
+            700.0_f32, 720.0, 750.0, 780.0, 810.0, 840.0, 870.0, 900.0, 930.0, 1280.0,
+        ] {
+            let inner = window_width - 208.0 - 44.0 - 34.0;
+            let (columns, width) = metric_layout(inner);
+            assert_eq!(columns, 3, "window {window_width}");
+            assert_eq!(width, (width * 2.0).floor() / 2.0);
+            assert!(
+                3.0 * width + 2.0 * FRP_METRIC_GAP <= inner + 0.001,
+                "window {window_width}: width {width} overflows inner {inner}"
+            );
+        }
+        assert_eq!(metric_layout(434.0), (3, 139.0));
+        assert_eq!(metric_layout(614.0), (3, 199.0));
+    }
+
+    #[test]
+    fn metric_layout_wraps_when_width_is_insufficient() {
+        assert_eq!(metric_layout(406.0), (3, 130.0));
+        assert_eq!(metric_layout(405.0).0, 2);
+        assert_eq!(metric_layout(334.0), (2, 163.0));
+        assert_eq!(metric_layout(268.0), (2, 130.0));
+        assert_eq!(metric_layout(267.0).0, 1);
+        assert_eq!(metric_layout(213.0), (1, 213.0));
+    }
 }

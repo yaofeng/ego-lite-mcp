@@ -13,6 +13,12 @@ Then run:
       --driver desktop/target/debug/acceptance \
       --fixture desktop/testdata/ui_fixture_frp_history.json \
       --out build/ppy52-tunnel-acceptance
+
+To compare panel/tab/table geometry against the pre-change baseline b59b893:
+
+    python3 scripts/ppy52-tunnel-ui-acceptance.py \
+      --baseline-driver <path-to-b59b893-acceptance> \
+      --out build/ppy52-tunnel-ui-acceptance
 """
 import argparse
 import copy
@@ -46,6 +52,7 @@ class Suite:
         self.logs.mkdir(parents=True, exist_ok=True)
         self.tmp_dirs = []
         self.checks = []
+        self.measurements = {}
         self.fx = json.loads(self.fixture.read_text(encoding="utf-8"))
         self.frp_fixture = self.fx["frp"]
 
@@ -60,7 +67,7 @@ class Suite:
         )
         return ok
 
-    def start(self, tag, width=1280, height=800, screen="overview"):
+    def start(self, tag, width=1280, height=800, screen="overview", driver=None):
         tmp = tempfile.mkdtemp(prefix="ppy52-" + tag + "-")
         self.tmp_dirs.append(tmp)
         data = os.path.join(tmp, "data")
@@ -71,7 +78,7 @@ class Suite:
             "EGOMCP_DESKTOP_LOCK": os.path.join(tmp, "desktop.lock"),
         }
         return uite.Driver(
-            self.driver,
+            driver or self.driver,
             fixture=str(self.fixture),
             screen=screen,
             env_extra=env,
@@ -91,6 +98,75 @@ class Suite:
         cb = d.layout()["control_bounds"]
         b = self.rect(cb, key)
         d.click((b["x0"] + b["x1"]) / 2, (b["y0"] + b["y1"]) / 2)
+
+    def measure_tunnel_layout(self, driver, width, height, tag, shot_name=None):
+        """Measure status panel, tab bar, and services card geometry from the
+        standard Tunnel layout: content gap 14px, body padding 22px top, card
+        border 1px + padding 16px, and the tab wrapper height."""
+        d = self.start(tag, width=width, height=height, driver=driver)
+        try:
+            d.theme("light")
+            d.nav("tunnel")
+            layout = d.layout()
+            cb = layout["control_bounds"]
+            scroll = layout["scroll"]
+            keys = (
+                "frp-metric-online-clients",
+                "frp-metric-registered-proxies",
+                "frp-metric-offline-proxies",
+            )
+            metrics = [self.rect(cb, key) for key in keys]
+            tab = self.rect(cb, "frp-tab-services")
+            header_height = scroll["top"]
+            panel_top = header_height + 22.0
+            panel_bottom = tab["y0"] - 14.0
+            services_card = cb.get("frp-services-card")
+            table_top = (
+                services_card["y0"]
+                if services_card is not None
+                else tab["y1"] + 14.0
+            )
+            measured = {
+                "width": width,
+                "height": height,
+                "header_height": header_height,
+                "panel_top": panel_top,
+                "panel_height": round(panel_bottom - panel_top, 2),
+                "panel_bottom": panel_bottom,
+                "tab_top": tab["y0"],
+                "tab_height": tab["h"],
+                "tab_bottom": tab["y1"],
+                "table_top": table_top,
+                "metrics": [
+                    {
+                        "x0": m["x0"],
+                        "x1": m["x1"],
+                        "y0": m["y0"],
+                        "y1": m["y1"],
+                        "w": m["w"],
+                        "h": m["h"],
+                    }
+                    for m in metrics
+                ],
+                "metric_rows": len({round(m["y0"], 1) for m in metrics}),
+                "controls": {
+                    k: cb[k]
+                    for k in (
+                        "frp-refresh",
+                        "frp-header-config",
+                        "frp-restart",
+                        "frp-stop",
+                        "notifications-bell",
+                        "drag-header",
+                    )
+                    if k in cb
+                },
+            }
+            if shot_name:
+                d.shot(str(self.shots / shot_name))
+            return measured
+        finally:
+            d.quit()
 
     @staticmethod
     def overlaps(a, b):
@@ -739,8 +815,10 @@ class Suite:
                 ms,
             )
             self.check(
-                "extra.narrow620.metrics_wrapped",
-                ms[0]["y0"] != ms[2]["y0"] or ms[1]["y0"] != ms[2]["y0"],
+                "extra.narrow620.metrics_wrapped_2_plus_1",
+                abs(ms[0]["y0"] - ms[1]["y0"]) < 0.6
+                and ms[2]["y0"] > ms[0]["y0"] + 1.0
+                and abs(ms[0]["x0"] - ms[2]["x0"]) < 0.6,
                 ms,
             )
             self.check(
@@ -790,6 +868,153 @@ class Suite:
         finally:
             d.quit()
 
+    def run_metric_layout_regression(self):
+        """D-01 regression: three metric cards stay on one equal-width row at
+        720px and 900px, fit inside the available width, and the narrow header
+        actions remain arranged as two rows."""
+        inner_left = 208.0 + 22.0 + 16.0 + 1.0
+        for W in (720, 900):
+            prefix = "metric_layout.%d" % W
+            measured = self.measure_tunnel_layout(
+                self.driver, W, 800, "reg-%d" % W, shot_name="reg-%d-tunnel.png" % W
+            )
+            self.measurements["new.%d" % W] = measured
+            ms = measured["metrics"]
+            inner_right = W - 22.0 - 16.0 - 1.0
+            self.check(
+                prefix + ".three_metrics_single_row",
+                measured["metric_rows"] == 1
+                and abs(ms[0]["y0"] - ms[2]["y0"]) < 0.6
+                and abs(ms[0]["y1"] - ms[2]["y1"]) < 0.6,
+                {"rows": measured["metric_rows"], "metrics": ms},
+            )
+            self.check(
+                prefix + ".three_metrics_equal_width",
+                abs(ms[0]["w"] - ms[1]["w"]) < 0.6
+                and abs(ms[1]["w"] - ms[2]["w"]) < 0.6
+                and all(abs((m["x1"] - m["x0"]) - m["w"]) < 0.6 for m in ms),
+                {"widths": [m["w"] for m in ms], "metrics": ms},
+            )
+            self.check(
+                prefix + ".three_metrics_within_available_width",
+                all(m["x0"] >= inner_left - 0.5 and m["x1"] <= inner_right + 0.5 for m in ms)
+                and not self.overlaps(ms[0], ms[1])
+                and not self.overlaps(ms[1], ms[2])
+                and not self.overlaps(ms[0], ms[2])
+                and abs((ms[1]["x0"] - ms[0]["x1"]) - 8.0) < 0.6
+                and abs((ms[2]["x0"] - ms[1]["x1"]) - 8.0) < 0.6,
+                {"inner_left": inner_left, "inner_right": inner_right, "metrics": ms},
+            )
+            if W == 720:
+                controls = measured["controls"]
+                refresh = controls["frp-refresh"]
+                config = controls["frp-header-config"]
+                restart = controls["frp-restart"]
+                stop = controls["frp-stop"]
+                bell = controls["notifications-bell"]
+                drag = controls["drag-header"]
+                self.check(
+                    prefix + ".narrow_header_96_two_rows",
+                    abs(measured["header_height"] - 96.0) < 1.0
+                    and refresh["y1"] < 50.0
+                    and config["y1"] < 50.0
+                    and bell["y1"] < 50.0
+                    and restart["y0"] > bell["y1"]
+                    and stop["y0"] > bell["y1"]
+                    and not self.overlaps(restart, stop)
+                    and not self.overlaps(restart, refresh)
+                    and not self.overlaps(stop, bell),
+                    {"header_height": measured["header_height"], "controls": controls},
+                )
+                self.check(
+                    prefix + ".narrow_header_actions_readable",
+                    refresh["x0"] < config["x0"] < bell["x0"]
+                    and restart["x0"] < stop["x0"]
+                    and abs(bell["x1"] - (W - 22.0)) <= 8.0
+                    and abs(stop["x1"] - (W - 22.0)) <= 8.0
+                    and all(b["w"] >= 26.0 and b["h"] >= 26.0 for b in (refresh, config, restart, stop, bell))
+                    and drag["y1"] <= 55.0
+                    and drag["x1"] <= refresh["x0"] + 0.5,
+                    {"controls": controls},
+                )
+            else:
+                controls = measured["controls"]
+                order = [
+                    controls[k]
+                    for k in (
+                        "frp-refresh",
+                        "frp-header-config",
+                        "frp-restart",
+                        "frp-stop",
+                        "notifications-bell",
+                    )
+                ]
+                self.check(
+                    prefix + ".wide_header_single_row",
+                    abs(measured["header_height"] - 66.0) < 1.0
+                    and all(b["y1"] <= 66.0 for b in order)
+                    and all(order[i]["x1"] <= order[i + 1]["x0"] + 0.5 for i in range(len(order) - 1))
+                    and controls["drag-header"]["x1"] <= order[0]["x0"] + 0.5,
+                    {"header_height": measured["header_height"], "controls": controls},
+                )
+
+    def run_baseline_comparison(self):
+        """Compare the same fixture/layout against a b59b893 baseline driver."""
+        baseline = Path(self.args.baseline_driver).resolve()
+        if not baseline.is_file():
+            raise AssertionError("baseline driver not found: %s" % baseline)
+        expected_rows = {1280: 1, 900: 1, 720: 1, 700: 1, 620: 2}
+        for W in (1280, 900, 720, 700, 620):
+            prefix = "baseline.%d" % W
+            base = self.measure_tunnel_layout(
+                baseline, W, 800, "base-%d" % W, shot_name="baseline-%d.png" % W
+            )
+            new = self.measure_tunnel_layout(
+                self.driver, W, 800, "new-%d" % W, shot_name="new-%d.png" % W
+            )
+            self.measurements["baseline.%d" % W] = base
+            self.measurements["new.%d" % W] = new
+            detail = {
+                "width": W,
+                "baseline": {
+                    "panel_height": base["panel_height"],
+                    "tab_top": base["tab_top"],
+                    "tab_height": base["tab_height"],
+                    "table_top": base["table_top"],
+                    "metric_rows": base["metric_rows"],
+                },
+                "new": {
+                    "panel_height": new["panel_height"],
+                    "tab_top": new["tab_top"],
+                    "tab_height": new["tab_height"],
+                    "table_top": new["table_top"],
+                    "metric_rows": new["metric_rows"],
+                    "header_height": new["header_height"],
+                    "metrics": new["metrics"],
+                },
+            }
+            print("MEASURE %s %s" % (prefix, json.dumps(detail, ensure_ascii=False)), flush=True)
+            self.check(
+                prefix + ".top_panel_shorter",
+                new["panel_height"] < base["panel_height"] - 0.4,
+                detail,
+            )
+            self.check(
+                prefix + ".tab_moved_up",
+                new["tab_top"] < base["tab_top"] - 0.4,
+                detail,
+            )
+            self.check(
+                prefix + ".table_moved_up",
+                new["table_top"] < base["table_top"] - 0.4,
+                detail,
+            )
+            self.check(
+                prefix + ".metric_rows_expected",
+                new["metric_rows"] == expected_rows[W],
+                detail,
+            )
+
     def finish(self):
         failed = [c for c in self.checks if not c["ok"]]
         summary = {
@@ -800,7 +1025,12 @@ class Suite:
         results_path = self.out / "results.json"
         results_path.write_text(
             json.dumps(
-                {"suite": "ppy52-tunnel-ui-acceptance", "summary": summary, "checks": self.checks},
+                {
+                    "suite": "ppy52-tunnel-ui-acceptance",
+                    "summary": summary,
+                    "checks": self.checks,
+                    "measurements": self.measurements,
+                },
                 ensure_ascii=False,
                 indent=2,
             ),
@@ -838,6 +1068,11 @@ def main():
         help="artifact output directory",
     )
     ap.add_argument("--keep", action="store_true", help="keep temporary data dirs")
+    ap.add_argument(
+        "--baseline-driver",
+        default="",
+        help="optional b59b893 acceptance driver for same-fixture size comparison",
+    )
     args = ap.parse_args()
     suite = Suite(args)
     if not suite.driver.is_file():
@@ -851,11 +1086,19 @@ def main():
     if not suite.fixture.is_file():
         print("ppy52-tunnel-ui-acceptance: fixture not found: %s" % suite.fixture, file=sys.stderr)
         return 2
+    if args.baseline_driver and not Path(args.baseline_driver).is_file():
+        print("ppy52-tunnel-ui-acceptance: baseline driver not found: %s" % args.baseline_driver, file=sys.stderr)
+        return 2
     try:
         suite.run_history_only()
         suite.run_refresh_reonline()
         suite.run_narrow()
         suite.run_extra_states()
+        suite.run_metric_layout_regression()
+        if args.baseline_driver:
+            suite.run_baseline_comparison()
+        else:
+            print("SKIP  baseline comparison (pass --baseline-driver <b59b893 acceptance>)", flush=True)
     except Exception as exc:  # noqa: BLE001
         suite.check("suite.completed_without_exception", False, {"exception": repr(exc)})
         import traceback
