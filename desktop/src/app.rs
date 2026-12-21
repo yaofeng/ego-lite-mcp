@@ -72,6 +72,9 @@ pub(crate) struct SettingsHostInputMetrics {
     pub(crate) scroll_x: f32,
     pub(crate) text_width: f32,
     pub(crate) view_width: f32,
+    /// Shaped line height and paint-only caret rectangle from the last paint.
+    pub(crate) line_height: Pixels,
+    pub(crate) caret_bounds: Option<Bounds<Pixels>>,
     /// Shaping inputs from the last paint, used to re-shape restored text
     /// after cancelling IME composition on the same click event.
     pub(crate) font_size: Pixels,

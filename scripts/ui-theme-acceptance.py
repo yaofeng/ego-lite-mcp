@@ -2234,6 +2234,32 @@ class Runner:
             and abs(anchor.get("left", -1e9) - geometry.get("cursor_x", 0.0)) <= 1.0
         )
 
+    @staticmethod
+    def _custom_host_caret_geometry_ok(host_input):
+        caret = host_input.get("caret_bounds") or {}
+        line_height = host_input.get("line_height", 0.0)
+        x0 = host_input.get("content_x0", 0.0)
+        y0 = host_input.get("content_y0", 0.0)
+        width = host_input.get("content_w", 0.0)
+        height = host_input.get("content_h", 0.0)
+        visible_x = host_input.get("caret_visible_x", -1e9)
+        caret_center = (caret.get("top", 0.0) + caret.get("bottom", 0.0)) / 2.0
+        content_center = y0 + height / 2.0
+        expected_height = line_height * 0.75
+        expected_left = min(max(x0 + visible_x, x0), (x0 + width - 1.0))
+        return bool(
+            line_height > 0.0
+            and abs(height - line_height) <= 0.05
+            and abs(caret.get("width", 0.0) - 1.0) <= 0.01
+            and abs(caret.get("height", 0.0) - expected_height) <= 0.01
+            and caret.get("top", -1e9) >= y0 - 0.01
+            and caret.get("bottom", 1e9) <= y0 + height + 0.01
+            and abs(caret_center - content_center) <= 0.05
+            and abs(caret.get("left", -1e9) - expected_left) <= 0.6
+            and caret.get("right", 1e9) <= x0 + width + 0.5
+            and -0.5 <= visible_x <= width + 0.5
+        )
+
     def run_ime_caret_paint_regressions(self, fixture):
         """Shared input caret paint sizing is 1 logical px wide and 75% of the
         shaped line height, vertically centered. Painted caret geometry is
@@ -2321,6 +2347,43 @@ class Runner:
         finally:
             d.quit()
 
+        full = "2001:0db8:85a3:0000:0000:8a2e:0370:7334"
+        d, _ = self.start_fixture(fixture, "settings", "ime-caret-paint-custom")
+        try:
+            host = self.scroll_workspace_to_control(d, "field-settings-host")
+            self.check("caret_paint.custom_host_control_visible",
+                       bool(host) and host.get("w", 0.0) > 0 and host.get("h", 0.0) > 0,
+                       {"bounds": host})
+            if host:
+                d.click((host["x0"] + host["x1"]) / 2.0,
+                        (host["y0"] + host["y1"]) / 2.0)
+            self.click_recorded(d, "settings-host-custom")
+            d.type_text(full)
+            d.cmd("key home")
+            for _ in range(20):
+                d.cmd("key right")
+            st = d.state()
+            lay = d.layout()
+            hi = lay.get("host_input") or {}
+            form = st["settings"]["form"]
+            self.check("caret_paint.custom_host_value_and_cursor",
+                       form.get("listen_host_mode") == "custom"
+                       and form.get("listen_host") == full
+                       and form.get("host_cursor") == 20
+                       and hi.get("text") == full
+                       and hi.get("cursor") == 20,
+                       {"form": form, "host_input": hi})
+            self.check("caret_paint.custom_host_geometry_matches_spec",
+                       self._custom_host_caret_geometry_ok(hi),
+                       {"host_input": hi})
+            shots_dir = self.out / "screenshots" / "ime"
+            shots_dir.mkdir(parents=True, exist_ok=True)
+            shot = shots_dir / "custom-host-caret.png"
+            d.shot(str(shot))
+            self.artifacts.setdefault("ime_regression_screenshots", []).append(shot.name)
+        finally:
+            d.quit()
+
     def run_ime_click_cancel_after_scroll_regressions(self, fixture):
         """BUG-05: the first mouse click that cancels unconfirmed IME pre-edit
         must recompute the insertion point from the restored text and current
@@ -2359,12 +2422,14 @@ class Runner:
                        and hi.get("scroll_x", 0.0) > 0.0
                        and boundary_x[-1][0] == len(full),
                        {"host_input": hi, "boundary_count": len(boundary_x)})
+            self.check("ime_click_cancel.custom.caret_paint_matches_shared_spec",
+                       self._custom_host_caret_geometry_ok(hi),
+                       {"host_input": hi})
 
             s_pre = d.cmd("ime mark shu").get("text_input") or {}
             st_pre = d.state()
             lay_pre = d.layout()
             hi_pre = lay_pre.get("host_input") or {}
-            inp_pre = (lay_pre.get("control_bounds") or {}).get("settings-host-custom-input") or {}
             self.check("ime_click_cancel.custom.pre_edit_active_and_scrolled",
                        s_pre.get("field") == "settings-host"
                        and s_pre.get("value") == full + "shu"
@@ -2373,17 +2438,25 @@ class Runner:
                        and hi_pre.get("text") == full + "shu"
                        and hi_pre.get("scroll_x", 0.0) > 0.0,
                        {"text_input": s_pre, "host_input": hi_pre})
+            self.check("ime_click_cancel.custom.pre_edit_caret_paint_matches_shared_spec",
+                       self._custom_host_caret_geometry_ok(hi_pre),
+                       {"host_input": hi_pre})
 
             scroll_pre = hi_pre.get("scroll_x", 0.0)
             local_x = 40.0
             target_x = local_x + scroll_pre
             expected, expected_x = min(boundary_x, key=lambda p: abs(p[1] - target_x))
             click_x = hi_pre.get("content_x0", 0.0) + local_x
-            click_y = (inp_pre.get("y0", 0.0) + inp_pre.get("y1", 0.0)) / 2.0
+            content_top = hi_pre.get("content_y0", 0.0)
+            content_h = hi_pre.get("content_h", 0.0)
+            caret_pre = hi_pre.get("caret_bounds") or {}
+            click_y = content_top + content_h - 1.0
             d.click(click_x, click_y)
             st_click = d.state()
             ti_click = (st_click.get("theme") or {}).get("text_input") or {}
             form_click = st_click["settings"]["form"]
+            lay_click = d.layout()
+            hi_click = lay_click.get("host_input") or {}
             self.check("ime_click_cancel.custom.first_click_restores_and_places_caret",
                        ti_click.get("field") == "settings-host"
                        and ti_click.get("value") == full
@@ -2396,9 +2469,17 @@ class Runner:
                        and form_click.get("host_cursor") == expected
                        and form_click.get("host_select_all") is False
                        and "shu" not in form_click.get("listen_host", "")
-                       and 0 < expected < len(full),
+                       and 0 < expected < len(full)
+                       and click_y > caret_pre.get("bottom", 1e9) + 0.1
+                       and click_y <= content_top + content_h + 0.01
+                       and hi_click.get("text") == full
+                       and hi_click.get("cursor") == expected
+                       and self._custom_host_caret_geometry_ok(hi_click)
+                       and abs(hi_click.get("caret_visible_x", -1e9)
+                               - (expected_x - hi_click.get("scroll_x", 0.0))) <= 0.6,
                        {"expected": expected, "expected_x": expected_x,
                         "target_x": target_x, "click": [click_x, click_y],
+                        "caret_pre": caret_pre, "host_input_after": hi_click,
                         "form": form_click, "text_input": ti_click})
 
             s_mark = d.cmd("ime mark ce").get("text_input") or {}

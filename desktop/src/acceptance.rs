@@ -1267,6 +1267,15 @@ fn window_layout_json(window: &WindowHandle<AppView>, cx: &mut VisualTestAppCont
                     "content_y0": metrics.content_bounds.top().as_f32(),
                     "content_w": metrics.content_bounds.size.width.as_f32(),
                     "content_h": metrics.content_bounds.size.height.as_f32(),
+                    "line_height": metrics.line_height.as_f32(),
+                    "caret_bounds": metrics.caret_bounds.as_ref().map(|b| json!({
+                        "left": b.left().as_f32(),
+                        "top": b.top().as_f32(),
+                        "right": b.right().as_f32(),
+                        "bottom": b.bottom().as_f32(),
+                        "width": b.size.width.as_f32(),
+                        "height": b.size.height.as_f32(),
+                    })),
                 }));
             json!({
                 "scroll": {
