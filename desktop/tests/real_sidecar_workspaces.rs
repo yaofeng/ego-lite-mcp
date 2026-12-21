@@ -671,10 +671,102 @@ fn four_workspaces_drive_real_go_sidecar() {
         .expect("screenshot audit row");
     assert!(row.result_summary.contains("\"screenshot_id\"") || row.result_summary.contains("storage_mode") || !row.result_summary.is_empty());
     run_spec(&sidecar, &mut model, AppModel::screenshot_request(&shot_id)).expect("screenshots.get");
+    assert!(model.audit.screenshot_error_for(&shot_id).is_none());
     let preview = model.audit.screenshot.as_ref().expect("screenshot preview");
     assert_eq!(preview.id, shot_id);
     assert!(preview.bytes.starts_with(b"\x89PNG\r\n\x1a\n"), "preview must be PNG");
     assert!(preview.path.is_file());
+    let preview_path = preview.path.clone();
+    let preview_bytes = preview.bytes.clone();
+    let persisted_file = data_dir.join("screenshots").join(format!("{shot_id}.png"));
+    assert!(
+        persisted_file.is_file(),
+        "persistent screenshot file must exist at {}",
+        persisted_file.display()
+    );
+
+    // Existing history records keep loading while the original file exists,
+    // and an automatic History refresh must keep the opened preview, selected
+    // row and unsubmitted filter draft intact without raising notifications.
+    model.audit.select(&row.id);
+    model.audit.filter_form.tool = "draft-after-preview".into();
+    let notifications_before_refresh = model.notifications.items.len();
+    let action_before_refresh = model.last_action.clone();
+    for spec in model.history_refresh_requests() {
+        run_spec(&sidecar, &mut model, spec).expect("background history refresh");
+    }
+    assert_eq!(model.audit.selected_id.as_deref(), Some(row.id.as_str()));
+    assert_eq!(model.audit.filter_form.tool, "draft-after-preview");
+    assert_eq!(model.audit.filter.tool, "screenshot");
+    assert!(model
+        .audit
+        .page
+        .items
+        .iter()
+        .any(|r| r.id == row.id && r.screenshot_id == shot_id));
+    let after_refresh = model.audit.screenshot.as_ref().expect("preview survives refresh");
+    assert_eq!(after_refresh.id, shot_id);
+    assert_eq!(after_refresh.path, preview_path);
+    assert_eq!(after_refresh.bytes, preview_bytes);
+    assert!(after_refresh.path.is_file());
+    assert_eq!(model.notifications.items.len(), notifications_before_refresh);
+    assert_eq!(model.last_action, action_before_refresh);
+    // The original file is still readable for this existing record.
+    run_spec(&sidecar, &mut model, AppModel::screenshot_request(&shot_id))
+        .expect("screenshots.get after refresh with original present");
+    // Session detail shares the same audit preview state and keeps its own
+    // audit rows for the screenshot record.
+    run_spec(&sidecar, &mut model, AppModel::session_audit_request(&sid))
+        .expect("audit.session screenshot");
+    assert!(model
+        .sessions
+        .audit_rows
+        .iter()
+        .any(|r| r.id == row.id && r.screenshot_id == shot_id));
+
+    // Once the original file is gone, the real sidecar returns
+    // screenshot_not_found; the desktop clears the old preview for that
+    // screenshot, keeps the error inline on the record, leaves the row and its
+    // other actions available, and raises no toast or page-level error banner.
+    std::fs::remove_file(&persisted_file).expect("remove persistent screenshot original");
+    let notifications_before_missing = model.notifications.items.len();
+    let action_before_missing = model.last_action.clone();
+    let missing_err = run_spec(&sidecar, &mut model, AppModel::screenshot_request(&shot_id))
+        .expect_err("missing original must fail screenshots.get");
+    assert!(missing_err.contains("screenshot_not_found"), "err = {missing_err}");
+    assert!(
+        model.audit.screenshot.is_none(),
+        "reloading a deleted original must clear that screenshot's old preview"
+    );
+    let inline = model
+        .audit
+        .screenshot_error_for(&shot_id)
+        .expect("inline screenshot error for missing original");
+    assert!(inline.contains("截图原图已不存在"), "{inline}");
+    assert!(model.audit.error.is_none(), "missing screenshot must not set page banner");
+    assert_eq!(
+        model.notifications.items.len(),
+        notifications_before_missing,
+        "missing screenshot must not add a notification"
+    );
+    assert_eq!(model.last_action, action_before_missing);
+    assert!(
+        !model.notifications.items.iter().any(|n| n.body.contains("screenshot_not_found")),
+        "screenshot_not_found must not appear in notifications"
+    );
+    assert_eq!(model.audit.selected_id.as_deref(), Some(row.id.as_str()));
+    assert!(model
+        .audit
+        .page
+        .items
+        .iter()
+        .any(|r| r.id == row.id && r.screenshot_id == shot_id && r.tool == "screenshot"));
+    assert!(model
+        .sessions
+        .audit_rows
+        .iter()
+        .any(|r| r.id == row.id && r.screenshot_id == shot_id));
+    let _ = std::fs::remove_file(&preview_path);
 
     // handoff -> resume_request -> approvals.list -> explicit dialog decision.
     let h = mcp_tool(port, &token, "handoff", json!({"browser_session_id": sid, "reason": "desktop test"}))
