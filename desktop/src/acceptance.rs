@@ -922,19 +922,19 @@ pub fn run_cli() {
                 let mut it = arg.splitn(2, ' ');
                 let op = it.next().unwrap_or("").trim();
                 let rest = it.next().unwrap_or("");
-                let known = matches!(op, "mark" | "commit" | "unmark" | "select");
+                let known = matches!(op, "mark" | "commit" | "unmark" | "select" | "bounds");
                 if !known {
                     err(
                         id,
-                        "usage: ime mark <text> | ime commit <text> | ime unmark | ime select <start_utf16> <end_utf16>",
+                        "usage: ime mark <text> | ime commit <text> | ime unmark | ime select <start_utf16> <end_utf16> | ime bounds <start_utf16> <end_utf16>",
                     )
                 } else {
                     let select_range = rest
                         .split_whitespace()
                         .filter_map(|s| s.parse::<usize>().ok())
                         .collect::<Vec<_>>();
-                    if op == "select" && select_range.len() != 2 {
-                        err(id, "usage: ime select <start_utf16> <end_utf16>")
+                    if (op == "select" || op == "bounds") && select_range.len() != 2 {
+                        err(id, format!("usage: ime {op} <start_utf16> <end_utf16>"))
                     } else {
                         let _ = window.update(&mut cx, |view, window, cx| match op {
                             "mark" => {
@@ -955,7 +955,21 @@ pub fn run_cli() {
                         let text_input = window
                             .read_with(&cx, |view, _| view.text_input_state_json())
                             .unwrap_or(Value::Null);
-                        ok(id, json!({"ime": op, "text_input": text_input}))
+                        if op == "bounds" {
+                            let bounds = window
+                                .read_with(&cx, |view, _| {
+                                    view.ime_bounds_json(select_range[0]..select_range[1])
+                                })
+                                .unwrap_or(Value::Null);
+                            ok(id, json!({
+                                "ime": op,
+                                "range": select_range,
+                                "bounds": bounds,
+                                "text_input": text_input,
+                            }))
+                        } else {
+                            ok(id, json!({"ime": op, "text_input": text_input}))
+                        }
                     }
                 }
             }

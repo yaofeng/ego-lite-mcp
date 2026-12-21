@@ -111,6 +111,20 @@ impl FieldEdit {
         self.marked_range.is_some()
     }
 
+    /// End an active composition by committing the marked text as ordinary
+    /// text (equivalent to the platform `unmarkText` callback) and collapsing
+    /// the caret to the end of the former marked range. Returns true when a
+    /// composition was active.
+    pub(crate) fn commit_composition(&mut self) -> bool {
+        let Some(marked) = self.marked_range.take() else {
+            return false;
+        };
+        let caret = clamp_boundary(&self.text, marked.end);
+        self.selected_range = caret..caret;
+        self.reversed = false;
+        true
+    }
+
     pub(crate) fn selected_text(&self) -> Option<&str> {
         if self.selected_range.is_empty() {
             None
@@ -330,6 +344,20 @@ mod tests {
         assert!(!edit.reversed);
         assert_eq!(edit.cursor_offset(), 4);
         assert_eq!(edit.selected_text(), Some("d"));
+    }
+
+    #[test]
+    fn commit_composition_keeps_marked_text_and_collapses_caret() {
+        let mut edit = FieldEdit::new("navigate");
+        edit.set_caret(8);
+        edit.text = "navigateshu".to_string();
+        edit.marked_range = Some(8..11);
+        edit.selected_range = 9..10;
+        assert!(edit.commit_composition());
+        assert_eq!(edit.text, "navigateshu");
+        assert_eq!(edit.marked_range, None);
+        assert_eq!(edit.selected_range, 11..11);
+        assert!(!edit.commit_composition());
     }
 
     #[test]

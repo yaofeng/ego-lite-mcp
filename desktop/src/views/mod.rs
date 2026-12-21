@@ -18,11 +18,11 @@ pub mod shell;
 
 use gpui::{
     Bounds, ClickEvent, Context, Div, ElementId, ElementInputHandler, FontWeight, KeyDownEvent,
-    MouseButton, Pixels, Render, Rgba, SharedString, ShapedLine, Stateful, TextRun, Window,
-    canvas, div, fill, point, prelude::*, px, rgb, size,
+    MouseButton, Pixels, Render, Rgba, SharedString, ShapedLine, Stateful, TextAlign, TextRun,
+    Window, canvas, div, fill, point, prelude::*, px, rgb, size,
 };
 
-use crate::app::{AppView, FieldGeometry, FieldRef};
+use crate::app::{AppView, FieldGeometry, FieldRef, TEXT_CARET_WIDTH};
 use crate::model::{AppModel, RiskLevel, StatusTone, TextFieldId};
 use crate::text_edit::{self, FieldEdit};
 use crate::theme::Theme;
@@ -263,7 +263,9 @@ fn with_alpha(hex: u32, alpha: f32) -> Rgba {
 
 struct TextInputOverlayPrepaint {
     line: ShapedLine,
+    line_height: Pixels,
     value: String,
+    scroll_x: Pixels,
     cursor_x: Pixels,
     selection: Option<(Pixels, Pixels)>,
     marked: Option<(Pixels, Pixels)>,
@@ -271,11 +273,13 @@ struct TextInputOverlayPrepaint {
 
 /// Transparent overlay for a single-line input: registers the GPUI
 /// `EntityInputHandler` for IME / text input (so the OS composition window can
-/// target this field) and paints the selection highlight, IME composition
-/// underline and blinking-style caret at the model-backed insertion point.
+/// target this field) and paints the horizontally scrolled text, selection
+/// highlight, IME composition underline and caret at the model-backed
+/// insertion point.
 ///
-/// Place it absolutely over the text content wrapper; its painted bounds and
-/// shaped line are recorded for click-to-caret and IME candidate positioning.
+/// The surrounding input wrapper is single-line (`truncate`: nowrap + clipped)
+/// and its bounds are recorded together with the shaped line and horizontal
+/// scroll offset for click-to-caret and IME candidate positioning.
 pub(crate) fn text_input_overlay(
     view: &AppView,
     cx: &mut Context<AppView>,
@@ -285,6 +289,7 @@ pub(crate) fn text_input_overlay(
     value: &str,
 ) -> impl IntoElement {
     let entity = cx.entity();
+    let prepaint_entity = entity.clone();
     let focus = view.field_ref_focus(field);
     let edit: Option<FieldEdit> = view.field_edit(field).cloned();
     let value = value.to_string();
@@ -298,9 +303,14 @@ pub(crate) fn text_input_overlay(
     let selection_color = with_alpha(theme.accent, 0.22);
 
     canvas(
-        move |_bounds, window, _cx| {
+        move |bounds, window, cx| {
             let style = window.text_style();
             let font_size = style.font_size.to_pixels(window.rem_size());
+            let line_height = window.pixel_snap(
+                style
+                    .line_height
+                    .to_pixels(font_size.into(), window.rem_size()),
+            );
             let run = TextRun {
                 len: display.len(),
                 font: style.font(),
@@ -313,33 +323,56 @@ pub(crate) fn text_input_overlay(
                 .text_system()
                 .shape_line(display, font_size, &[run], None);
 
-            let (cursor_x, selection, marked) = if value.is_empty() && edit.as_ref().is_none_or(|e| e.text.is_empty()) {
-                (px(0.0), None, None)
-            } else if let Some(edit) = edit.as_ref().filter(|e| e.text == value) {
-                let cursor_byte = text_edit::clamp_boundary(&value, edit.cursor_offset());
-                let cursor_x = line.x_for_index(cursor_byte);
+            let state = prepaint_entity.read(cx);
+            let is_active = state.active_field_ref() == Some(field);
+            let previous_scroll = state
+                .field_geometries
+                .get(&field)
+                .map(|g| g.scroll_x)
+                .unwrap_or(px(0.0));
+            let cursor_edit = edit.as_ref().filter(|e| e.text == value);
+            let cursor_byte = cursor_edit
+                .map(|e| text_edit::clamp_boundary(&value, e.cursor_offset()))
+                .unwrap_or(value.len());
+            let visible_width = (bounds.size.width - px(TEXT_CARET_WIDTH)).max(px(0.0));
+            let max_scroll = (line.width() - visible_width).max(px(0.0));
+            let mut scroll_x = px(0.0);
+            if is_active && !value.is_empty() {
+                scroll_x = previous_scroll.clamp(px(0.0), max_scroll);
+                let cursor_line_x = line.x_for_index(cursor_byte);
+                if cursor_line_x < scroll_x {
+                    scroll_x = cursor_line_x;
+                } else if cursor_line_x > scroll_x + visible_width {
+                    scroll_x = cursor_line_x - visible_width;
+                }
+                scroll_x = scroll_x.clamp(px(0.0), max_scroll);
+            }
+            let cursor_x = line.x_for_index(cursor_byte) - scroll_x;
+            let (selection, marked) = if let Some(edit) = cursor_edit {
                 let selection = if edit.selected_range.is_empty() {
                     None
                 } else {
                     let range = text_edit::clamp_range(&value, edit.selected_range.clone());
-                    let x0 = line.x_for_index(range.start);
-                    let x1 = line.x_for_index(range.end);
+                    let x0 = line.x_for_index(range.start) - scroll_x;
+                    let x1 = line.x_for_index(range.end) - scroll_x;
                     (x1 > x0).then_some((x0, x1))
                 };
                 let marked = edit.marked_range.as_ref().and_then(|marked| {
                     let range = text_edit::clamp_range(&value, marked.clone());
-                    let x0 = line.x_for_index(range.start);
-                    let x1 = line.x_for_index(range.end);
+                    let x0 = line.x_for_index(range.start) - scroll_x;
+                    let x1 = line.x_for_index(range.end) - scroll_x;
                     (x1 > x0).then_some((x0, x1))
                 });
-                (cursor_x, selection, marked)
+                (selection, marked)
             } else {
-                (line.x_for_index(value.len()), None, None)
+                (None, None)
             };
 
             TextInputOverlayPrepaint {
                 line,
+                line_height,
                 value: value.clone(),
+                scroll_x,
                 cursor_x,
                 selection,
                 marked,
@@ -347,63 +380,75 @@ pub(crate) fn text_input_overlay(
         },
         move |bounds, prepaint, window, cx| {
             let is_active = entity.read(cx).active_field_ref() == Some(field);
+            entity.update(cx, |view, _cx| {
+                view.field_geometries.insert(
+                    field,
+                    FieldGeometry {
+                        line: prepaint.line.clone(),
+                        bounds,
+                        value: prepaint.value.clone(),
+                        scroll_x: prepaint.scroll_x,
+                    },
+                );
+            });
+
             if is_active {
                 window.handle_input(
                     &focus,
                     ElementInputHandler::new(bounds, entity.clone()),
                     cx,
                 );
-            }
 
-            if is_active {
+                let clip_left = bounds.left();
+                let clip_right = bounds.right();
                 if let Some((x0, x1)) = prepaint.selection {
-                    let left = bounds.left() + x0;
-                    let right = bounds.left() + x1;
-                    window.paint_quad(fill(
-                        Bounds::from_corners(
-                            point(left, bounds.top()),
-                            point(right, bounds.bottom()),
-                        ),
-                        selection_color,
-                    ));
+                    let left = (bounds.left() + x0).clamp(clip_left, clip_right);
+                    let right = (bounds.left() + x1).clamp(clip_left, clip_right);
+                    if right > left {
+                        window.paint_quad(fill(
+                            Bounds::from_corners(
+                                point(left, bounds.top()),
+                                point(right, bounds.bottom()),
+                            ),
+                            selection_color,
+                        ));
+                    }
                 }
+
+                let _ = prepaint.line.paint(
+                    point(bounds.left() - prepaint.scroll_x, bounds.top()),
+                    prepaint.line_height,
+                    TextAlign::Left,
+                    None,
+                    window,
+                    cx,
+                );
 
                 if let Some((x0, x1)) = prepaint.marked {
-                    let left = bounds.left() + x0;
-                    let right = (bounds.left() + x1).max(left + px(1.0));
-                    let bottom = bounds.bottom();
+                    let left = (bounds.left() + x0).clamp(clip_left, clip_right);
+                    let right = (bounds.left() + x1).clamp(clip_left, clip_right);
+                    if right > left {
+                        let bottom = bounds.bottom();
+                        window.paint_quad(fill(
+                            Bounds::from_corners(
+                                point(left, (bottom - px(1.5)).max(bounds.top())),
+                                point(right, bottom),
+                            ),
+                            marked_color,
+                        ));
+                    }
+                }
+
+                if focus.is_focused(window) {
+                    let max_x = (bounds.right() - px(TEXT_CARET_WIDTH)).max(bounds.left());
+                    let x = (bounds.left() + prepaint.cursor_x).clamp(bounds.left(), max_x);
+                    let top = bounds.top() + px(1.0);
+                    let bottom = (bounds.bottom() - px(1.0)).max(top + px(1.0));
                     window.paint_quad(fill(
-                        Bounds::from_corners(
-                            point(left, (bottom - px(1.5)).max(bounds.top())),
-                            point(right, bottom),
-                        ),
-                        marked_color,
+                        Bounds::new(point(x, top), size(px(TEXT_CARET_WIDTH), bottom - top)),
+                        caret_color,
                     ));
                 }
-            }
-
-            let line = prepaint.line.clone();
-            let value = prepaint.value.clone();
-            entity.update(cx, |view, _cx| {
-                view.field_geometries.insert(
-                    field,
-                    FieldGeometry {
-                        line,
-                        bounds,
-                        value,
-                    },
-                );
-            });
-
-            if is_active && focus.is_focused(window) {
-                let max_x = (bounds.right() - px(2.0)).max(bounds.left());
-                let x = (bounds.left() + prepaint.cursor_x).clamp(bounds.left(), max_x);
-                let top = bounds.top() + px(1.0);
-                let bottom = (bounds.bottom() - px(1.0)).max(top + px(1.0));
-                window.paint_quad(fill(
-                    Bounds::new(point(x, top), size(px(2.0), bottom - top)),
-                    caret_color,
-                ));
             }
         },
     )
@@ -420,7 +465,8 @@ pub(crate) fn text_field(
     cx: &mut Context<AppView>,
 ) -> Stateful<Div> {
     let value = model.field_text(id);
-    let focused = view.focused_field == Some(id);
+    let field_ref = FieldRef::Text(id);
+    let focused = view.active_field_ref() == Some(field_ref);
     let focus = view.field_focus(id);
     let empty = value.is_empty();
     let display: SharedString = if empty {
@@ -433,7 +479,7 @@ pub(crate) fn text_field(
     } else {
         rgb(theme.text)
     };
-    let field_ref = FieldRef::Text(id);
+    let display_opacity = if focused { 0.0 } else { 1.0 };
     div()
         .id(ElementId::Name(SharedString::from(format!("field-{}", id.key()))))
         .track_focus(&focus)
@@ -469,7 +515,17 @@ pub(crate) fn text_field(
         .child(
             div()
                 .relative()
-                .child(display)
+                .w_full()
+                .min_w(px(0.0))
+                .truncate()
+                .child(
+                    div()
+                        .w_full()
+                        .min_w(px(0.0))
+                        .truncate()
+                        .opacity(display_opacity)
+                        .child(display),
+                )
                 .child(text_input_overlay(
                     view,
                     cx,

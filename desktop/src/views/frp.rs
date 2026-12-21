@@ -103,7 +103,8 @@ fn address_input(
     cx: &mut Context<AppView>,
 ) -> gpui::Stateful<Div> {
     let value = model.frp.address_text(index, field);
-    let focused = view.frp_address_focused == Some((index, field));
+    let field_ref = FieldRef::FrpAddress { index, field };
+    let focused = view.active_field_ref() == Some(field_ref);
     let empty = value.is_empty();
     let display: SharedString = if empty {
         placeholder.to_string().into()
@@ -125,7 +126,7 @@ fn address_input(
         rgb(theme.border_strong)
     };
     let focus = view.frp_address_focus(field);
-    let field_ref = FieldRef::FrpAddress { index, field };
+    let display_opacity = if focused { 0.0 } else { 1.0 };
     div()
         .id(ElementId::Name(SharedString::from(format!(
             "frp-address-{}-{index}",
@@ -161,7 +162,17 @@ fn address_input(
         .child(
             div()
                 .relative()
-                .child(display)
+                .w_full()
+                .min_w(px(0.0))
+                .truncate()
+                .child(
+                    div()
+                        .w_full()
+                        .min_w(px(0.0))
+                        .truncate()
+                        .opacity(display_opacity)
+                        .child(display),
+                )
                 .child(text_input_overlay(
                     view,
                     cx,

@@ -27,6 +27,7 @@ temporary data dirs; the optional runtime phase requires explicit paths and
 only checks theme switching (it does not create sessions/keys).
 """
 import argparse
+import hashlib
 import json
 import os
 import queue
@@ -2160,6 +2161,221 @@ class Runner:
             s = d.cmd("ime commit 点").get("text_input") or {}
             self.check("ime.frp_config_commit_in_middle",
                        s.get("value") == "127.0.0点.1", s)
+        finally:
+            d.quit()
+
+    @staticmethod
+    def _bounds_inside_field(geometry, bounds):
+        return bool(
+            bounds
+            and geometry
+            and bounds.get("left", -1e9) >= geometry.get("left", 0) - 0.5
+            and bounds.get("right", 1e9) <= geometry.get("right", 0) + 0.5
+            and bounds.get("top", -1e9) >= geometry.get("top", 0) - 0.5
+            and bounds.get("bottom", 1e9) <= geometry.get("bottom", 0) + 0.5
+        )
+
+    def run_ime_long_text_regressions(self, fixture):
+        """Regression probes for long single-line inputs: click-to-caret
+        positioning after scrolling, caret visibility, and the candidate-window
+        rectangle (EntityInputHandler::bounds_for_range via `ime bounds`)."""
+        long_keys = (", ".join(
+            "long-hostname-%02d.acceptance-regression.example.com" % i
+            for i in range(1, 7)
+        ) + ", 中文测试.example.com")
+        d, _ = self.start_fixture(fixture, "keys", "ime-regress-keys-long")
+        try:
+            def ti():
+                return (d.state().get("theme") or {}).get("text_input") or {}
+
+            d.cmd("focus key-domains")
+            d.cmd("key cmd-a")
+            s = d.cmd("ime commit " + long_keys).get("text_input") or {}
+            g = s.get("geometry") or {}
+            self.check("ime_regress.keys_long_text_single_line",
+                       s.get("field") == "key-domains" and s.get("value") == long_keys
+                       and g.get("line_matches") is True and g.get("height", 999) < 30.0,
+                       {"height": g.get("height"), "line_width": g.get("line_width"),
+                        "viewport_width": g.get("viewport_width"),
+                        "scroll_x": g.get("scroll_x")})
+            self.check("ime_regress.keys_long_text_end_caret_and_candidate_inside",
+                       g.get("line_width", 0) > g.get("viewport_width", 0)
+                       and g.get("scroll_x", 0) > 0
+                       and g.get("left", 0) <= g.get("cursor_x", -1) <= g.get("right", 0) - 2.0 + 0.5
+                       and self._bounds_inside_field(g, g.get("caret_bounds")),
+                       {"geometry": g, "caret_bounds": g.get("caret_bounds")})
+            end_utf16 = (s.get("selected_utf16") or [0, 0])[0]
+            b_end = d.cmd("ime bounds %d %d" % (end_utf16, end_utf16)).get("bounds") or {}
+            self.check("ime_regress.keys_long_text_end_bounds_clamped",
+                       self._bounds_inside_field(g, b_end)
+                       and abs(b_end.get("left", -999) - g.get("cursor_x", 0)) <= 1.0,
+                       {"bounds": b_end, "cursor_x": g.get("cursor_x"),
+                        "left": g.get("left"), "right": g.get("right")})
+
+            d.cmd("key home")
+            s = ti()
+            g = s.get("geometry") or {}
+            self.check("ime_regress.keys_long_text_home_back_to_start",
+                       s.get("cursor_offset") == 0 and abs(g.get("scroll_x", -1)) < 0.01
+                       and abs(g.get("cursor_x", -999) - g.get("left", 0)) < 0.5,
+                       {"cursor_offset": s.get("cursor_offset"), "scroll_x": g.get("scroll_x"),
+                        "cursor_x": g.get("cursor_x"), "left": g.get("left")})
+            s = d.cmd("ime select 94 94").get("text_input") or {}
+            g = s.get("geometry") or {}
+            b_mid = d.cmd("ime bounds 94 95").get("bounds") or {}
+            self.check("ime_regress.keys_long_text_caret_and_candidate_bounds",
+                       s.get("selected_range") == [94, 94]
+                       and b_mid.get("width", 0) > 0
+                       and self._bounds_inside_field(g, b_mid)
+                       and abs(b_mid.get("left", -999) - g.get("cursor_x", 0)) <= 1.0,
+                       {"selected_range": s.get("selected_range"), "bounds": b_mid,
+                        "cursor_x": g.get("cursor_x"), "geometry": g})
+            # Click in the lower half of the field at the caret x: a wrapped
+            # two-line layout used to map this to byte 8 instead of byte 94.
+            d.cmd("click %.2f %.2f" % (g.get("cursor_x", 0) + 0.2,
+                                       g.get("bottom", 0) - 3.0))
+            s = ti()
+            self.check("ime_regress.keys_long_text_click_maps_visible_index",
+                       s.get("selected_range") == [94, 94] and s.get("cursor_offset") == 94,
+                       {"selected_range": s.get("selected_range"),
+                        "cursor_offset": s.get("cursor_offset"),
+                        "click_x": g.get("cursor_x", 0) + 0.2,
+                        "click_y": g.get("bottom", 0) - 3.0})
+
+            d.cmd("key end")
+            s = ti()
+            g = s.get("geometry") or {}
+            end_offset = s.get("cursor_offset")
+            d.cmd("click %.2f %.2f" % (g.get("cursor_x", 0) + 0.2,
+                                       g.get("top", 0) + 4.0))
+            s_click = ti()
+            self.check("ime_regress.keys_long_text_click_after_scroll_maps_end",
+                       s_click.get("cursor_offset") == end_offset
+                       and s_click.get("selected_range") == s.get("selected_range"),
+                       {"end_offset": end_offset, "cursor_offset": s_click.get("cursor_offset"),
+                        "selected_range": s_click.get("selected_range")})
+        finally:
+            d.quit()
+
+        long_filter = ("navigate-document-entire-website-super-long-filter-value-"
+                       "中文测试-1234567890-abcdefghij")
+        d, _ = self.start_fixture(fixture, "history", "ime-regress-history-long")
+        try:
+            def ti():
+                return (d.state().get("theme") or {}).get("text_input") or {}
+
+            d.cmd("focus audit-tool")
+            d.cmd("key cmd-a")
+            s = d.cmd("ime commit " + long_filter).get("text_input") or {}
+            g = s.get("geometry") or {}
+            self.check("ime_regress.history_long_filter_single_line_and_scrolled",
+                       s.get("field") == "audit-tool" and s.get("value") == long_filter
+                       and g.get("line_matches") is True and g.get("height", 999) < 30.0
+                       and g.get("line_width", 0) > g.get("viewport_width", 0)
+                       and g.get("scroll_x", 0) > 0
+                       and g.get("left", 0) <= g.get("cursor_x", -1) <= g.get("right", 0) - 2.0 + 0.5
+                       and self._bounds_inside_field(g, g.get("caret_bounds")),
+                       {"height": g.get("height"), "scroll_x": g.get("scroll_x"),
+                        "cursor_x": g.get("cursor_x"), "left": g.get("left"),
+                        "right": g.get("right"), "viewport_width": g.get("viewport_width")})
+            end_utf16 = (s.get("selected_utf16") or [0, 0])[0]
+            b_end = d.cmd("ime bounds %d %d" % (end_utf16, end_utf16)).get("bounds") or {}
+            b_last = d.cmd("ime bounds %d %d" % (end_utf16 - 1, end_utf16)).get("bounds") or {}
+            self.check("ime_regress.history_long_filter_candidate_bounds_inside",
+                       self._bounds_inside_field(g, b_end)
+                       and self._bounds_inside_field(g, b_last)
+                       and b_last.get("width", 0) > 0
+                       and abs(b_end.get("left", -999) - g.get("cursor_x", 0)) <= 1.0
+                       and abs(b_last.get("right", -999) - g.get("cursor_x", 0)) <= 1.0,
+                       {"end_bounds": b_end, "last_bounds": b_last,
+                        "cursor_x": g.get("cursor_x"), "left": g.get("left"),
+                        "right": g.get("right")})
+
+            shots_dir = self.out / "screenshots" / "ime"
+            shots_dir.mkdir(parents=True, exist_ok=True)
+            shot_end = shots_dir / "history-long-filter-end.png"
+            shot_left3 = shots_dir / "history-long-filter-left3.png"
+            d.shot(str(shot_end))
+            md5_end = hashlib.md5(shot_end.read_bytes()).hexdigest()
+            old_offset = s.get("cursor_offset")
+            old_cursor_x = g.get("cursor_x", 0)
+            old_scroll_x = g.get("scroll_x", 0)
+            for _ in range(3):
+                d.cmd("key left")
+            s = ti()
+            g = s.get("geometry") or {}
+            caret_utf16 = s.get("selected_utf16") or [0, 0]
+            b_left = d.cmd("ime bounds %d %d" % (caret_utf16[0], caret_utf16[1])).get("bounds") or {}
+            self.check("ime_regress.history_long_filter_left_moves_caret_visibly",
+                       s.get("cursor_offset") == old_offset - 3
+                       and g.get("cursor_x", 1e9) < old_cursor_x - 5.0
+                       and abs(g.get("scroll_x", -1) - old_scroll_x) < 0.01
+                       and g.get("left", 0) <= g.get("cursor_x", -1) <= g.get("right", 0) - 2.0 + 0.5
+                       and self._bounds_inside_field(g, b_left)
+                       and abs(b_left.get("left", -999) - g.get("cursor_x", 0)) <= 1.0,
+                       {"cursor_offset": s.get("cursor_offset"),
+                        "old_offset": old_offset,
+                        "cursor_x": g.get("cursor_x"), "old_cursor_x": old_cursor_x,
+                        "scroll_x": g.get("scroll_x"), "bounds": b_left})
+            d.shot(str(shot_left3))
+            md5_left3 = hashlib.md5(shot_left3.read_bytes()).hexdigest()
+            self.check("ime_regress.history_long_filter_left_repaints",
+                       md5_end != md5_left3,
+                       {"end_md5": md5_end, "left3_md5": md5_left3})
+            self.artifacts.setdefault("ime_regression_screenshots", []).extend(
+                [shot_end.name, shot_left3.name])
+        finally:
+            d.quit()
+
+    def run_ime_blur_refocus_regressions(self, fixture):
+        """Blur policy probe: clicking a History request row ends active
+        composition by committing marked text as ordinary text, clears the
+        active field/UI, and refocusing resumes editing with no stale mark."""
+        d, _ = self.start_fixture(fixture, "history", "ime-regress-blur")
+        try:
+            def ti():
+                return (d.state().get("theme") or {}).get("text_input") or {}
+
+            d.cmd("focus audit-tool")
+            s = d.cmd("ime mark shu").get("text_input") or {}
+            self.check("ime_regress.history_blur_mark_before_click",
+                       s.get("field") == "audit-tool" and s.get("value") == "navigateshu"
+                       and s.get("marked_utf16") == [8, 11], s)
+
+            _, row_bounds = self.click_control(
+                d, "audit-row-card-req_resume_01", 1280, 800,
+                "ime_regress.history_blur_click_row")
+            st = d.state()
+            th = st.get("theme") or {}
+            audit = st.get("audit") or {}
+            filter_form = audit.get("filter_form") or {}
+            self.check("ime_regress.history_row_blur_commits_and_clears_field",
+                       th.get("text_input") is None
+                       and th.get("focused_field") is None
+                       and filter_form.get("tool") == "navigateshu"
+                       and audit.get("selected_id") == "req_resume_01",
+                       {"row_bounds": row_bounds, "text_input": th.get("text_input"),
+                        "focused_field": th.get("focused_field"),
+                        "model_tool": filter_form.get("tool"),
+                        "selected_id": audit.get("selected_id")})
+
+            _, field_bounds = self.click_control(
+                d, "audit-tool-field", 1280, 800,
+                "ime_regress.history_blur_refocus_field")
+            s = ti()
+            self.check("ime_regress.history_refocus_has_no_stale_mark",
+                       s.get("field") == "audit-tool" and s.get("value") == "navigateshu"
+                       and s.get("marked_range") is None and s.get("marked_utf16") is None
+                       and s.get("selected_range") == [11, 11],
+                       {"field_bounds": field_bounds, "text_input": s})
+            d.cmd("key end")
+            s = d.cmd("ime mark ce").get("text_input") or {}
+            self.check("ime_regress.history_refocus_ime_mark_works",
+                       s.get("value") == "navigateshuce"
+                       and s.get("marked_utf16") == [11, 13], s)
+            s = d.cmd("ime commit 测").get("text_input") or {}
+            self.check("ime_regress.history_refocus_ime_commit_works",
+                       s.get("value") == "navigateshu测" and s.get("marked_range") is None, s)
         finally:
             d.quit()
 
@@ -4533,6 +4749,8 @@ def main():
             if not args.skip_persistence:
                 runner.run_persistence(fixture)
             runner.run_ime_text_input(fixture)
+            runner.run_ime_long_text_regressions(fixture)
+            runner.run_ime_blur_refocus_regressions(fixture)
             if not args.skip_stress:
                 stress = Path(args.stress_fixture).resolve()
                 if stress.is_file():

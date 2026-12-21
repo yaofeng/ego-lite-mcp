@@ -189,15 +189,67 @@ impl FieldRef {
     }
 }
 
+/// Width reserved for the painted caret so horizontal scrolling keeps the
+/// insertion point fully visible inside the input viewport.
+pub(crate) const TEXT_CARET_WIDTH: f32 = 2.0;
+
 /// Painted geometry of one text input, refreshed on every paint.
 #[derive(Clone)]
 pub(crate) struct FieldGeometry {
     /// Shaped display text (placeholder when the value is empty).
     pub(crate) line: ShapedLine,
-    /// Bounds of the text content area (inside the input padding).
+    /// Bounds of the visible text content area (inside the input padding).
     pub(crate) bounds: Bounds<Pixels>,
     /// Model value at the time `line` was shaped.
     pub(crate) value: String,
+    /// Horizontal scroll offset applied to the single-line text in `bounds`.
+    pub(crate) scroll_x: Pixels,
+}
+
+impl FieldGeometry {
+    /// Clamp a byte range's horizontal extent into the visible viewport,
+    /// applying the current horizontal scroll offset.
+    pub(crate) fn bounds_for_byte_range(
+        &self,
+        range: Range<usize>,
+        element_bounds: Bounds<Pixels>,
+    ) -> Bounds<Pixels> {
+        let left = (element_bounds.left() + self.line.x_for_index(range.start) - self.scroll_x)
+            .clamp(element_bounds.left(), element_bounds.right());
+        let right = (element_bounds.left() + self.line.x_for_index(range.end) - self.scroll_x)
+            .clamp(element_bounds.left(), element_bounds.right());
+        let (start_x, end_x) = if left <= right {
+            (left, right)
+        } else {
+            (right, left)
+        };
+        Bounds::from_corners(
+            point(start_x, element_bounds.top()),
+            point(end_x, element_bounds.bottom()),
+        )
+    }
+
+    /// Map a window-space point inside the input to a UTF-8 byte offset.
+    pub(crate) fn byte_index_for_point(&self, value: &str, position: Point<Pixels>) -> Option<usize> {
+        if value.is_empty() {
+            return Some(0);
+        }
+        let x = position.x - self.bounds.left() + self.scroll_x;
+        let index = self.line.closest_index_for_x(x);
+        Some(text_edit::clamp_boundary(value, index))
+    }
+}
+
+#[cfg_attr(not(feature = "acceptance"), allow(dead_code))]
+fn bounds_json(bounds: Bounds<Pixels>) -> serde_json::Value {
+    json!({
+        "left": bounds.left().as_f32(),
+        "top": bounds.top().as_f32(),
+        "right": bounds.right().as_f32(),
+        "bottom": bounds.bottom().as_f32(),
+        "width": bounds.size.width.as_f32(),
+        "height": bounds.size.height.as_f32(),
+    })
 }
 
 pub(crate) struct AppView {
@@ -205,6 +257,7 @@ pub(crate) struct AppView {
     pub(crate) slot: Arc<SidecarSlot>,
     pub(crate) focused_field: Option<TextFieldId>,
     pub(crate) frp_address_focused: Option<(usize, FrpAddressField)>,
+    last_window_active: bool,
     frp_address_focus_handles: HashMap<FrpAddressField, FocusHandle>,
     root_focus: FocusHandle,
     profile_dialog_return_focus: Option<TextFieldId>,
@@ -296,6 +349,7 @@ impl AppView {
             slot,
             focused_field: None,
             frp_address_focused: None,
+            last_window_active: false,
             frp_address_focus_handles,
             root_focus: cx.focus_handle(),
             profile_dialog_return_focus: None,
@@ -855,9 +909,54 @@ impl AppView {
         }
     }
 
-    fn clear_field_composition(&mut self, field: FieldRef) {
-        if let Some(edit) = self.field_edits.get_mut(&field) {
-            edit.marked_range = None;
+    /// End an active IME composition on `field` under the app's blur policy:
+    /// the marked text is **committed as ordinary text** (equivalent to the
+    /// platform `unmarkText` callback), the caret collapses to the end of the
+    /// former marked range, and the platform is notified when the field is
+    /// still focused. Returns true when a composition was active.
+    fn finish_field_composition(&mut self, field: FieldRef, window: Option<&mut Window>) -> bool {
+        let committed = self
+            .field_edits
+            .get_mut(&field)
+            .is_some_and(FieldEdit::commit_composition);
+        if committed {
+            if let Some(window) = window {
+                self.notify_field_text_changed(field, window);
+            }
+        }
+        committed
+    }
+
+    /// Reconcile the logical active field with the window's real keyboard
+    /// focus. Clicking a non-input control (for example a History request row)
+    /// moves keyboard focus without changing `focused_field`, so without this
+    /// check the field kept its focus ring, composition underline, marked
+    /// range and stale input-handler state.
+    fn sync_actual_focus(&mut self, window: &mut Window) {
+        let window_active = window.is_window_active();
+        let deactivated = self.last_window_active && !window_active;
+        self.last_window_active = window_active;
+        let Some(field) = self.active_field_ref() else {
+            return;
+        };
+        if !self.field_ref_focus(field).is_focused(window) {
+            self.finish_field_composition(field, Some(window));
+            match field {
+                FieldRef::Text(id) => {
+                    if self.focused_field == Some(id) {
+                        self.focused_field = None;
+                    }
+                }
+                FieldRef::FrpAddress { index, field } => {
+                    if self.frp_address_focused == Some((index, field)) {
+                        self.frp_address_focused = None;
+                    }
+                }
+            }
+        } else if deactivated {
+            // Losing window activation ends composition; keep the field
+            // focused so returning to the app can continue editing.
+            self.finish_field_composition(field, Some(window));
         }
     }
 
@@ -877,12 +976,7 @@ impl AppView {
         if geometry.value != value {
             return None;
         }
-        if value.is_empty() {
-            return Some(0);
-        }
-        let x = position.x - geometry.bounds.left();
-        let index = geometry.line.closest_index_for_x(x);
-        Some(text_edit::clamp_boundary(&value, index))
+        geometry.byte_index_for_point(&value, position)
     }
 
     fn replace_field_range_model(
@@ -1144,9 +1238,7 @@ impl AppView {
         let field = FieldRef::Text(id);
         let previous = self.active_field_ref();
         if let Some(prev) = previous {
-            if prev != field {
-                self.clear_field_composition(prev);
-            }
+            self.finish_field_composition(prev, Some(window));
         }
         let was_active = previous == Some(field);
         let caret_offset = caret_from_point.and_then(|(position, _)| {
@@ -1293,7 +1385,7 @@ impl AppView {
             self.profile_dialog_return_focus = self.focused_field.take();
         }
         if let Some(field) = self.profile_dialog_return_focus {
-            self.clear_field_composition(FieldRef::Text(field));
+            self.finish_field_composition(FieldRef::Text(field), Some(window));
         }
         let handle = self.root_focus.clone();
         window.focus(&handle, cx);
@@ -1410,7 +1502,7 @@ impl AppView {
         if changed {
             self.reset_workspace_scroll();
             if let Some(field) = self.active_field_ref() {
-                self.clear_field_composition(field);
+                self.finish_field_composition(field, None);
             }
             self.frp_address_focused = None;
             self.focused_field = None;
@@ -1777,9 +1869,7 @@ impl AppView {
         let field_ref = FieldRef::FrpAddress { index, field };
         let previous = self.active_field_ref();
         if let Some(prev) = previous {
-            if prev != field_ref {
-                self.clear_field_composition(prev);
-            }
+            self.finish_field_composition(prev, Some(window));
         }
         let was_active = previous == Some(field_ref);
         let caret_offset = caret_from_point.and_then(|(position, _)| {
@@ -1834,7 +1924,7 @@ impl AppView {
         }
         let key = event.keystroke.key.as_str();
         if key == "escape" {
-            self.clear_field_composition(field_ref);
+            self.finish_field_composition(field_ref, Some(window));
             self.frp_address_focused = None;
             cx.stop_propagation();
             cx.notify();
@@ -2418,18 +2508,30 @@ impl AppView {
         let geometry = self.field_geometries.get(&field).map(|g| {
             let line_matches = g.value == value;
             let cursor_byte = text_edit::clamp_boundary(&value, edit.cursor_offset());
-            let cursor_x = if line_matches {
-                Some((g.bounds.left() + g.line.x_for_index(cursor_byte)).as_f32())
-            } else {
-                None
-            };
+            let raw_cursor_x = line_matches.then(|| {
+                (g.bounds.left() + g.line.x_for_index(cursor_byte) - g.scroll_x).as_f32()
+            });
+            let cursor_x = raw_cursor_x.map(|x| {
+                x.clamp(
+                    g.bounds.left().as_f32(),
+                    (g.bounds.right().as_f32() - TEXT_CARET_WIDTH).max(g.bounds.left().as_f32()),
+                )
+            });
+            let caret_bounds = line_matches
+                .then(|| bounds_json(g.bounds_for_byte_range(cursor_byte..cursor_byte, g.bounds)));
             json!({
                 "left": g.bounds.left().as_f32(),
                 "top": g.bounds.top().as_f32(),
                 "right": g.bounds.right().as_f32(),
                 "bottom": g.bounds.bottom().as_f32(),
+                "height": g.bounds.size.height.as_f32(),
                 "line_matches": line_matches,
+                "scroll_x": g.scroll_x.as_f32(),
+                "viewport_width": g.bounds.size.width.as_f32(),
+                "line_width": g.line.width().as_f32(),
                 "cursor_x": cursor_x,
+                "cursor_x_raw": raw_cursor_x,
+                "caret_bounds": caret_bounds,
             })
         });
         json!({
@@ -2444,6 +2546,28 @@ impl AppView {
             "marked_utf16": marked_utf16.map(|r| vec![r.start, r.end]),
             "geometry": geometry,
         })
+    }
+
+    /// Acceptance/state-dump view of the candidate-window rectangle for a
+    /// UTF-16 range, computed by the same clipped/scroll-aware path used by
+    /// `EntityInputHandler::bounds_for_range`.
+    #[cfg_attr(not(feature = "acceptance"), allow(dead_code))]
+    pub(crate) fn ime_bounds_json(&self, range_utf16: Range<usize>) -> serde_json::Value {
+        let Some(field) = self.active_field_ref() else {
+            return serde_json::Value::Null;
+        };
+        let value = self.field_ref_value(field);
+        let Some(geometry) = self.field_geometries.get(&field) else {
+            return serde_json::Value::Null;
+        };
+        if geometry.value != value {
+            return serde_json::Value::Null;
+        }
+        let range = text_edit::clamp_range(
+            &value,
+            text_edit::utf16_range_to_byte_range(&value, range_utf16),
+        );
+        bounds_json(geometry.bounds_for_byte_range(range, geometry.bounds))
     }
 
     fn ime_target_range(
@@ -2607,12 +2731,7 @@ impl EntityInputHandler for AppView {
             &value,
             text_edit::utf16_range_to_byte_range(&value, range_utf16),
         );
-        let left = element_bounds.left() + geometry.line.x_for_index(range.start);
-        let right = element_bounds.left() + geometry.line.x_for_index(range.end);
-        Some(Bounds::from_corners(
-            point(left, element_bounds.top()),
-            point(right, element_bounds.bottom()),
-        ))
+        Some(geometry.bounds_for_byte_range(range, element_bounds))
     }
 
     fn selection_bounds_for_range(
@@ -2639,12 +2758,7 @@ impl EntityInputHandler for AppView {
         if geometry.value != value {
             return None;
         }
-        if value.is_empty() {
-            return Some(0);
-        }
-        let x = position.x - geometry.bounds.left();
-        let index = geometry.line.closest_index_for_x(x);
-        let index = text_edit::clamp_boundary(&value, index);
+        let index = geometry.byte_index_for_point(&value, position)?;
         Some(text_edit::byte_to_utf16_offset(&value, index))
     }
 
@@ -2696,6 +2810,7 @@ impl Render for AppView {
             self.control_bounds.borrow_mut().clear();
         }
         self.ensure_appearance_observer(window, cx);
+        self.sync_actual_focus(window);
         self.sync_active_field_edit();
         self.persist_notifications_if_needed();
         let reveal_more = self.apply_pending_row_reveal();

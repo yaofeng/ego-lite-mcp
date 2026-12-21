@@ -51,7 +51,8 @@ fn compact_filter_text_field(
     cx: &mut Context<AppView>,
 ) -> Stateful<Div> {
     let value = model.field_text(id);
-    let focused = view.focused_field == Some(id);
+    let field_ref = FieldRef::Text(id);
+    let focused = view.active_field_ref() == Some(field_ref);
     let focus = view.field_focus(id);
     let empty = value.is_empty();
     let display: gpui::SharedString = if empty {
@@ -64,7 +65,7 @@ fn compact_filter_text_field(
     } else {
         rgb(theme.text)
     };
-    let field_ref = FieldRef::Text(id);
+    let display_opacity = if focused { 0.0 } else { 1.0 };
     div()
         .id(gpui::ElementId::Name(gpui::SharedString::from(format!(
             "field-{}",
@@ -103,7 +104,14 @@ fn compact_filter_text_field(
                 .flex_1()
                 .relative()
                 .truncate()
-                .child(display)
+                .child(
+                    div()
+                        .w_full()
+                        .min_w(px(0.0))
+                        .truncate()
+                        .opacity(display_opacity)
+                        .child(display),
+                )
                 .child(text_input_overlay(
                     view, cx, field_ref, theme, placeholder, &value,
                 )),
