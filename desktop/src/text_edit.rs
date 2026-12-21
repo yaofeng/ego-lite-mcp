@@ -8,6 +8,17 @@
 
 use std::ops::Range;
 
+/// Text and selection captured before the active IME composition started.
+/// Restored when the application cancels an unconfirmed pre-edit (blur, field
+/// switch, workspace switch, or a save/create/query action) so raw composing
+/// text never becomes ordinary model text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CompositionSnapshot {
+    pub(crate) text: String,
+    pub(crate) selected_range: Range<usize>,
+    pub(crate) reversed: bool,
+}
+
 /// Editing state for one single-line text field.
 ///
 /// All offsets are UTF-8 byte offsets into `text` and always lie on character
@@ -22,6 +33,9 @@ pub(crate) struct FieldEdit {
     pub(crate) reversed: bool,
     /// Active IME composition range (marked text), if any.
     pub(crate) marked_range: Option<Range<usize>>,
+    /// Pre-composition text/selection snapshot while an IME composition is
+    /// active and not yet explicitly committed by the input method.
+    composition: Option<CompositionSnapshot>,
 }
 
 impl FieldEdit {
@@ -33,6 +47,7 @@ impl FieldEdit {
             selected_range: end..end,
             reversed: false,
             marked_range: None,
+            composition: None,
         }
     }
 
@@ -54,6 +69,7 @@ impl FieldEdit {
             self.selected_range = end..end;
         }
         self.marked_range = None;
+        self.composition = None;
         self.clamp_to(current);
         true
     }
@@ -111,18 +127,37 @@ impl FieldEdit {
         self.marked_range.is_some()
     }
 
-    /// End an active composition by committing the marked text as ordinary
-    /// text (equivalent to the platform `unmarkText` callback) and collapsing
-    /// the caret to the end of the former marked range. Returns true when a
-    /// composition was active.
-    pub(crate) fn commit_composition(&mut self) -> bool {
-        let Some(marked) = self.marked_range.take() else {
-            return false;
-        };
-        let caret = clamp_boundary(&self.text, marked.end);
-        self.selected_range = caret..caret;
-        self.reversed = false;
-        true
+    /// Capture the text and selection before a new IME composition starts.
+    /// Repeated marked-text updates in the same composition keep the original
+    /// snapshot.
+    pub(crate) fn begin_composition(&mut self) {
+        if self.composition.is_none() {
+            self.composition = Some(CompositionSnapshot {
+                text: self.text.clone(),
+                selected_range: self.selected_range.clone(),
+                reversed: self.reversed,
+            });
+        }
+    }
+
+    /// Cancel an active, unconfirmed composition: restore the pre-composition
+    /// text and selection and clear the marked range. Returns the restored
+    /// snapshot (for syncing the model buffer) when a composition was active.
+    pub(crate) fn cancel_composition(&mut self) -> Option<CompositionSnapshot> {
+        let snapshot = self.composition.take()?;
+        self.marked_range = None;
+        self.text = snapshot.text.clone();
+        self.selected_range = snapshot.selected_range.clone();
+        self.reversed = snapshot.reversed;
+        Some(snapshot)
+    }
+
+    /// Finish an active composition because the input method explicitly
+    /// committed text (or a direct edit replaced it). The current text is kept
+    /// and only the composition bookkeeping is cleared.
+    pub(crate) fn clear_composition(&mut self) {
+        self.marked_range = None;
+        self.composition = None;
     }
 
     pub(crate) fn selected_text(&self) -> Option<&str> {
@@ -347,17 +382,55 @@ mod tests {
     }
 
     #[test]
-    fn commit_composition_keeps_marked_text_and_collapses_caret() {
+    fn cancel_composition_restores_text_and_selection() {
         let mut edit = FieldEdit::new("navigate");
-        edit.set_caret(8);
-        edit.text = "navigateshu".to_string();
-        edit.marked_range = Some(8..11);
-        edit.selected_range = 9..10;
-        assert!(edit.commit_composition());
-        assert_eq!(edit.text, "navigateshu");
+        edit.selected_range = 4..8;
+        edit.begin_composition();
+        edit.text = "navishu".to_string();
+        edit.marked_range = Some(4..7);
+        edit.selected_range = 7..7;
+        let snapshot = edit.cancel_composition().expect("active composition");
+        assert_eq!(snapshot.text, "navigate");
+        assert_eq!(edit.text, "navigate");
         assert_eq!(edit.marked_range, None);
-        assert_eq!(edit.selected_range, 11..11);
-        assert!(!edit.commit_composition());
+        assert_eq!(edit.selected_range, 4..8);
+        assert!(!edit.reversed);
+        assert!(edit.cancel_composition().is_none());
+
+        // A reversed selection snapshot is restored verbatim and repeated
+        // marked-text updates keep the original pre-composition snapshot.
+        let mut edit = FieldEdit::new("abcdef");
+        edit.selected_range = 1..4;
+        edit.reversed = true;
+        edit.begin_composition();
+        edit.text = "ashuef".to_string();
+        edit.marked_range = Some(1..4);
+        edit.begin_composition();
+        edit.text = "ashu.xef".to_string();
+        edit.marked_range = Some(1..6);
+        assert!(edit.cancel_composition().is_some());
+        assert_eq!(edit.text, "abcdef");
+        assert_eq!(edit.selected_range, 1..4);
+        assert!(edit.reversed);
+    }
+
+    #[test]
+    fn clear_composition_keeps_committed_candidate_and_sync_drops_snapshot() {
+        let mut edit = FieldEdit::new("navigate");
+        edit.begin_composition();
+        edit.text = "navigate书".to_string();
+        edit.marked_range = Some(8..11);
+        edit.selected_range = 11..11;
+        edit.clear_composition();
+        assert_eq!(edit.text, "navigate书");
+        assert_eq!(edit.marked_range, None);
+        assert!(edit.cancel_composition().is_none());
+
+        let mut edit = FieldEdit::new("ab");
+        edit.begin_composition();
+        edit.marked_range = Some(1..2);
+        edit.sync("abc");
+        assert!(edit.cancel_composition().is_none());
     }
 
     #[test]

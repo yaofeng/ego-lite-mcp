@@ -2328,8 +2328,8 @@ class Runner:
             d.quit()
 
     def run_ime_blur_refocus_regressions(self, fixture):
-        """Blur policy probe: clicking a History request row ends active
-        composition by committing marked text as ordinary text, clears the
+        """Blur policy probe: clicking a History request row cancels active
+        composition (restoring pre-composition text/selection), clears the
         active field/UI, and refocusing resumes editing with no stale mark."""
         d, _ = self.start_fixture(fixture, "history", "ime-regress-blur")
         try:
@@ -2349,10 +2349,10 @@ class Runner:
             th = st.get("theme") or {}
             audit = st.get("audit") or {}
             filter_form = audit.get("filter_form") or {}
-            self.check("ime_regress.history_row_blur_commits_and_clears_field",
+            self.check("ime_regress.history_row_blur_cancels_and_clears_field",
                        th.get("text_input") is None
                        and th.get("focused_field") is None
-                       and filter_form.get("tool") == "navigateshu"
+                       and filter_form.get("tool") == "navigate"
                        and audit.get("selected_id") == "req_resume_01",
                        {"row_bounds": row_bounds, "text_input": th.get("text_input"),
                         "focused_field": th.get("focused_field"),
@@ -2364,18 +2364,255 @@ class Runner:
                 "ime_regress.history_blur_refocus_field")
             s = ti()
             self.check("ime_regress.history_refocus_has_no_stale_mark",
-                       s.get("field") == "audit-tool" and s.get("value") == "navigateshu"
-                       and s.get("marked_range") is None and s.get("marked_utf16") is None
-                       and s.get("selected_range") == [11, 11],
+                       s.get("field") == "audit-tool" and s.get("value") == "navigate"
+                       and s.get("marked_range") is None and s.get("marked_utf16") is None,
                        {"field_bounds": field_bounds, "text_input": s})
             d.cmd("key end")
             s = d.cmd("ime mark ce").get("text_input") or {}
             self.check("ime_regress.history_refocus_ime_mark_works",
-                       s.get("value") == "navigateshuce"
-                       and s.get("marked_utf16") == [11, 13], s)
+                       s.get("value") == "navigatece"
+                       and s.get("marked_utf16") == [8, 10], s)
             s = d.cmd("ime commit 测").get("text_input") or {}
             self.check("ime_regress.history_refocus_ime_commit_works",
-                       s.get("value") == "navigateshu测" and s.get("marked_range") is None, s)
+                       s.get("value") == "navigate测" and s.get("marked_range") is None, s)
+        finally:
+            d.quit()
+
+    def run_ime_composition_cancel_regressions(self, fixture):
+        """BUG-04 probes: unconfirmed pre-edit is cancelled (restoring the
+        pre-composition text and selection), explicitly committed candidates
+        survive, and save/create/query requests never carry raw composing text
+        in either blur-then-action or direct-action ordering."""
+
+        def latest_request(state, kind):
+            requests = (state.get("model_meta") or {}).get("requests") or []
+            return next((r for r in reversed(requests) if r.get("kind") == kind), None)
+
+        # History: selection replacement restore, blur-then-query, and direct
+        # click query after an explicitly committed candidate.
+        d, _ = self.start_fixture(fixture, "history", "ime-cancel-history")
+        try:
+            def ti():
+                return (d.state().get("theme") or {}).get("text_input") or {}
+
+            d.cmd("focus audit-tool")
+            s = d.cmd("ime select 4 8").get("text_input") or {}
+            self.check("ime_cancel.selection_selected_gate",
+                       s.get("selected_range") == [4, 8], s)
+            s = d.cmd("ime mark shu").get("text_input") or {}
+            self.check("ime_cancel.selection_mark_replaces_selection",
+                       s.get("value") == "navishu"
+                       and s.get("marked_range") == [4, 7]
+                       and s.get("marked_utf16") == [4, 7], s)
+            s = d.cmd("ime unmark").get("text_input") or {}
+            self.check("ime_cancel.unmark_restores_text_and_selection",
+                       s.get("value") == "navigate"
+                       and s.get("selected_range") == [4, 8]
+                       and s.get("marked_range") is None
+                       and s.get("marked_utf16") is None, s)
+            st = d.state()
+            self.check("ime_cancel.unmark_restores_model_tool",
+                       (st.get("audit") or {}).get("filter_form", {}).get("tool") == "navigate",
+                       {"model_tool": (st.get("audit") or {}).get("filter_form")})
+
+            d.cmd("ime select 4 8")
+            s = d.cmd("ime mark shu").get("text_input") or {}
+            self.check("ime_cancel.selection_mark_before_blur",
+                       s.get("value") == "navishu", s)
+            _, row_bounds = self.click_control(
+                d, "audit-row-card-req_resume_01", 1280, 800,
+                "ime_cancel.history_blur_row")
+            st = d.state()
+            th = st.get("theme") or {}
+            audit = st.get("audit") or {}
+            self.check("ime_cancel.history_blur_restores_selection_replaced_text",
+                       th.get("text_input") is None and th.get("focused_field") is None
+                       and (audit.get("filter_form") or {}).get("tool") == "navigate"
+                       and audit.get("selected_id") == "req_resume_01",
+                       {"row_bounds": row_bounds, "model_tool": audit.get("filter_form"),
+                        "selected_id": audit.get("selected_id")})
+            seq = st["model_meta"]["next_request_seq"]
+            self.click_control(d, "audit-query", 1280, 800,
+                               "ime_cancel.history_blur_then_query")
+            st = d.state()
+            reqs = self.requests_after(st, seq)
+            query = next((r for r in reqs if r.get("kind") == "AuditQuery"), None)
+            stats = next((r for r in reqs if r.get("kind") == "AuditStats"), None)
+            query_params = (query or {}).get("params") or {}
+            stats_params = (stats or {}).get("params") or {}
+            self.check("ime_cancel.history_blur_then_query_only_confirmed_text",
+                       bool(query) and bool(stats)
+                       and query_params.get("tool") == "navigate"
+                       and stats_params.get("tool") == "navigate"
+                       and "shu" not in json.dumps(query_params, ensure_ascii=False),
+                       {"requests": reqs,
+                        "model_tool": (st.get("audit") or {}).get("filter_form")})
+
+            d.cmd("focus audit-tool")
+            d.cmd("key end")
+            s = d.cmd("ime commit 书").get("text_input") or {}
+            self.check("ime_cancel.history_commit_candidate_before_direct",
+                       s.get("value") == "navigate书" and s.get("marked_range") is None, s)
+            s = d.cmd("ime mark shu").get("text_input") or {}
+            self.check("ime_cancel.history_direct_mark_before_query",
+                       s.get("value") == "navigate书shu"
+                       and s.get("marked_utf16") == [9, 12], s)
+            st = d.state()
+            seq = st["model_meta"]["next_request_seq"]
+            self.click_control(d, "audit-query", 1280, 800,
+                               "ime_cancel.history_direct_query")
+            st = d.state()
+            reqs = self.requests_after(st, seq)
+            query = next((r for r in reqs if r.get("kind") == "AuditQuery"), None)
+            stats = next((r for r in reqs if r.get("kind") == "AuditStats"), None)
+            query_params = (query or {}).get("params") or {}
+            stats_params = (stats or {}).get("params") or {}
+            self.check("ime_cancel.history_direct_query_only_confirmed_text",
+                       bool(query) and bool(stats)
+                       and query_params.get("tool") == "navigate书"
+                       and stats_params.get("tool") == "navigate书"
+                       and "shu" not in json.dumps(query_params, ensure_ascii=False)
+                       and (st.get("audit") or {}).get("filter_form", {}).get("tool") == "navigate书",
+                       {"requests": reqs,
+                        "model_tool": (st.get("audit") or {}).get("filter_form")})
+            s = ti()
+            self.check("ime_cancel.history_direct_query_clears_mark",
+                       (s == {} or (s.get("value") == "navigate书"
+                                    and s.get("marked_range") is None)), s)
+        finally:
+            d.quit()
+
+        # Settings: blur-then-save keeps a committed candidate; direct save
+        # restores the empty pre-composition text.
+        d, _ = self.start_fixture(fixture, "settings", "ime-cancel-settings-blur")
+        try:
+            d.cmd("focus settings-allowed-hosts")
+            s = d.cmd("ime commit 书").get("text_input") or {}
+            self.check("ime_cancel.settings_commit_candidate_before_blur",
+                       s.get("value") == "书", s)
+            s = d.cmd("ime mark shu").get("text_input") or {}
+            self.check("ime_cancel.settings_mark_before_blur",
+                       s.get("field") == "settings-allowed-hosts"
+                       and s.get("value") == "书shu"
+                       and s.get("marked_utf16") == [1, 4], s)
+            d.cmd("focus settings-allowed-origins")
+            st = d.state()
+            th = st.get("theme") or {}
+            form = (st.get("settings") or {}).get("form") or {}
+            self.check("ime_cancel.settings_blur_restores_committed_candidate",
+                       form.get("allowed_hosts") == "书"
+                       and (th.get("text_input") or {}).get("field") == "settings-allowed-origins",
+                       {"allowed_hosts": form.get("allowed_hosts"),
+                        "text_input": th.get("text_input")})
+            seq = st["model_meta"]["next_request_seq"]
+            self.click_header_control(d, "settings-save", 1280, 800,
+                                      "ime_cancel.settings_blur_then_save")
+            st = d.state()
+            update = latest_request(st, "SettingsUpdate")
+            reqs = self.requests_after(st, seq)
+            params = (update or {}).get("params") or {}
+            self.check("ime_cancel.settings_blur_then_save_only_confirmed_text",
+                       bool(reqs) and params.get("allowed_hosts") == ["书"]
+                       and "shu" not in json.dumps(params, ensure_ascii=False),
+                       {"requests": reqs, "allowed_hosts": params.get("allowed_hosts")})
+        finally:
+            d.quit()
+
+        d, _ = self.start_fixture(fixture, "settings", "ime-cancel-settings-direct")
+        try:
+            d.cmd("focus settings-allowed-hosts")
+            s = d.cmd("ime mark shu").get("text_input") or {}
+            self.check("ime_cancel.settings_direct_mark_before_save",
+                       s.get("field") == "settings-allowed-hosts"
+                       and s.get("value") == "shu"
+                       and s.get("marked_utf16") == [0, 3], s)
+            st = d.state()
+            seq = st["model_meta"]["next_request_seq"]
+            self.click_header_control(d, "settings-save", 1280, 800,
+                                      "ime_cancel.settings_direct_save")
+            st = d.state()
+            reqs = self.requests_after(st, seq)
+            update = latest_request(st, "SettingsUpdate")
+            params = (update or {}).get("params") or {}
+            form = (st.get("settings") or {}).get("form") or {}
+            self.check("ime_cancel.settings_direct_save_only_confirmed_text",
+                       bool(reqs) and params.get("allowed_hosts") == []
+                       and form.get("allowed_hosts") == ""
+                       and "shu" not in json.dumps(params, ensure_ascii=False),
+                       {"requests": reqs, "allowed_hosts": params.get("allowed_hosts"),
+                        "form_allowed_hosts": form.get("allowed_hosts")})
+            th = st.get("theme") or {}
+            s = th.get("text_input") or {}
+            self.check("ime_cancel.settings_direct_save_clears_mark",
+                       s == {} or (s.get("field") == "settings-allowed-hosts"
+                                   and s.get("value") == ""
+                                   and s.get("marked_range") is None), s)
+        finally:
+            d.quit()
+
+        # Keys: blur-then-create restores the original domain list; direct
+        # create keeps an explicitly committed extra domain.
+        d, _ = self.start_fixture(fixture, "keys", "ime-cancel-keys-blur")
+        try:
+            d.cmd("focus key-domains")
+            d.cmd("key end")
+            s = d.cmd("ime mark shu").get("text_input") or {}
+            self.check("ime_cancel.keys_mark_before_blur",
+                       s.get("field") == "key-domains"
+                       and s.get("value").endswith("*.internal.testshu")
+                       and s.get("marked_utf16") == [37, 40], s)
+            d.cmd("focus key-name")
+            st = d.state()
+            wizard = (st.get("keys") or {}).get("wizard") or {}
+            self.check("ime_cancel.keys_blur_restores_original_domains",
+                       wizard.get("allowed_domains") == "intranet.example.com, *.internal.test"
+                       and ((st.get("theme") or {}).get("text_input") or {}).get("field") == "key-name",
+                       {"allowed_domains": wizard.get("allowed_domains"),
+                        "text_input": (st.get("theme") or {}).get("text_input")})
+            seq = st["model_meta"]["next_request_seq"]
+            self.click_control(d, "keys-create-submit", 1280, 800,
+                               "ime_cancel.keys_blur_then_create")
+            st = d.state()
+            reqs = self.requests_after(st, seq)
+            create = next((r for r in reqs if r.get("kind") == "KeyCreate"), None)
+            params = (create or {}).get("params") or {}
+            self.check("ime_cancel.keys_blur_then_create_only_confirmed_text",
+                       bool(create)
+                       and params.get("allowed_domains") == ["intranet.example.com", "*.internal.test"]
+                       and "shu" not in json.dumps(params, ensure_ascii=False),
+                       {"requests": reqs, "allowed_domains": params.get("allowed_domains")})
+        finally:
+            d.quit()
+
+        d, _ = self.start_fixture(fixture, "keys", "ime-cancel-keys-direct")
+        try:
+            d.cmd("focus key-domains")
+            d.cmd("key end")
+            s = d.cmd("ime commit 额外.example").get("text_input") or {}
+            self.check("ime_cancel.keys_commit_candidate_before_direct",
+                       s.get("value") == "intranet.example.com, *.internal.test额外.example", s)
+            s = d.cmd("ime mark shu").get("text_input") or {}
+            self.check("ime_cancel.keys_direct_mark_before_create",
+                       s.get("value") == "intranet.example.com, *.internal.test额外.exampleshu"
+                       and s.get("marked_range") is not None, s)
+            st = d.state()
+            seq = st["model_meta"]["next_request_seq"]
+            self.click_control(d, "keys-create-submit", 1280, 800,
+                               "ime_cancel.keys_direct_create")
+            st = d.state()
+            reqs = self.requests_after(st, seq)
+            create = next((r for r in reqs if r.get("kind") == "KeyCreate"), None)
+            params = (create or {}).get("params") or {}
+            wizard = (st.get("keys") or {}).get("wizard") or {}
+            self.check("ime_cancel.keys_direct_create_only_confirmed_text",
+                       bool(create)
+                       and params.get("allowed_domains")
+                       == ["intranet.example.com", "*.internal.test额外.example"]
+                       and wizard.get("allowed_domains")
+                       == "intranet.example.com, *.internal.test额外.example"
+                       and "shu" not in json.dumps(params, ensure_ascii=False),
+                       {"requests": reqs, "allowed_domains": params.get("allowed_domains"),
+                        "wizard_domains": wizard.get("allowed_domains")})
         finally:
             d.quit()
 
@@ -4751,6 +4988,7 @@ def main():
             runner.run_ime_text_input(fixture)
             runner.run_ime_long_text_regressions(fixture)
             runner.run_ime_blur_refocus_regressions(fixture)
+            runner.run_ime_composition_cancel_regressions(fixture)
             if not args.skip_stress:
                 stress = Path(args.stress_fixture).resolve()
                 if stress.is_file():

@@ -728,12 +728,12 @@ fn render_filter_toolbar(
             .child(view.record_control_flex_none(
                 "audit-query",
                 super::button("audit-query", "查询", theme)
-                    .on_click(cx.listener(|view, _, _, cx| view.audit_query(cx))),
+                    .on_click(cx.listener(|view, _, window, cx| view.audit_query(window, cx))),
             ))
             .child(view.record_control_flex_none(
                 "audit-clear",
                 secondary_button("audit-clear", "清除", theme)
-                    .on_click(cx.listener(|view, _, _, cx| view.audit_clear_filters(cx))),
+                    .on_click(cx.listener(|view, _, window, cx| view.audit_clear_filters(window, cx))),
             ))
             .child(match_count_block(view, audit.page.total, theme));
         card = card.child(row);
@@ -850,12 +850,12 @@ fn render_filter_toolbar(
             .child(view.record_control_flex_none(
                 "audit-query",
                 super::button("audit-query", "查询", theme)
-                    .on_click(cx.listener(|view, _, _, cx| view.audit_query(cx))),
+                    .on_click(cx.listener(|view, _, window, cx| view.audit_query(window, cx))),
             ))
             .child(view.record_control_flex_none(
                 "audit-clear",
                 secondary_button("audit-clear", "清除", theme)
-                    .on_click(cx.listener(|view, _, _, cx| view.audit_clear_filters(cx))),
+                    .on_click(cx.listener(|view, _, window, cx| view.audit_clear_filters(window, cx))),
             ))
             .child(match_count_block(view, audit.page.total, theme));
         card = card.child(row);
@@ -976,7 +976,7 @@ pub(crate) fn render(
                     .child(view.record_control_flex_none(
                         "audit-refresh",
                         secondary_button("audit-refresh", "刷新", theme)
-                            .on_click(cx.listener(|view, _, _, cx| view.history_refresh(cx))),
+                            .on_click(cx.listener(|view, _, window, cx| view.history_refresh(window, cx))),
                     ))
                     .child(view.record_control_flex_none(
                         "audit-stats-refresh",

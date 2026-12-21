@@ -1169,7 +1169,7 @@ fn config_tab(
         .child(view.record_control_flex_none(
             "frp-save-draft",
             secondary_button("frp-save-draft", "保存草稿", theme)
-                .on_click(cx.listener(|view, _, _, cx| view.frp_save_draft(cx))),
+                .on_click(cx.listener(|view, _, window, cx| view.frp_save_draft(window, cx))),
         ))
         .child(view.record_control_flex_none(
             "frp-discard-draft",
@@ -1179,7 +1179,7 @@ fn config_tab(
         .child(view.record_control_flex_none(
             "frp-apply",
             button("frp-apply", "校验并应用", theme)
-                .on_click(cx.listener(|view, _, _, cx| view.frp_begin_apply(cx))),
+                .on_click(cx.listener(|view, _, window, cx| view.frp_begin_apply(window, cx))),
         ));
     if !frp.running {
         actions = actions.child(checkbox_row(
@@ -1353,7 +1353,7 @@ pub(crate) fn render_confirm_dialog(
                 .child(view.record_control_flex_none(
                     confirm_id.clone(),
                     confirm_button
-                        .on_click(cx.listener(|view, _, _, cx| view.frp_confirm_primary(cx))),
+                        .on_click(cx.listener(|view, _, window, cx| view.frp_confirm_primary(window, cx))),
                 )),
         );
     div()

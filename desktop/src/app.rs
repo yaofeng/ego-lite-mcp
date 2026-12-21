@@ -909,22 +909,35 @@ impl AppView {
         }
     }
 
-    /// End an active IME composition on `field` under the app's blur policy:
-    /// the marked text is **committed as ordinary text** (equivalent to the
-    /// platform `unmarkText` callback), the caret collapses to the end of the
-    /// former marked range, and the platform is notified when the field is
-    /// still focused. Returns true when a composition was active.
-    fn finish_field_composition(&mut self, field: FieldRef, window: Option<&mut Window>) -> bool {
-        let committed = self
+    /// End an active, unconfirmed IME composition on `field` by cancelling it:
+    /// restore the pre-composition text and selection into both the edit state
+    /// and the model buffer, clear the marked range, and notify the platform
+    /// when the field is still focused. Explicitly committed candidates have
+    /// already cleared the snapshot and are left untouched. Returns true when
+    /// an active composition was cancelled.
+    fn cancel_field_composition(&mut self, field: FieldRef, window: Option<&mut Window>) -> bool {
+        let Some(snapshot) = self
             .field_edits
             .get_mut(&field)
-            .is_some_and(FieldEdit::commit_composition);
-        if committed {
-            if let Some(window) = window {
-                self.notify_field_text_changed(field, window);
-            }
+            .and_then(FieldEdit::cancel_composition)
+        else {
+            return false;
+        };
+        let current = self.field_ref_value(field);
+        if current != snapshot.text {
+            self.replace_field_range_model(field, 0..current.len(), &snapshot.text);
         }
-        committed
+        if let Some(window) = window {
+            self.notify_field_text_changed(field, window);
+        }
+        true
+    }
+
+    fn cancel_active_field_composition(&mut self, window: Option<&mut Window>) -> bool {
+        let Some(field) = self.active_field_ref() else {
+            return false;
+        };
+        self.cancel_field_composition(field, window)
     }
 
     /// Reconcile the logical active field with the window's real keyboard
@@ -940,7 +953,7 @@ impl AppView {
             return;
         };
         if !self.field_ref_focus(field).is_focused(window) {
-            self.finish_field_composition(field, Some(window));
+            self.cancel_field_composition(field, Some(window));
             match field {
                 FieldRef::Text(id) => {
                     if self.focused_field == Some(id) {
@@ -954,9 +967,10 @@ impl AppView {
                 }
             }
         } else if deactivated {
-            // Losing window activation ends composition; keep the field
-            // focused so returning to the app can continue editing.
-            self.finish_field_composition(field, Some(window));
+            // Losing window activation cancels unconfirmed composition; keep
+            // the field focused so returning can continue from the restored
+            // text and selection.
+            self.cancel_field_composition(field, Some(window));
         }
     }
 
@@ -1026,7 +1040,7 @@ impl AppView {
             edit.text = new_value;
             edit.selected_range = caret..caret;
             edit.reversed = false;
-            edit.marked_range = None;
+            edit.clear_composition();
         }
         self.notify_field_text_changed(field, window);
         cx.notify();
@@ -1238,7 +1252,7 @@ impl AppView {
         let field = FieldRef::Text(id);
         let previous = self.active_field_ref();
         if let Some(prev) = previous {
-            self.finish_field_composition(prev, Some(window));
+            self.cancel_field_composition(prev, Some(window));
         }
         let was_active = previous == Some(field);
         let caret_offset = caret_from_point.and_then(|(position, _)| {
@@ -1256,7 +1270,7 @@ impl AppView {
                 .entry(field)
                 .or_insert_with(|| FieldEdit::new(&value));
             edit.sync(&value);
-            edit.marked_range = None;
+            edit.clear_composition();
             if extend_selection && was_active {
                 edit.select_to(offset);
             } else {
@@ -1385,7 +1399,7 @@ impl AppView {
             self.profile_dialog_return_focus = self.focused_field.take();
         }
         if let Some(field) = self.profile_dialog_return_focus {
-            self.finish_field_composition(FieldRef::Text(field), Some(window));
+            self.cancel_field_composition(FieldRef::Text(field), Some(window));
         }
         let handle = self.root_focus.clone();
         window.focus(&handle, cx);
@@ -1502,7 +1516,7 @@ impl AppView {
         if changed {
             self.reset_workspace_scroll();
             if let Some(field) = self.active_field_ref() {
-                self.finish_field_composition(field, None);
+                self.cancel_field_composition(field, None);
             }
             self.frp_address_focused = None;
             self.focused_field = None;
@@ -1637,6 +1651,9 @@ impl AppView {
     }
 
     pub(crate) fn create_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.cancel_active_field_composition(Some(window)) {
+            cx.notify();
+        }
         self.model.borrow_mut().submit_key_create();
         if self.model.borrow().keys.profile_dialog.is_some() {
             self.focus_profile_dialog(window, cx);
@@ -1672,6 +1689,9 @@ impl AppView {
     }
 
     pub(crate) fn save_key_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.cancel_active_field_composition(Some(window)) {
+            cx.notify();
+        }
         self.model.borrow_mut().submit_key_update();
         if self.model.borrow().keys.profile_dialog.is_some() {
             self.focus_profile_dialog(window, cx);
@@ -1869,7 +1889,7 @@ impl AppView {
         let field_ref = FieldRef::FrpAddress { index, field };
         let previous = self.active_field_ref();
         if let Some(prev) = previous {
-            self.finish_field_composition(prev, Some(window));
+            self.cancel_field_composition(prev, Some(window));
         }
         let was_active = previous == Some(field_ref);
         let caret_offset = caret_from_point.and_then(|(position, _)| {
@@ -1887,7 +1907,7 @@ impl AppView {
                 .entry(field_ref)
                 .or_insert_with(|| FieldEdit::new(&value));
             edit.sync(&value);
-            edit.marked_range = None;
+            edit.clear_composition();
             if extend_selection && was_active {
                 edit.select_to(offset);
             } else {
@@ -1924,7 +1944,7 @@ impl AppView {
         }
         let key = event.keystroke.key.as_str();
         if key == "escape" {
-            self.finish_field_composition(field_ref, Some(window));
+            self.cancel_field_composition(field_ref, Some(window));
             self.frp_address_focused = None;
             cx.stop_propagation();
             cx.notify();
@@ -1935,12 +1955,16 @@ impl AppView {
         }
     }
 
-    pub(crate) fn frp_save_draft(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn frp_save_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.cancel_active_field_composition(Some(window)) {
+            cx.notify();
+        }
         let result = self.model.borrow().frp_save_draft_request();
         match result {
             Ok(spec) => self.send_spec(cx, spec),
             Err(err) => self.fail_frp_form(cx, err),
         }
+        cx.notify();
     }
 
     pub(crate) fn frp_discard_draft(&mut self, cx: &mut Context<Self>) {
@@ -1968,7 +1992,10 @@ impl AppView {
         cx.notify();
     }
 
-    pub(crate) fn frp_begin_apply(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn frp_begin_apply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.cancel_active_field_composition(Some(window)) {
+            cx.notify();
+        }
         let validation = self.model.borrow().frp.validate(true);
         if let Err(err) = validation {
             self.fail_frp_form(cx, err);
@@ -1992,7 +2019,10 @@ impl AppView {
         cx.notify();
     }
 
-    pub(crate) fn frp_confirm_primary(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn frp_confirm_primary(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.cancel_active_field_composition(Some(window)) {
+            cx.notify();
+        }
         let some_confirm = self.model.borrow_mut().frp.pending_confirm.take();
         let Some(confirm) = some_confirm else {
             return;
@@ -2026,9 +2056,13 @@ impl AppView {
         );
     }
 
-    pub(crate) fn settings_save(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn settings_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.cancel_active_field_composition(Some(window)) {
+            cx.notify();
+        }
         let result = self.model.borrow().settings_update_request();
         self.send_opt(cx, Workspace::Settings, result);
+        cx.notify();
     }
 
     pub(crate) fn set_network_mode(&mut self, cx: &mut Context<Self>, mode: &str) {
@@ -2075,7 +2109,10 @@ impl AppView {
 
     // ---- audit / history actions -------------------------------------------
 
-    pub(crate) fn audit_query(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn audit_query(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.cancel_active_field_composition(Some(window)) {
+            cx.notify();
+        }
         let (query, stats) = {
             let mut m = self.model.borrow_mut();
             let q = m.audit_query_request();
@@ -2208,7 +2245,10 @@ impl AppView {
 
     /// Clear restores every condition to its default and immediately refreshes
     /// the unfiltered list/stats.
-    pub(crate) fn audit_clear_filters(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn audit_clear_filters(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.cancel_active_field_composition(Some(window)) {
+            cx.notify();
+        }
         let (query, stats) = {
             let mut m = self.model.borrow_mut();
             m.audit.filter_form.clear();
@@ -2225,7 +2265,10 @@ impl AppView {
 
     /// Manual refresh for the History workspace: re-query the applied filter
     /// plus stats and the sessions/approvals lists.
-    pub(crate) fn history_refresh(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn history_refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.cancel_active_field_composition(Some(window)) {
+            cx.notify();
+        }
         let specs = {
             let m = self.model.borrow();
             let mut specs = vec![m.audit_manual_refresh_request()];
@@ -2635,13 +2678,10 @@ impl EntityInputHandler for AppView {
         let Some(field) = self.active_field_ref() else {
             return;
         };
-        let had_marked = self
-            .field_edits
-            .get_mut(&field)
-            .and_then(|edit| edit.marked_range.take())
-            .is_some();
-        if had_marked {
-            self.notify_field_text_changed(field, window);
+        // The platform unmarks unconfirmed composition (for example on a
+        // click outside the input) without delivering a committed candidate.
+        // Cancel the pre-edit so raw composing text never becomes model text.
+        if self.cancel_field_composition(field, Some(window)) {
             cx.notify();
         }
     }
@@ -2666,7 +2706,7 @@ impl EntityInputHandler for AppView {
             edit.text = new_value;
             edit.selected_range = caret..caret;
             edit.reversed = false;
-            edit.marked_range = None;
+            edit.clear_composition();
         }
         self.notify_field_text_changed(field, window);
         cx.notify();
@@ -2684,19 +2724,25 @@ impl EntityInputHandler for AppView {
             return;
         };
         self.sync_field_edit(field);
+        let sanitized = text_edit::sanitize_single_line_input(new_text);
+        if sanitized.is_empty() {
+            // IME cleared the composition without committing a candidate.
+            if self.cancel_field_composition(field, Some(window)) {
+                cx.notify();
+            }
+            return;
+        }
+        if let Some(edit) = self.field_edits.get_mut(&field) {
+            edit.begin_composition();
+        }
         let value = self.field_ref_value(field);
         let range = self.ime_target_range(field, &value, range_utf16);
-        let sanitized = text_edit::sanitize_single_line_input(new_text);
         let new_value = self.replace_field_range_model(field, range.clone(), &sanitized);
         let marked_start = range.start;
         let marked_end = marked_start + sanitized.len();
         if let Some(edit) = self.field_edits.get_mut(&field) {
             edit.text = new_value.clone();
-            edit.marked_range = if sanitized.is_empty() {
-                None
-            } else {
-                Some(marked_start..marked_end)
-            };
+            edit.marked_range = Some(marked_start..marked_end);
             let mut selected = marked_end..marked_end;
             if let Some(relative) = new_selected_range_utf16 {
                 let base_utf16 = text_edit::byte_to_utf16_offset(&new_value, marked_start);
