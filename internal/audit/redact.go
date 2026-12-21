@@ -23,7 +23,10 @@ const (
 	MaxErrorTextBytes = 1024
 )
 
-var egomcpTokenPattern = regexp.MustCompile(`egomcp_[A-Za-z0-9_-]+`)
+var (
+	egomcpTokenPattern = regexp.MustCompile(`egomcp_[A-Za-z0-9_-]+`)
+	egofrpTokenPattern = regexp.MustCompile(`egofrp_[A-Za-z0-9_-]+`)
+)
 
 // Truncate limits s to at most maxBytes bytes without splitting a UTF-8 rune.
 func Truncate(s string, maxBytes int) string {
@@ -37,9 +40,11 @@ func Truncate(s string, maxBytes int) string {
 	return s[:cut]
 }
 
-// SanitizeErrorText removes API tokens and truncates to 1024 bytes.
+// SanitizeErrorText removes API tokens and frps access tokens and truncates to
+// 1024 bytes.
 func SanitizeErrorText(s string) string {
 	s = egomcpTokenPattern.ReplaceAllString(s, "egomcp_<redacted>")
+	s = egofrpTokenPattern.ReplaceAllString(s, "egofrp_<redacted>")
 	return Truncate(s, MaxErrorTextBytes)
 }
 
@@ -245,6 +250,9 @@ var resultSummaryAllowlist = map[string][]string{
 	"file_upload":    {"session_id", "name", "root_label", "size_bytes", "sha256"},
 	"file_download":  {"session_id", "name", "size_bytes", "sha256", "request_canceled", "underlying_transfer", "delivered"},
 	"batch_steps":    {"session_id", "total", "succeeded", "failed", "skipped", "stopped_early", "ok", "error_code"},
+	// frp_access_info never stores the token or generated frpc configs; only
+	// safe status/count scalars.
+	"frp_access_info": {"ok", "code", "frps_status", "frps_running", "address_count", "credential_access", "token_restricted", "token_configured", "frps_version"},
 }
 
 func summaryScalar(v any) bool {

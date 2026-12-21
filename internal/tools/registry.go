@@ -10,6 +10,7 @@ import (
 
 	"github.com/yaofeng/ego-lite-mcp/internal/audit"
 	"github.com/yaofeng/ego-lite-mcp/internal/config"
+	"github.com/yaofeng/ego-lite-mcp/internal/frp"
 	"github.com/yaofeng/ego-lite-mcp/internal/policy"
 	"github.com/yaofeng/ego-lite-mcp/internal/session"
 )
@@ -55,6 +56,7 @@ type Call struct {
 // Deps are the shared dependencies of the tool registry.
 type Deps struct {
 	Sessions                *session.Manager
+	FRP                     *frp.Manager
 	Audit                   *audit.Recorder
 	Screenshots             *audit.ScreenshotStore
 	DataDir                 string
@@ -188,6 +190,8 @@ func (r *Registry) CallTool(ctx context.Context, call Call, tool string, rawArgs
 		return r.sessionCreate(ctx, call)
 	case "session_list":
 		return r.sessionList(call)
+	case "frp_access_info":
+		return r.frpAccessInfo(call)
 	}
 	var base struct {
 		BrowserSessionID string `json:"browser_session_id"`

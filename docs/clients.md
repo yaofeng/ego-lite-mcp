@@ -7,7 +7,7 @@
 1. 本机或代理后运行 EgoLite MCP sidecar（见 `docs/remote-access.md`）。
 2. 管理端创建 API Key（GUI“API Key”工作区或 IPC `keys.create`），记录一次性 secret（形如 `egomcp_<id>_<secret>`）。
 3. 确认 Key 的 Profile 绑定是运行时 Profile ID（如 `Default`），并按需授予 scopes / 高级能力 / 允许域名。
-4. Key 默认暴露 18 个核心工具；四项高级能力默认关闭，开启需风险确认（`advanced_ack`）并在客户端重新 `tools/list` 后为 22 个工具。
+4. Key 默认暴露 19 个核心工具（含 `frp_access_info`）；五项高级能力默认关闭，开启需风险确认（`advanced_ack`）并在客户端重新 `tools/list` 后为 23 个工具。需要读取内嵌 frps 接入 Token 的客户端 Key 需额外开启 `frp_credentials`（见 `docs/frp-server.md`）。
 
 ## 2. 通用连接信息
 
@@ -59,10 +59,10 @@ claude mcp get egolite # Type: http / Status: Connected / Authorization [REDACTE
 ### 3.3 无头全链路实测（已通过）
 
 ```bash
-# 18 个核心工具授予给本次无头调用；实际工具名带前缀 mcp__egolite__*
+# 19 个核心工具授予给本次无头调用；实际工具名带前缀 mcp__egolite__*
 claude -p --output-format stream-json --verbose \
   --mcp-config <CLAUDE_CONFIG_DIR>/.claude.json --strict-mcp-config \
-  --allowedTools <18 core tools> \
+  --allowedTools <19 core tools> \
   "<任务提示>"
 ```
 

@@ -12,11 +12,12 @@
 ## 2. Scopes 与高级能力
 
 - 五个核心 scope：`session`、`read`、`action`、`batch`、`handoff`（默认新 Key 全开）。
-- 四个高级能力开关默认全部关闭，创建/更新 Key 时开启任一项必须同时提供 `advanced_ack=true`（GUI 需勾选风险确认）；关闭高级能力无需 ack。变更后下一次 MCP 调用立即生效（已排队调用重新鉴权）。
+- 五个高级能力开关默认全部关闭，创建/更新 Key 时开启任一项必须同时提供 `advanced_ack=true`（GUI 需勾选风险确认）；关闭高级能力无需 ack。变更后下一次 MCP 调用立即生效（已排队调用重新鉴权）。
   - `page_script` → `page_evaluate`：在页面上下文执行字符串表达式/脚本，读取或修改页面数据；审计只记录表达式 SHA-256 与长度、结果哈希与字节数。
   - `cdp` → `cdp_command`：仅允许 9 个白名单 CDP 方法（见 `docs/tool-matrix.md`）；参数字段按方法限制，结果上限 256 KiB。
   - `file_upload` → `file_upload`：仅允许上传配置的 `upload_roots` 内的普通文件；每次调用复制到独立暂存（0600），上传后清理。
   - `file_download` → `file_download`：仅写入 `download_root/<session_id>/`，每次请求独立暂存，只有运行时成功、未被取消且交付前复核仍具权限时才原子交付；失败/取消/迟到写入不交付。
+  - `frp_credentials` → 解锁核心读工具 `frp_access_info` 的凭据字段：默认（无此能力）调用仅返回已生效接入地址/端口、认证方式、TLS 要求等生成 frpc 配置所需的公开参数，`auth.token`/`auth_token` 为 `null`、`config_toml` 中为 `auth.token = "<restricted>"`，并标记 `token_restricted=true`；具备该能力的 Key 额外获得明文 frps 接入 Token 与完整 `frpc.configs[].config_toml`。该能力与 MCP API Key 完全独立；授权变更在下一次调用（含已排队调用重新鉴权）立即生效，撤销后不再返回明文。
 - 高级工具不依赖核心 scope，仅由对应能力开关控制。
 
 ## 3. 允许域名（allowed_domains）
@@ -38,13 +39,14 @@
 - `file_upload`：仅存 `local_path_basename`、selector/ref/snapshot_id（不存绝对路径/内容）。
 - `file_download`/`navigate`：URL 去除 query/fragment 值，仅保留 `?<redacted:N_params>`/`#<redacted:N_chars>`。
 - `batch_steps`：顶层仅存 `step_count`、`stop_on_error` 与每步 `tool` + 该子工具脱敏后的 `args_redacted`（fill 值、page_evaluate 表达式等按子工具规则脱敏）。
-- 其他参数原样存但不含页面内容；所有字段经 token 模式清洗（`egomcp_…` → 红字）并限制 8 KiB。
+- 其他参数原样存但不含页面内容；所有字段经 token 模式清洗（`egomcp_…` → `egomcp_<redacted>`，frps 接入 Token 模式 `egofrp_…` → `egofrp_<redacted>`）并限制 8 KiB。错误文本同样经 `SanitizeErrorText` 清洗，日志、事件（含 `frp.updated`）、桌面 IPC 状态接口均不返回明文接入 Token（仅 `token_configured`/`token_masked` 或脱敏占位）。
 
 **结果摘要（`result_summary`）按工具白名单**（仅允许列出的元数据；未知工具为 `{}`）：
 - `snapshot`：`session_id`、`snapshot_id`、`snapshot_len`（绝不存快照正文/页面文本）。
 - `page_evaluate`：`session_id`、`size_bytes`、`await_promise`、`result_sha256`、`result_bytes`（不存结果内容）。
 - `extract`：`session_id`、`mode`、`item_count`、`next_cursor`（不存 items/正文）。
 - `batch_steps`：`session_id`、`total`、`succeeded`、`failed`、`skipped`、`stopped_early`、`ok`、`error_code`（不存 steps 结果/错误消息）。
+- `frp_access_info`：仅存安全标量 `ok`、`code`、`frps_status`、`frps_running`、`address_count`、`credential_access`、`token_restricted`、`token_configured`、`frps_version`；绝不保存接入地址列表、Token、生成配置或警告文本。
 - `click`：`session_id`、`action`、`ref`、`selector`；`fill`：`session_id`、`action`、`submitted`、`ref`、`selector`；`cdp_command`：`session_id`、`method`、`size_bytes`；`navigate`/`page_info`：`session_id`、`state`、脱敏 URL、`title_len`；`tabs_list`：`tab_count`、`active_tab_id`；其它工具见 `internal/audit/redact.go` 的 `resultSummaryAllowlist`。
 - **错误路径**同样走白名单：只保留 `error_code` 及允许的标量（如下载的 `request_canceled`/`underlying_transfer`/`delivered`），绝不保存 `message` 或页面正文。禁止把页面 DOM/文本、求值结果、提取内容或错误原文写入审计。
 

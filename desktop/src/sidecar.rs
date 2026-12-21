@@ -343,6 +343,7 @@ fn response_into_result(response: Response) -> Result<Value, SidecarError> {
         Ok(response.result.unwrap_or(Value::Null))
     } else {
         Err(SidecarError::Remote(response.error.unwrap_or_else(|| IpcError {
+            field: None,
             code: "unknown_error".to_string(),
             message: "sidecar returned ok=false without an error object".to_string(),
         })))

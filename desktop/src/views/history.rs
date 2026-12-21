@@ -1014,7 +1014,11 @@ pub(crate) fn render(
                         StatusTone::Warning,
                         theme,
                     ))
-                    .child(stat_tile("平均耗时", avg, StatusTone::Neutral, theme)),
+                    .child(view.record_control_in_wrapper(
+                        "history-stat-avg",
+                        div().flex_1().min_w(px(0.0)).flex(),
+                        stat_tile("平均耗时", avg, StatusTone::Neutral, theme),
+                    )),
             )
             .child(
                 faint(

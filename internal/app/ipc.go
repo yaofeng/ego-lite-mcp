@@ -15,6 +15,7 @@ import (
 	"github.com/yaofeng/ego-lite-mcp/internal/auth"
 	"github.com/yaofeng/ego-lite-mcp/internal/buildinfo"
 	"github.com/yaofeng/ego-lite-mcp/internal/ego"
+	"github.com/yaofeng/ego-lite-mcp/internal/frp"
 	"github.com/yaofeng/ego-lite-mcp/internal/ipc"
 	"github.com/yaofeng/ego-lite-mcp/internal/policy"
 	"github.com/yaofeng/ego-lite-mcp/internal/session"
@@ -28,6 +29,53 @@ func toolErrToIPC(terr *policy.ToolError) *ipc.Error {
 		return ipcError("internal_error", "unknown error")
 	}
 	return ipcError(terr.Code, terr.Message)
+}
+
+func frpErrToIPC(ferr *frp.Error) *ipc.Error {
+	if ferr == nil {
+		return ipcError("internal_error", "unknown error")
+	}
+	return &ipc.Error{Code: ferr.Code, Message: ferr.Message, Field: ferr.Field}
+}
+
+// parseFRPDraftParams accepts either a bare draft payload, {"draft": {...}} or
+// nil (when the caller wants to act on the already saved draft).
+func parseFRPDraftParams(params json.RawMessage) (*frp.DraftInput, *ipc.Error) {
+	trimmed := strings.TrimSpace(string(params))
+	if trimmed == "" || trimmed == "null" || trimmed == "{}" {
+		return nil, nil
+	}
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(params, &raw); err != nil {
+		return nil, ipcError("invalid_params", "invalid frp config payload")
+	}
+	if draftRaw, ok := raw["draft"]; ok && strings.TrimSpace(string(draftRaw)) != "null" {
+		var in frp.DraftInput
+		if err := json.Unmarshal(draftRaw, &in); err != nil {
+			return nil, ipcError("invalid_params", "invalid frp draft payload")
+		}
+		return &in, nil
+	}
+	for _, k := range []string{"listen_host", "listen_port", "proxy_bind_host", "tls_force", "allowed_ports", "http_port", "https_port", "external_addresses"} {
+		if _, ok := raw[k]; ok {
+			var in frp.DraftInput
+			if err := json.Unmarshal(params, &in); err != nil {
+				return nil, ipcError("invalid_params", "invalid frp draft payload")
+			}
+			return &in, nil
+		}
+	}
+	return nil, nil
+}
+
+func frpApplyStart(params json.RawMessage) bool {
+	var p struct {
+		Start *bool `json:"start"`
+	}
+	if err := json.Unmarshal(params, &p); err == nil && p.Start != nil {
+		return *p.Start
+	}
+	return false
 }
 
 // DispatchIPC implements every local IPC method (v=1).
@@ -177,6 +225,75 @@ func (a *App) DispatchIPC(ctx context.Context, method string, params json.RawMes
 			return nil, toolErrToIPC(terr)
 		}
 		return map[string]any{"approval": approvalMetadata(ap), "session": sessionMetadata(sess)}, nil
+	case "frp.get":
+		return map[string]any{"state": a.frp.Get()}, nil
+	case "frp.refresh":
+		return map[string]any{"state": a.frp.Refresh()}, nil
+	case "frp.save_draft":
+		in, perr := parseFRPDraftParams(params)
+		if perr != nil {
+			return nil, perr
+		}
+		if in == nil {
+			return nil, ipcError("invalid_params", "frp draft fields are required")
+		}
+		state, ferr := a.frp.SaveDraft(*in)
+		if ferr != nil {
+			return nil, frpErrToIPC(ferr)
+		}
+		return map[string]any{"state": state}, nil
+	case "frp.discard_draft":
+		state, ferr := a.frp.DiscardDraft()
+		if ferr != nil {
+			return nil, frpErrToIPC(ferr)
+		}
+		return map[string]any{"state": state}, nil
+	case "frp.generate_token":
+		state, token, ferr := a.frp.GenerateToken()
+		if ferr != nil {
+			return nil, frpErrToIPC(ferr)
+		}
+		return map[string]any{"state": state, "token": token}, nil
+	case "frp.apply":
+		in, perr := parseFRPDraftParams(params)
+		if perr != nil {
+			return nil, perr
+		}
+		var state frp.StateView
+		var ferr *frp.Error
+		if in == nil {
+			state, ferr = a.frp.ApplyDraft(frpApplyStart(params))
+		} else {
+			state, ferr = a.frp.Apply(*in, frpApplyStart(params))
+		}
+		if ferr != nil {
+			return nil, frpErrToIPC(ferr)
+		}
+		return map[string]any{"state": state}, nil
+	case "frp.start":
+		state, ferr := a.frp.Start()
+		if ferr != nil {
+			return nil, frpErrToIPC(ferr)
+		}
+		return map[string]any{"state": state}, nil
+	case "frp.stop":
+		state, ferr := a.frp.Stop()
+		if ferr != nil {
+			return nil, frpErrToIPC(ferr)
+		}
+		return map[string]any{"state": state}, nil
+	case "frp.restart":
+		state, ferr := a.frp.Restart()
+		if ferr != nil {
+			return nil, frpErrToIPC(ferr)
+		}
+		return map[string]any{"state": state}, nil
+	case "frp.restore_and_start":
+		state, ferr := a.frp.RestoreAndStart()
+		if ferr != nil {
+			return nil, frpErrToIPC(ferr)
+		}
+		return map[string]any{"state": state}, nil
 	case "audit.query":
 		var f store.AuditFilter
 		if err := json.Unmarshal(params, &f); err != nil {
@@ -396,7 +513,7 @@ func (a *App) ipcKeyCreate(ctx context.Context, params json.RawMessage) (any, *i
 	if p.Profile == "" {
 		p.Profile = "Default"
 	}
-	if (p.Advanced.PageScript || p.Advanced.CDP || p.Advanced.FileUpload || p.Advanced.FileDownload) && !p.AdvancedAck {
+	if (p.Advanced.PageScript || p.Advanced.CDP || p.Advanced.FileUpload || p.Advanced.FileDownload || p.Advanced.FRPCredentials) && !p.AdvancedAck {
 		return nil, ipcError("advanced_ack_required", "enabling advanced capabilities requires advanced_ack=true after risk confirmation")
 	}
 	perm := policy.Permission{Scopes: p.Scopes, Advanced: p.Advanced, AllowedDomains: p.AllowedDomains, Profile: p.Profile}
@@ -466,7 +583,8 @@ func (a *App) ipcKeyUpdate(ctx context.Context, params json.RawMessage) (any, *i
 		enabling := (!oldPerm.Advanced.PageScript && p.Advanced.PageScript) ||
 			(!oldPerm.Advanced.CDP && p.Advanced.CDP) ||
 			(!oldPerm.Advanced.FileUpload && p.Advanced.FileUpload) ||
-			(!oldPerm.Advanced.FileDownload && p.Advanced.FileDownload)
+			(!oldPerm.Advanced.FileDownload && p.Advanced.FileDownload) ||
+			(!oldPerm.Advanced.FRPCredentials && p.Advanced.FRPCredentials)
 		if enabling && !p.AdvancedAck {
 			return nil, ipcError("advanced_ack_required", "enabling advanced capabilities requires advanced_ack=true after risk confirmation")
 		}

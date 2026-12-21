@@ -30,6 +30,8 @@ pub struct Response {
 pub struct IpcError {
     pub code: String,
     pub message: String,
+    #[serde(default)]
+    pub field: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

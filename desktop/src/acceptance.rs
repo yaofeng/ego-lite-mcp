@@ -856,6 +856,7 @@ pub fn run_cli() {
                     "overview" => Some(crate::model::Workspace::Overview),
                     "keys" => Some(crate::model::Workspace::Keys),
                     "settings" => Some(crate::model::Workspace::Settings),
+                    "tunnel" => Some(crate::model::Workspace::Tunnel),
                     "history" => Some(crate::model::Workspace::History),
                     _ => None,
                 };
@@ -939,7 +940,7 @@ pub fn run_cli() {
                         } else {
                             let code = v.get("error_code").and_then(|x| x.as_str()).unwrap_or("stale_error").to_string();
                             let message = v.get("error_message").and_then(|x| x.as_str()).unwrap_or("stale error response").to_string();
-                            Err(SidecarError::Remote(IpcError { code, message }))
+                            Err(SidecarError::Remote(IpcError { field: None, code, message }))
                         };
                         let seq = spec.seq;
                         {

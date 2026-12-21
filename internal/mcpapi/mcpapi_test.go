@@ -358,8 +358,8 @@ func TestStateless20260728(t *testing.T) {
 		t.Errorf("stateless response must not include Mcp-Session-Id, got %q", sid)
 	}
 	names := toolNamesFromResult(t, parseRPC(t, rr))
-	if len(names) != 18 {
-		t.Errorf("default tools/list count = %d, want 18 (%v)", len(names), names)
+	if len(names) != 19 {
+		t.Errorf("default tools/list count = %d, want 19 (%v)", len(names), names)
 	}
 	if hasTool(names, "page_evaluate") || hasTool(names, "cdp_command") || hasTool(names, "file_upload") || hasTool(names, "file_download") {
 		t.Errorf("advanced tools visible by default: %v", names)
@@ -372,7 +372,7 @@ func TestStateless20260728(t *testing.T) {
 	if rrJSON.resp.StatusCode != 200 || !strings.Contains(rrJSON.resp.Header.Get("Content-Type"), "application/json") {
 		t.Errorf("JSON accept: status=%d ct=%q body=%s", rrJSON.resp.StatusCode, rrJSON.resp.Header.Get("Content-Type"), rrJSON.body)
 	}
-	if names := toolNamesFromResult(t, parseRPC(t, rrJSON)); len(names) != 18 {
+	if names := toolNamesFromResult(t, parseRPC(t, rrJSON)); len(names) != 19 {
 		t.Errorf("json tools/list count = %d", len(names))
 	}
 
@@ -442,8 +442,8 @@ func TestStateless20260728(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SDK ListTools: %v", err)
 	}
-	if len(listRes.Tools) != 18 {
-		t.Errorf("SDK tools count = %d, want 18", len(listRes.Tools))
+	if len(listRes.Tools) != 19 {
+		t.Errorf("SDK tools count = %d, want 19", len(listRes.Tools))
 	}
 	callRes, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "session_create", Arguments: map[string]any{}})
 	if err != nil {
@@ -500,8 +500,8 @@ func TestStatefulOldVersions(t *testing.T) {
 			if rrList.resp.StatusCode != 200 {
 				t.Fatalf("tools/list status=%d body=%s", rrList.resp.StatusCode, rrList.body)
 			}
-			if names := toolNamesFromResult(t, parseRPC(t, rrList)); len(names) != 18 {
-				t.Errorf("tools count = %d, want 18", len(names))
+			if names := toolNamesFromResult(t, parseRPC(t, rrList)); len(names) != 19 {
+				t.Errorf("tools count = %d, want 19", len(names))
 			}
 			// tools/call through stateful session.
 			rrCall := ts.rawDo(http.MethodPost, ts.token, map[string]string{
@@ -597,22 +597,22 @@ func TestToolsListFiltered(t *testing.T) {
 		}
 		return toolNamesFromResult(t, parseRPC(t, rr))
 	}
-	if names := listStateless(ts.token); len(names) != 18 {
+	if names := listStateless(ts.token); len(names) != 19 {
 		t.Errorf("default = %d tools", len(names))
 	}
-	// Enable page_script + cdp: 20 tools.
+	// Enable page_script + cdp: 21 tools.
 	perm := ts.perm
 	perm.Advanced.PageScript = true
 	perm.Advanced.CDP = true
 	ts.setPerm(ts.keyID, perm)
 	names := listStateless(ts.token)
-	if len(names) != 20 || !hasTool(names, "page_evaluate") || !hasTool(names, "cdp_command") || hasTool(names, "file_upload") {
+	if len(names) != 21 || !hasTool(names, "page_evaluate") || !hasTool(names, "cdp_command") || hasTool(names, "file_upload") {
 		t.Errorf("page_script+cdp tools = %d %v", len(names), names)
 	}
-	// All advanced: 22 tools.
-	perm.Advanced = policy.Advanced{PageScript: true, CDP: true, FileUpload: true, FileDownload: true}
+	// All advanced: 23 tools.
+	perm.Advanced = policy.Advanced{PageScript: true, CDP: true, FileUpload: true, FileDownload: true, FRPCredentials: true}
 	ts.setPerm(ts.keyID, perm)
-	if names := listStateless(ts.token); len(names) != 22 {
+	if names := listStateless(ts.token); len(names) != 23 {
 		t.Errorf("all advanced = %d tools", len(names))
 	}
 	// Removing page_script takes effect on the next request, including an
@@ -630,7 +630,7 @@ func TestToolsListFiltered(t *testing.T) {
 		t.Fatalf("stateful tools/list status=%d body=%s", rrList.resp.StatusCode, rrList.body)
 	}
 	stateNames := toolNamesFromResult(t, parseRPC(t, rrList))
-	if len(stateNames) != 21 || hasTool(stateNames, "page_evaluate") {
+	if len(stateNames) != 22 || hasTool(stateNames, "page_evaluate") {
 		t.Errorf("stateful tools/list after revocation = %d tools (page_evaluate present=%v)", len(stateNames), hasTool(stateNames, "page_evaluate"))
 	}
 }

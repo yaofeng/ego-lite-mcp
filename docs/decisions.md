@@ -8,6 +8,13 @@ M0 启动，按开发计划执行，并确认以下裁决：
 - **CDP 白名单**：在计划 R-ADV-3 的 10 个方法基础上**移除 `Network.getCookies`**，其余 9 个方法保留：`Browser.getVersion`、`Page.getLayoutMetrics`、`Page.getNavigationHistory`、`DOM.getDocument`、`DOM.describeNode`、`DOM.getBoxModel`、`CSS.getComputedStyleForNode`、`Performance.getMetrics`、`Runtime.getHeapUsage`。Task 6/13 的白名单、测试表和文档不得再包含 `Network.getCookies` 及其 cookie 脱敏分支（`cookie_values_redacted` 字段保留为恒 `false` 或按实现需要省略，不得放宽白名单）。
 - **协议兼容**：以官方 SDK（`github.com/modelcontextprotocol/go-sdk v1.9.1`）和 Codex / Claude Code 客户端实测为准；Task 9/20 记录协商结果，不额外自造版本。
 
+## PPY-49 内网穿透实现裁决（软件开发智能体, 2026-12-21）
+
+- **内嵌方式**：直接以 Go 库内嵌官方 `github.com/fatedier/frp v0.72.1`（`frpserver.NewService`），不引入外部 frps 二进制；frps 日志初始化到数据目录 `logs/frps.log` 并脱敏；admin API 仅绑定回环临时端口，由 `internal/frp.Manager` 拉取快照并缓存客户端/代理记录。
+- **配置模型**：持久化 `{draft, applied}` 两份 `Config`；草稿仅影响下一次应用，已生效配置驱动运行中的 frps 与 `frp_access_info`。`external_addresses[]` 为人工配置的多条 frpc 对外接入地址（host/port/label/enabled），与 `listen_host`/`listen_port`（frps 本机接入监听，必须为明确本机 IP）分开校验；`frpc` 生成配置恒启用 `transport.tls.enable=true`，frps 默认 `tls_force=true`。
+- **凭据隔离**：frps 接入 Token 使用独立前缀 `egofrp_`，与 MCP API Key（`egomcp_`）分离；`GenerateToken` 仅响应返回一次明文并写入草稿；桌面 IPC 状态/事件仅暴露 `token_configured`/`token_masked`。`frp_access_info` 核心 `read` 工具基于已生效配置返回全部启用接入地址、监听/端口范围/TLS/认证方式与每个地址的 `frpc.configs[]`；仅当 Key 具备 `frp_credentials` 高级能力时返回明文 `auth.token`/`auth_token` 与完整 `config_toml`，否则为 `null` 与 `<restricted>`；每次调用重新读取权限，撤销立即生效。
+- **脱敏**：`audit` 的参数/错误/结果摘要统一清洗 `egomcp_`/`egofrp_` 模式；`frp_access_info` 结果摘要仅保留安全标量白名单；`frp.updated` 事件与日志不携带 Token。
+
 ## M0 / S1 rulings (软件开发智能体, 2026-12-18)
 
 1. **仓库状态**：GitHub 仓库 `yaofeng/ego-lite-mcp` 存在但为空（`gh repo view` 返回 `isEmpty: true`，`git ls-remote` 无任何引用）。`multica repo checkout` 因 bare 缓存无可用引用失败（`cannot resolve default branch ... no usable refs`）。处理：在工作目录内以独立目录 `ego-lite-mcp/` 初始化仓库并按计划提交，推送 `main`，同时在验收评论附源码包。若后续需要改为主干分支保护流程，可从当前 `main` 切分支。

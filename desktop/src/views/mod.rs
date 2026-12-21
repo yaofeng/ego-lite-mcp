@@ -5,6 +5,7 @@
 //! the views.
 
 pub mod approval;
+pub mod frp;
 pub mod history;
 pub mod keys;
 pub mod notifications;
@@ -485,6 +486,7 @@ pub(crate) fn render_workspace(
             overview::render(view, model, theme, cx, window_width).into_any_element()
         }
         crate::model::Workspace::Keys => keys::render(view, model, theme, cx).into_any_element(),
+        crate::model::Workspace::Tunnel => frp::render(view, model, theme, cx).into_any_element(),
         crate::model::Workspace::Settings => {
             settings::render(view, model, theme, cx, window_width).into_any_element()
         }

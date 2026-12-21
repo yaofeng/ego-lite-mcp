@@ -122,7 +122,7 @@ func (s *Server) handleLine(ctx context.Context, line []byte) {
 		defer s.wg.Done()
 		result, err := s.handler(ctx, req.Method, req.Params)
 		if err != nil {
-			s.writeLine(NewErrorResponse(req.ID, err.Code, err.Message))
+			s.writeLine(Response{V: Version, ID: req.ID, OK: false, Error: err})
 			return
 		}
 		s.writeLine(NewOKResponse(req.ID, result))
