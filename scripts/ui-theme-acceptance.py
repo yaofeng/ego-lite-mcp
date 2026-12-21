@@ -3404,6 +3404,298 @@ class Runner:
         finally:
             d.quit()
 
+    def run_ppy53_port_width_acceptance(self, fixture):
+        """PPY-53 follow-up: narrow the listen-port field to fit seven digits
+        (keeping shared padding and existing port validation) and cover the
+        900px/899px layout plus full-IPv6 regression after the width change."""
+        fix = json.loads(Path(fixture).read_text(encoding="utf-8"))
+        base_settings = json.loads(json.dumps(fix["settings"]["settings"]))
+        FULL = "2001:0db8:85a3:0000:0000:8a2e:0370:7334"
+        H = 800
+
+        for W in (900, 899):
+            prefix = "ppy53.port-%d" % W
+
+            def make_settings(**overrides):
+                obj = json.loads(json.dumps(base_settings))
+                obj.update(overrides)
+                return obj
+
+            def payload(settings, url, listen_addr):
+                return {"settings": settings, "url": url, "listen_addr": listen_addr,
+                        "local_url": url}
+
+            d, _ = self.start_fixture(fixture, "settings",
+                                      "ppy53-port-%d" % W,
+                                      width=W, height=H)
+            try:
+                d.theme("light")
+                # Initial 900px two-half / 899px stacked layout with narrow port.
+                self.scroll_workspace_to_control(d, "field-settings-host", W, H)
+                lay = d.layout()
+                cb = lay.get("control_bounds") or {}
+                row = cb.get("settings-listen-row")
+                host = cb.get("field-settings-host")
+                port = cb.get("field-settings-port")
+                ext = cb.get("field-settings-external-url")
+                wh = cb.get("settings-whitelist-row")
+                hosts = cb.get("field-settings-allowed-hosts")
+                origins = cb.get("field-settings-allowed-origins")
+                base_ok = (bool(row) and bool(host) and bool(port) and bool(ext)
+                           and bool(wh) and bool(hosts) and bool(origins)
+                           and abs(port["w"] - 80.0) <= 0.5
+                           and port["w"] < 120.0
+                           and abs(host["h"] - 35.5) <= 0.5
+                           and abs(port["h"] - 35.5) <= 0.5
+                           and abs(ext["h"] - 35.5) <= 0.5
+                           and abs(host["y0"] - port["y0"]) <= 0.5
+                           and host["x1"] <= port["x0"] - 4.0
+                           and abs(host["x0"] - row["x0"]) <= 0.5
+                           and port["x1"] <= row["x1"] + 1.0)
+                if W >= 900:
+                    aligned = (base_ok
+                               and row["h"] <= 62.0
+                               and abs(ext["y0"] - host["y0"]) <= 0.5
+                               and port["x1"] <= ext["x0"] - 4.0
+                               and abs(host["x0"] - hosts["x0"]) <= 0.5
+                               and abs(port["x1"] - hosts["x1"]) <= 1.0
+                               and abs(ext["x0"] - origins["x0"]) <= 0.5
+                               and abs(ext["x1"] - origins["x1"]) <= 1.0
+                               and abs(wh["x0"] - row["x0"]) <= 0.5
+                               and abs(wh["x1"] - row["x1"]) <= 1.0)
+                else:
+                    aligned = (base_ok
+                               and abs(port["x1"] - row["x1"]) <= 1.0
+                               and ext["y0"] > host["y1"] + 1.0
+                               and abs(ext["x0"] - row["x0"]) <= 0.5
+                               and abs(ext["x1"] - row["x1"]) <= 1.0
+                               and abs(hosts["x0"] - row["x0"]) <= 0.5
+                               and abs(origins["x1"] - row["x1"]) <= 1.0)
+                self.check(prefix + ".initial_layout_port_narrowed_aligned",
+                           aligned,
+                           {"row": row, "host": host, "port": port,
+                            "external": ext, "whitelist_row": wh,
+                            "hosts": hosts, "origins": origins})
+                row_h = row["h"] if row else 0.0
+
+                # Seven digits occupy the narrowed port field on one line while
+                # the existing range validation still rejects the value.
+                self.check(prefix + ".port_focused_before_typing",
+                           (d.state().get("theme") or {}).get("focused_field") == "settings-port",
+                           d.state().get("theme"))
+                d.type_text("57")
+                st = d.state()
+                lay = d.layout()
+                cb = lay.get("control_bounds") or {}
+                port7 = cb.get("field-settings-port")
+                row7 = cb.get("settings-listen-row")
+                validation = st["settings"].get("validation_error") or ""
+                self.check(prefix + ".seven_digits_visible_validation_preserved",
+                           st["settings"]["form"]["listen_port"] == "3899957"
+                           and "invalid_listen_port" in validation
+                           and "3899957" in validation
+                           and bool(port7) and bool(row7)
+                           and abs(port7["w"] - 80.0) <= 0.5
+                           and abs(port7["h"] - 35.5) <= 0.5
+                           and abs(row7["h"] - row_h) <= 0.5,
+                           {"form": st["settings"]["form"],
+                            "validation_error": validation,
+                            "port": port7, "row": row7,
+                            "baseline_row_h": row_h})
+                shot_path = self.out / "screenshots" / "settings" / (
+                    "%dx800-port-seven-digits.png" % W)
+                shot_path.parent.mkdir(parents=True, exist_ok=True)
+                shot = d.shot(str(shot_path))
+                self.check(prefix + ".seven_digits_screenshot_dims",
+                           shot.get("dims") == [W * 2, H * 2], shot)
+                self.artifacts.setdefault("settings_screenshots", []).append(
+                    shot_path.name)
+                d.cmd("key backspace")
+                d.cmd("key backspace")
+                self.check(prefix + ".port_restored_after_seven_digit_test",
+                           d.state()["settings"]["form"]["listen_port"] == "38999",
+                           {"form": d.state()["settings"]["form"]})
+
+                self.scroll_workspace_to_control(d, "net-mode-vpn", W, H)
+                self.click_control(d, "net-mode-vpn", W, H,
+                                   prefix + ".mode_vpn")
+                form = d.state()["settings"]["form"]
+                self.check(prefix + ".vpn_mode_ready_for_ipv6",
+                           form["network_mode"] == "vpn"
+                           and form["listen_host"] == "0.0.0.0"
+                           and form["listen_host_mode"] == "preset"
+                           and form["listen_port"] == "38999",
+                           {"form": form})
+
+                # Measure the shaped width of seven 12px digits via the custom
+                # host input (same inherited font/style as the shared port
+                # text field) and compare against the port content width.
+                hb = self.scroll_workspace_to_control(d, "field-settings-host", W, H)
+                d.click((hb["x0"] + hb["x1"]) / 2.0,
+                        (hb["y0"] + hb["y1"]) / 2.0)
+                self.click_recorded(d, "settings-host-custom",
+                                    prefix + ".choose_custom", W, H)
+                d.type_text("1234567")
+                st = d.state()
+                lay = d.layout()
+                hi7 = lay.get("host_input") or {}
+                cb7 = lay.get("control_bounds") or {}
+                port7b = cb7.get("field-settings-port")
+                seven_w = hi7.get("text_width", 0.0)
+                port_content_w = (port7b or {}).get("w", 0.0) - 22.0
+                self.check(prefix + ".seven_digits_fit_port_content_width",
+                           hi7.get("text") == "1234567"
+                           and st["settings"]["form"]["listen_host"] == "1234567"
+                           and 40.0 <= seven_w <= 60.0
+                           and bool(port7b)
+                           and abs(port7b["w"] - 80.0) <= 0.5
+                           and port_content_w >= seven_w + 8.0,
+                           {"seven_digit_text_width": seven_w,
+                            "port_width": (port7b or {}).get("w"),
+                            "port_content_width": port_content_w,
+                            "host_input": hi7})
+
+                for _ in range(7):
+                    d.cmd("key backspace")
+                d.type_text(FULL)
+                st = d.state()
+                lay = d.layout()
+                cb = lay.get("control_bounds") or {}
+                hi = lay.get("host_input") or {}
+                host_b = cb.get("field-settings-host")
+                inp_b = cb.get("settings-host-custom-input")
+                port_b = cb.get("field-settings-port")
+                ext_b = cb.get("field-settings-external-url")
+                row_b = cb.get("settings-listen-row")
+                heights = [b["h"] for b in (host_b, inp_b, port_b, ext_b) if b]
+                long_ok = (
+                    st["settings"]["form"]["listen_host"] == FULL
+                    and st["settings"]["form"]["listen_host_mode"] == "custom"
+                    and st["settings"]["form"]["host_cursor"] == len(FULL)
+                    and st["settings"].get("validation_error") is None
+                    and len(heights) == 4
+                    and max(heights) - min(heights) <= 0.5
+                    and abs(inp_b["h"] - 35.5) <= 0.5
+                    and bool(port_b) and abs(port_b["w"] - 80.0) <= 0.5
+                    and abs(host_b["y0"] - port_b["y0"]) <= 0.5
+                    and hi.get("text") == FULL
+                    and hi.get("cursor") == len(FULL)
+                    and abs(hi.get("content_h", 0.0) - 19.5) <= 0.5
+                    and hi.get("text_width", 0.0) >= 200.0
+                    and 0.0 <= hi.get("caret_visible_x", -1.0)
+                    <= hi.get("view_width", 0.0) - 1.5
+                )
+                if W >= 900:
+                    long_ok = (
+                        long_ok and row_b is not None and row_b["h"] <= 62.0
+                        and abs(ext_b["y0"] - host_b["y0"]) <= 0.5
+                        and hi.get("text_width", 0.0)
+                        > hi.get("view_width", 0.0) + 50.0
+                        and hi.get("scroll_x", 0.0) > 0.0
+                    )
+                else:
+                    long_ok = (
+                        long_ok and bool(ext_b)
+                        and ext_b["y0"] > host_b["y1"] + 1.0
+                        and hi.get("scroll_x", 0.0) == 0.0
+                        and hi.get("text_width", 0.0)
+                        <= hi.get("view_width", 0.0) - 8.0
+                    )
+                self.check(prefix + ".full_ipv6_single_line_layout_after_narrowing",
+                           long_ok,
+                           {"row": row_b, "host": host_b, "input": inp_b,
+                            "port": port_b, "external": ext_b,
+                            "host_input": hi, "form": st["settings"]["form"]})
+
+                d.cmd("key left")
+                st_l = d.state()
+                hi_l = d.layout().get("host_input") or {}
+                d.cmd("key home")
+                st_h = d.state()
+                lay_h = d.layout()
+                hi_h = lay_h.get("host_input") or {}
+                cb_h = lay_h.get("control_bounds") or {}
+                d.cmd("key end")
+                st_e = d.state()
+                lay_e = d.layout()
+                hi_e = lay_e.get("host_input") or {}
+                cb_e = lay_e.get("control_bounds") or {}
+                self.check(prefix + ".long_ipv6_cursor_and_layout_regression",
+                           st_l["settings"]["form"]["listen_host"] == FULL
+                           and st_l["settings"]["form"]["host_cursor"] == len(FULL) - 1
+                           and st_h["settings"]["form"]["listen_host"] == FULL
+                           and st_h["settings"]["form"]["host_cursor"] == 0
+                           and hi_h.get("scroll_x") == 0.0
+                           and abs(hi_h.get("caret_visible_x", -1.0)) <= 0.5
+                           and st_e["settings"]["form"]["listen_host"] == FULL
+                           and st_e["settings"]["form"]["host_cursor"] == len(FULL)
+                           and 0.0 <= hi_e.get("caret_visible_x", -1.0)
+                           <= hi_e.get("view_width", 0.0) - 1.5
+                           and abs((cb_h.get("field-settings-port") or {}).get("w", 0.0)
+                                   - 80.0) <= 0.5
+                           and abs((cb_e.get("field-settings-port") or {}).get("w", 0.0)
+                                   - 80.0) <= 0.5
+                           and abs((cb_e.get("field-settings-host") or {}).get("y0", -1.0)
+                                   - (cb_e.get("field-settings-port") or {}).get("y0", -2.0))
+                           <= 0.5,
+                           {"left": st_l["settings"]["form"], "left_input": hi_l,
+                            "home": st_h["settings"]["form"], "home_input": hi_h,
+                            "end": st_e["settings"]["form"], "end_input": hi_e})
+
+                seq_before = d.state()["model_meta"]["next_request_seq"]
+                self.click_header_control(d, "settings-save", W, H,
+                                          prefix + ".save")
+                st = d.state()
+                reqs = self.requests_after(st, seq_before)
+                update = next((r for r in reqs if r.get("kind") == "SettingsUpdate"), None)
+                params = (update or {}).get("params") or {}
+                self.check(prefix + ".save_request_full_ipv6_after_narrowing",
+                           bool(update)
+                           and params.get("listen_host") == FULL
+                           and params.get("listen_port") == 38999
+                           and params.get("network_mode") == "vpn",
+                           {"params": params,
+                            "kinds": [r.get("kind") for r in reqs]})
+                if update:
+                    saved = make_settings(
+                        listen_host=FULL, listen_port=38999, network_mode="vpn",
+                        external_url="", allowed_hosts=[], allowed_origins=[])
+                    d.respond(update["seq"], payload(
+                        saved, "http://[%s]:38999/mcp" % FULL,
+                        "[%s]:38999" % FULL))
+                st = d.state()
+                form = st["settings"]["form"]
+                lay = d.layout()
+                cb_e = lay.get("control_bounds") or {}
+                hi_e = lay.get("host_input") or {}
+                ehost = cb_e.get("field-settings-host")
+                einp = cb_e.get("settings-host-custom-input")
+                eport = cb_e.get("field-settings-port")
+                eext = cb_e.get("field-settings-external-url")
+                eheights = [b["h"] for b in (ehost, einp, eport, eext) if b]
+                self.check(prefix + ".save_echo_layout_and_port_width",
+                           form["listen_host_mode"] == "custom"
+                           and form["listen_host"] == FULL
+                           and form["custom_listen_host"] == FULL
+                           and form["listen_port"] == "38999"
+                           and st["settings"]["current"]["listen_host"] == FULL
+                           and st["settings"]["effective_url"] ==
+                           "http://[%s]:38999/mcp" % FULL
+                           and st["settings"].get("error") is None
+                           and len(eheights) == 4
+                           and max(eheights) - min(eheights) <= 0.5
+                           and bool(eport) and abs(eport["w"] - 80.0) <= 0.5
+                           and abs(ehost["y0"] - eport["y0"]) <= 0.5
+                           and hi_e.get("text") == FULL
+                           and 0.0 <= hi_e.get("caret_visible_x", -1.0)
+                           <= hi_e.get("view_width", 0.0) - 1.5,
+                           {"form": form, "host": ehost, "input": einp,
+                            "port": eport, "external": eext,
+                            "host_input": hi_e,
+                            "effective_url": st["settings"]["effective_url"]})
+            finally:
+                d.quit()
+
     def run_overview_icon_actions(self, fixture):
         """Overview hero compact icon-only actions: inline copy next to the
         URL, top-right refresh/doctor/pause group with tooltips/aria hints,
@@ -5420,6 +5712,7 @@ def main():
                 runner.check("responsive.fixture_exists", False, {"path": str(stress)})
             runner.run_ppy53_settings_controls(fixture)
             runner.run_ppy53_ipv6_900_acceptance(fixture)
+            runner.run_ppy53_port_width_acceptance(fixture)
             runner.run_overview_icon_actions(fixture)
             if stress.is_file():
                 runner.run_settings_layout(fixture, stress)

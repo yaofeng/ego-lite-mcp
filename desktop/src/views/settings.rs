@@ -28,6 +28,9 @@ const HOST_DROPDOWN_TOGGLE_HINT: &str = "选择监听地址";
 const HOST_SUGGESTION_HINT: &str = "应用 URL 建议到白名单";
 const HOST_CUSTOM_PLACEHOLDER: &str = "输入自定义 IP";
 const HOST_INPUT_CARET_WIDTH: f32 = 1.5;
+/// Port column width sized for seven 12px digits (~47.4px) plus the shared
+/// text field's 10px horizontal padding and 1px border on each side.
+const SETTINGS_PORT_COL_WIDTH: f32 = 80.0;
 
 struct HostInputPaint {
     line: ShapedLine,
@@ -466,6 +469,32 @@ fn settings_field(
     placeholder: &str,
     cx: &mut Context<AppView>,
 ) -> impl IntoElement {
+    settings_field_with_min_input_width(
+        label,
+        view,
+        model,
+        theme,
+        id,
+        placeholder,
+        cx,
+        None,
+    )
+}
+
+fn settings_field_with_min_input_width(
+    label: &str,
+    view: &AppView,
+    model: &AppModel,
+    theme: &Theme,
+    id: TextFieldId,
+    placeholder: &str,
+    cx: &mut Context<AppView>,
+    min_input_width: Option<f32>,
+) -> impl IntoElement {
+    let mut input = super::text_field(view, model, theme, id, placeholder, cx).w_full();
+    if let Some(min_width) = min_input_width {
+        input = input.min_w(px(min_width));
+    }
     div()
         .w_full()
         .min_w(px(0.0))
@@ -476,7 +505,7 @@ fn settings_field(
         .child(view.record_control_in_wrapper(
             format!("field-{}", id.key()),
             div().w_full().min_w(px(0.0)).flex().flex_col(),
-            super::text_field(view, model, theme, id, placeholder, cx).w_full(),
+            input,
         ))
 }
 
@@ -773,11 +802,11 @@ pub(crate) fn render(
                 .flex_col()
                 .child(listen_host_field(view, model, theme, cx));
             let port_col = div()
-                .w(px(120.0))
+                .w(px(SETTINGS_PORT_COL_WIDTH))
                 .flex_none()
                 .flex()
                 .flex_col()
-                .child(settings_field(
+                .child(settings_field_with_min_input_width(
                     "监听端口",
                     view,
                     model,
@@ -785,6 +814,7 @@ pub(crate) fn render(
                     TextFieldId::SettingsPort,
                     "38471",
                     cx,
+                    Some(0.0),
                 ));
             let listen_inputs = div()
                 .w_full()
