@@ -14,7 +14,7 @@
 
 ## 2. 桌面端「内网穿透」工作区
 
-位置：侧栏「监听与权限」与「活动历史与会话」之间。页头提供「刷新状态」与「服务端配置」入口。
+位置：侧栏「监听与权限」与「活动历史与会话」之间。页头不再提供手动刷新或配置入口：进入页面时后台读取 `frp.get`，停留时每 4 次状态轮询（约 6s）静默刷新服务与客户端，通过页面内「服务端配置」标签进入配置，刷新期间保留正在编辑的草稿、标签与焦点；后台刷新成功不弹通知，连续失败 2 次在页内显示状态提示，切换页面后停止轮询。
 
 - **状态卡**：frps 状态胶囊、版本、draft 脏标记/表单未保存标记、已生效配置摘要、本次启动时间、在线客户端/已注册服务/已下线代理（本次运行）计数、首次启用引导、启动/停止/重启/恢复上次可用配置并启动等操作（停止/重启/应用均二次确认）。
 - **接入服务** tab：列为 服务名 / 协议 / 访问入口（含「业务可达性：未检测」）/ 所属客户端 / 客户端连接 / 代理状态；下方展示已脱敏的最近运行记录。空态在未启动时提示启动服务，运行中提示使用桌面配置或 `frp_access_info` 配置客户端。
@@ -102,5 +102,5 @@
 ## 5. 验证
 
 - Go 单测/集成：`internal/frp`（配置校验、多外部地址、Token 生成/脱敏、真实内嵌 frps + frpc TCP 代理、同主机未配置 clientID 双 frpc 断开后的客户端/代理归属回归 `TestEmbeddedFrpsSameHostClientsWithoutClientID`、运行中应用占用监听端口返回 `field=listen_port` 与旧配置恢复/错误原因去重回归 `TestRestoreAndStartAfterFailedApply`、离线代理记录与重启清理、恢复上次可用配置、admin 快照）、`internal/app`（IPC `frp.*` 全链路与字段错误、状态无明文 Token、`frp.updated` 事件脱敏）、`internal/audit`（`egofrp_` 参数/错误/结果摘要脱敏与白名单）、`internal/tools` 与 `internal/mcpapi`/`internal/policy`（19 核心/23 总工具、`frp_credentials` 授权/撤销、默认 Key 返回 `null`/`<restricted>`、授权 Key 返回完整配置）。
-- Rust：`desktop/src/model/frp.rs` 单测（状态解析与标签、表单/外部地址校验字段定位、Token 仅保留一次不持久化、多地址编辑与错误匹配）；`desktop/src/model/app.rs` 请求构造/应用/后台刷新/一次性 Token 迟到响应回归；`desktop/tests/real_sidecar_workspaces.rs` 启动真实 `bin/egomcp` 跑通 `frp.get/save_draft/generate_token/apply(start)/stop`、状态无明文 Token、本地与服务端字段级端口冲突，并覆盖运行中应用占用接入监听端口返回 `field=listen_port`、单条去重错误提示及 `frp.restore_and_start` 恢复旧配置；`scripts/ui-theme-acceptance.py` 的 `run_notification_layout_regression` 验证窄窗/多条通知下 Token 提示、错误横幅与指标不被遮挡；`cargo check --all-targets`、`cargo check --features acceptance --all-targets` 与 `cargo test`。
+- Rust：`desktop/src/model/frp.rs` 单测（状态解析与标签、表单/外部地址校验字段定位、Token 仅保留一次不持久化、多地址编辑与错误匹配）；`desktop/src/model/app.rs` 请求构造/应用/后台刷新/一次性 Token 迟到响应与页面自动刷新/失败提示/去重回归；`desktop/tests/real_sidecar_workspaces.rs` 启动真实 `bin/egomcp` 跑通 `frp.get/save_draft/generate_token/apply(start)/stop`、状态无明文 Token、本地与服务端字段级端口冲突，并覆盖运行中应用占用接入监听端口返回 `field=listen_port`、单条去重错误提示及 `frp.restore_and_start` 恢复旧配置；`scripts/ui-theme-acceptance.py` 的 `run_notification_layout_regression` 与 `run_auto_refresh_and_screenshot` 验证浮动通知、窄窗/多条通知下 Token 提示、错误横幅与指标可读，以及隧穿页进入读取、定时静默刷新、草稿保留、按钮移除、离页停轮询与失败提示；`cargo check --all-targets`、`cargo check --features acceptance --all-targets` 与 `cargo test`。
 - 手动验收见 `docs/desktop-management.md` 的「内网穿透」清单。

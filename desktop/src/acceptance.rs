@@ -97,6 +97,15 @@ fn model_json(m: &AppModel) -> Value {
             "domain_seq": m.domain_seq,
             "requests": requests,
         },
+        "auto_refresh": {
+            "tunnel_hint": m.tunnel_refresh_hint(),
+            "history_hint": m.history_refresh_hint(),
+            "pending": m.pending_auto_refresh_kinds(),
+            "failures": m.auto_refresh.failures.iter().map(|(k, h)| (
+                (*k).to_string(),
+                json!({"consecutive_failures": h.consecutive_failures, "last_error": h.last_error}),
+            )).collect::<serde_json::Map<String, Value>>(),
+        },
         "tray_line": m.tray_line,
         "sidecar_line": m.sidecar_line,
         "status_line": m.status_line,
@@ -232,6 +241,33 @@ fn model_json(m: &AppModel) -> Value {
             "last_result": m.settings.last_result,
             "error": m.settings.error,
         },
+        "frp": {
+            "loaded": m.frp.loaded,
+            "status": m.frp.status,
+            "running": m.frp.running,
+            "dirty": m.frp.dirty,
+            "form_dirty": m.frp.form_dirty,
+            "active_tab": m.frp.active_tab.id(),
+            "token_configured": m.frp.token_configured,
+            "version": m.frp.version,
+            "state_last_error": m.frp.state_last_error,
+            "error": m.frp.error,
+            "error_field": m.frp.error_field,
+            "last_result": m.frp.last_result,
+            "metrics": m.frp.metrics,
+            "proxies_count": m.frp.proxies.len(),
+            "clients_count": m.frp.clients.len(),
+            "form": {
+                "listen_host": m.frp.form.listen_host,
+                "listen_port": m.frp.form.listen_port,
+                "proxy_bind_host": m.frp.form.proxy_bind_host,
+                "tls_force": m.frp.form.tls_force,
+                "allowed_ports": m.frp.form.allowed_ports,
+                "http_port": m.frp.form.http_port,
+                "https_port": m.frp.form.https_port,
+                "addresses_count": m.frp.form.external_addresses.len(),
+            },
+        },
         "audit": {
             "filter_form": {
                 "tool": m.audit.filter_form.tool, "key_id": m.audit.filter_form.key_id,
@@ -268,6 +304,9 @@ fn model_json(m: &AppModel) -> Value {
             "screenshot": m.audit.screenshot.as_ref().map(|s| json!({
                 "id": s.id, "mime": s.mime, "size_bytes": s.size_bytes,
                 "path": s.path.display().to_string(), "byte_len": s.bytes.len(),
+            })),
+            "screenshot_error": m.audit.screenshot_error.as_ref().map(|e| json!({
+                "id": e.id, "message": e.message,
             })),
             "last_result": m.audit.last_result,
             "error": m.audit.error,
@@ -480,7 +519,11 @@ pub fn run_cli() {
         let screen = screen_arg.unwrap_or(FixtureScreen::Overview);
         let fixture_model = fixture.build_model(screen);
         let model: SharedAppModel = Rc::new(RefCell::new(fixture_model));
-        let view = cx.new(|cx| AppView::new(cx, model.clone(), slot.clone()));
+        let view = cx.new(|cx| {
+            let mut view = AppView::new(cx, model.clone(), slot.clone());
+            view.fixture_no_dispatch = true;
+            view
+        });
         let window: WindowHandle<AppView> = cx
             .open_offscreen_window(size(px(win_width), px(win_height)), move |_window, _cx| view)
             .expect("open offscreen window");
@@ -769,44 +812,34 @@ pub fn run_cli() {
             "respond" => {
                 let request: Value = serde_json::from_str(arg).unwrap_or(Value::Null);
                 let seq = request.get("seq").and_then(|v| v.as_u64());
-                let response = request.get("value").cloned();
-                let error_code = request
-                    .get("error_code")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_string);
-                let error_message = request
-                    .get("error_message")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                let error_field = request
-                    .get("error_field")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_string);
-                let usage_err = error_code.is_none() && response.is_none();
-                let result: Result<Value, SidecarError> = if let Some(code) = error_code {
-                    Err(SidecarError::Remote(IpcError {
-                        field: error_field,
-                        code,
-                        message: error_message,
-                    }))
-                } else if let Some(response) = response {
-                    Ok(response)
-                } else {
-                    Ok(Value::Null)
-                };
                 let spec = seq.and_then(|seq| {
                     model.borrow().request_log.iter().find(|spec| spec.seq == seq).cloned()
                 });
-                match (fixture_data.is_some(), spec) {
-                    (true, Some(_)) if usage_err => err(
-                        id,
-                        "usage: respond {\"seq\":N,\"value\":{...}} or {\"seq\":N,\"error_code\":\"...\"}",
-                    ),
-                    (true, Some(spec)) => {
+                let outcome: Option<Result<Value, SidecarError>> =
+                    if let Some(error) = request.get("error") {
+                        let code = error
+                            .get("code")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("error")
+                            .to_string();
+                        let message = error
+                            .get("message")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or(code.as_str())
+                            .to_string();
+                        let field = error
+                            .get("field")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string);
+                        Some(Err(SidecarError::Remote(IpcError { field, code, message })))
+                    } else {
+                        request.get("value").cloned().map(Ok)
+                    };
+                match (fixture_data.is_some(), spec, outcome) {
+                    (true, Some(spec), Some(outcome)) => {
                         let queued = {
                             let mut m = model.borrow_mut();
-                            m.apply_response(&spec, result);
+                            m.apply_response(&spec, outcome);
                             m.take_queued_requests()
                         };
                         let _ = window.update(&mut cx, |view, _window, cx| {
@@ -819,14 +852,48 @@ pub fn run_cli() {
                         let m = model.borrow();
                         ok(id, json!({
                             "seq": seq, "last_action": m.last_action, "last_error": m.last_error,
+                            "audit": {"error": m.audit.error, "last_result": m.audit.last_result,
+                                       "screenshot_error": m.audit.screenshot_error.as_ref().map(|e| json!({"id": e.id, "message": e.message}))},
                             "keys": {"last_result": m.keys.last_result, "error": m.keys.error},
                             "settings": {"last_result": m.settings.last_result, "error": m.settings.error},
                             "sessions": {"last_result": m.sessions.last_result, "error": m.sessions.error},
                         }))
                     }
-                    (false, _) => err(id, "respond command is disabled outside fixture mode"),
-                    (true, None) => err(id, format!("request not found for seq: {seq:?}")),
+                    (false, _, _) => err(id, "respond command is disabled outside fixture mode"),
+                    (true, None, _) => err(id, format!("request not found for seq: {seq:?}")),
+                    (true, _, None) => err(id, "usage: respond {\"seq\":N,\"value\":{...}} or {\"seq\":N,\"error\":{\"code\":...,\"message\":...}}"),
                 }
+            }
+            "poll" => {
+                let seq_before = model.borrow().next_request_seq;
+                let specs = {
+                    let mut m = model.borrow_mut();
+                    m.status_poll_count = m.status_poll_count.saturating_add(1);
+                    let now_ms = m.now_unix_ms();
+                    m.overview_poll_requests(now_ms)
+                };
+                let planned = specs.iter().map(|s| s.kind.name()).collect::<Vec<_>>();
+                if !specs.is_empty() {
+                    let _ = window.update(&mut cx, |view, _window, cx| {
+                        view.send_auto_refresh_specs(cx, specs);
+                    });
+                    cx.run_until_parked();
+                }
+                let m = model.borrow();
+                let issued: Vec<Value> = m
+                    .request_log
+                    .iter()
+                    .filter(|r| r.seq > seq_before)
+                    .map(|r| json!({
+                        "seq": r.seq, "method": r.method, "kind": r.kind.name(),
+                        "origin": format!("{:?}", r.origin), "params": r.params,
+                    }))
+                    .collect();
+                ok(id, json!({
+                    "poll_count": m.status_poll_count,
+                    "planned": planned,
+                    "requests": issued,
+                }))
             }
             "fixture" => {
                 let mut it = arg.split_whitespace();
@@ -940,7 +1007,7 @@ pub fn run_cli() {
                 };
                 if !background_specs.is_empty() {
                     let _ = window.update(&mut cx, |view, _window, cx| {
-                        view.send_specs(cx, background_specs);
+                        view.send_auto_refresh_specs(cx, background_specs);
                     });
                 }
                 let _ = window.update(&mut cx, |_view, _window, cx| cx.notify());

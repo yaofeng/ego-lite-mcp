@@ -527,6 +527,61 @@ struct FeedbackSnapshot {
     frp_error_field: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RefreshHealth {
+    pub consecutive_failures: u32,
+    pub last_error: String,
+}
+
+/// Consecutive background refresh failures per page/domain. Only background
+/// page refreshes are tracked; the UI renders a page-level status hint once
+/// the same refresh fails repeatedly instead of raising toasts.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct AutoRefreshState {
+    pub failures: std::collections::BTreeMap<&'static str, RefreshHealth>,
+}
+
+impl AutoRefreshState {
+    fn note_success(&mut self, key: &'static str) {
+        self.failures.remove(key);
+    }
+
+    fn note_failure(&mut self, key: &'static str, message: String) {
+        let entry = self.failures.entry(key).or_default();
+        entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
+        entry.last_error = message;
+    }
+
+    fn clear(&mut self) {
+        self.failures.clear();
+    }
+
+    fn hint(&self, prefix: &str, keys: &[&'static str]) -> Option<String> {
+        let (key, health) = keys
+            .iter()
+            .filter_map(|key| self.failures.get(key).map(|h| (*key, h)))
+            .filter(|(_, h)| h.consecutive_failures >= AppModel::AUTO_REFRESH_FAILURE_HINT_THRESHOLD)
+            .max_by_key(|(_, h)| h.consecutive_failures)?;
+        let scope = match key {
+            "tunnel" => "状态",
+            "history.records" => "请求记录",
+            "history.stats" => "统计",
+            "history.sessions" => "会话",
+            "history.approvals" => "审批",
+            _ => "",
+        };
+        let scope = if scope.is_empty() {
+            String::new()
+        } else {
+            format!("{scope}刷新")
+        };
+        Some(format!(
+            "{prefix}自动{scope}连续失败 {} 次：{}；将自动重试。",
+            health.consecutive_failures, health.last_error
+        ))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct AppModel {
     pub workspace: Workspace,
@@ -565,8 +620,13 @@ pub struct AppModel {
     /// domain are ignored so state never regresses on out-of-order replies.
     pub domain_seq: std::collections::BTreeMap<&'static str, u64>,
     /// Number of status polls since (re)start; every 4th poll refreshes the
-    /// overview metrics/recent activity (~6s at 1.5s polling).
+    /// current page (overview / tunnel / history, ~6s at 1.5s polling).
     pub status_poll_count: u32,
+    /// Consecutive background refresh failure health for page hints.
+    pub auto_refresh: AutoRefreshState,
+    /// Background auto-refresh request kinds currently in flight, keyed by
+    /// domain, so event/polling/page-entry paths coalesce duplicate requests.
+    auto_refresh_pending: std::collections::BTreeMap<&'static str, u64>,
     /// Deterministic clock/UTC offset overrides used only by the UI fixture
     /// (`desktop/testdata/ui_fixture.json`) so paired screenshots and countdown
     /// states are identical regardless of wall-clock time or host timezone.
@@ -615,6 +675,8 @@ impl AppModel {
             last_feedback_seq: 0,
             domain_seq: std::collections::BTreeMap::new(),
             status_poll_count: 0,
+            auto_refresh: AutoRefreshState::default(),
+            auto_refresh_pending: std::collections::BTreeMap::new(),
             clock_unix_override: None,
             utc_offset_override: None,
             queued_requests: Vec::new(),
@@ -733,14 +795,56 @@ impl AppModel {
         err.to_string()
     }
 
+    fn screenshot_error_message(err: &SidecarError) -> String {
+        match err {
+            SidecarError::Remote(remote) if remote.code == "screenshot_not_found" => {
+                "截图原图已不存在，可能已被清理、会话已结束或未持久化保存；请确认截图存储设置后重新截图。".to_string()
+            }
+            SidecarError::Remote(remote) => {
+                let detail = remote.message.trim();
+                if detail.is_empty() {
+                    format!("加载截图失败（{}）", remote.code)
+                } else {
+                    format!("加载截图失败：{detail}")
+                }
+            }
+            other => format!("加载截图失败：{other}"),
+        }
+    }
+
     /// Local UTC offset in seconds (fixture override when set).
     pub fn utc_offset_seconds(&self) -> i64 {
         self.utc_offset_override
             .unwrap_or_else(|| super::overview::local_utc_offset_seconds(self.now_unix()))
     }
 
-    pub fn select_workspace(&mut self, workspace: Workspace) {
-        self.workspace = workspace;
+    pub const AUTO_REFRESH_FAILURE_HINT_THRESHOLD: u32 = 2;
+
+    /// Switch the active workspace. Returns true when it changed; switching
+    /// clears stale page refresh failure hints.
+    pub fn select_workspace(&mut self, workspace: Workspace) -> bool {
+        let changed = self.workspace != workspace;
+        if changed {
+            self.workspace = workspace;
+            self.auto_refresh.clear();
+        }
+        changed
+    }
+
+    pub fn tunnel_refresh_hint(&self) -> Option<String> {
+        self.auto_refresh.hint("内网穿透", &["tunnel"])
+    }
+
+    pub fn history_refresh_hint(&self) -> Option<String> {
+        self.auto_refresh.hint(
+            "活动历史",
+            &[
+                "history.records",
+                "history.stats",
+                "history.sessions",
+                "history.approvals",
+            ],
+        )
     }
 
     pub fn current_url(&self) -> String {
@@ -1085,19 +1189,40 @@ impl AppModel {
         ]
     }
 
-    /// Called from the 1.5s status loop; every 4th poll returns background
-    /// overview queries (~6s cadence).
+    /// Background refresh batch for the History page: request records, stats,
+    /// sessions and approvals all use the existing event builders so polling
+    /// shares the same silent apply paths.
+    pub fn history_refresh_requests(&self) -> Vec<RequestSpec> {
+        vec![
+            self.audit_refresh_request(),
+            self.audit_stats_request().background(),
+            Self::sessions_list_request().background(),
+            Self::approvals_list_request().background(),
+        ]
+    }
+
+    /// One-shot background refresh when entering Tunnel or History.
+    pub fn enter_workspace_requests(&mut self) -> Vec<RequestSpec> {
+        match self.workspace {
+            Workspace::Tunnel => vec![Self::frp_get_request().background()],
+            Workspace::History => self.history_refresh_requests(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Called from the 1.5s status loop; every 4th poll refreshes the current
+    /// workspace (~6s cadence): overview metrics, Tunnel FRP state or History
+    /// records/stats/sessions/approvals. Switched-away pages stop polling.
     pub fn overview_poll_requests(&mut self, now_ms: i64) -> Vec<RequestSpec> {
-        let mut out = Vec::new();
-        if self.status_poll_count > 0 && self.status_poll_count % 4 == 0 {
-            out.extend(Self::overview_refresh_requests(now_ms));
+        if self.status_poll_count == 0 || self.status_poll_count % 4 != 0 {
+            return Vec::new();
         }
-        // Low-frequency fallback refresh for live audit/history state (~12s).
-        if self.status_poll_count > 0 && self.status_poll_count % 8 == 0 {
-            out.push(self.audit_refresh_request());
-            out.push(self.audit_stats_request().background());
+        match self.workspace {
+            Workspace::Overview => Self::overview_refresh_requests(now_ms),
+            Workspace::Tunnel => vec![Self::frp_get_request().background()],
+            Workspace::History => self.history_refresh_requests(),
+            Workspace::Keys | Workspace::Settings => Vec::new(),
         }
-        out
     }
 
     pub fn status_request() -> RequestSpec {
@@ -1738,6 +1863,84 @@ impl AppModel {
         out.push(self.audit_stats_request().background());
         out.extend(Self::overview_refresh_requests(unix_now_ms()));
         out
+    }
+
+    fn auto_refresh_key(kind: &RequestKind) -> Option<&'static str> {
+        match kind {
+            RequestKind::FrpGet => Some("frp_get"),
+            RequestKind::AuditRefresh => Some("audit_refresh"),
+            RequestKind::AuditStats => Some("audit_stats"),
+            RequestKind::SessionsList => Some("sessions_list"),
+            RequestKind::ApprovalsList => Some("approvals_list"),
+            _ => None,
+        }
+    }
+
+    pub fn is_auto_refresh_pending(&self, kind: &RequestKind) -> bool {
+        Self::auto_refresh_key(kind)
+            .is_some_and(|key| self.auto_refresh_pending.contains_key(key))
+    }
+
+    /// Issue a request produced by the page auto-refresh/event paths and mark
+    /// its domain in flight so duplicate event/poll requests coalesce.
+    pub fn issue_auto_refresh_request(&mut self, spec: RequestSpec) -> RequestSpec {
+        let issued = self.issue_request(spec);
+        if issued.origin == RequestOrigin::Background {
+            if let Some(key) = Self::auto_refresh_key(&issued.kind) {
+                self.auto_refresh_pending.insert(key, issued.seq);
+            }
+        }
+        issued
+    }
+
+    pub fn pending_auto_refresh_kinds(&self) -> Vec<&'static str> {
+        self.auto_refresh_pending.keys().copied().collect()
+    }
+
+    fn clear_pending_auto_refresh(&mut self, kind: &RequestKind, seq: u64) {
+        if let Some(key) = Self::auto_refresh_key(kind) {
+            if self.auto_refresh_pending.get(key).copied() == Some(seq) {
+                self.auto_refresh_pending.remove(key);
+            }
+        }
+    }
+
+    fn auto_refresh_health_key(&self, kind: &RequestKind) -> Option<&'static str> {
+        match (self.workspace, kind) {
+            (Workspace::Tunnel, RequestKind::FrpGet) => Some("tunnel"),
+            (Workspace::History, RequestKind::AuditRefresh) => Some("history.records"),
+            (Workspace::History, RequestKind::AuditStats) => Some("history.stats"),
+            (Workspace::History, RequestKind::SessionsList) => Some("history.sessions"),
+            (Workspace::History, RequestKind::ApprovalsList) => Some("history.approvals"),
+            _ => None,
+        }
+    }
+
+    fn note_background_refresh_success(&mut self, kind: &RequestKind) {
+        if let Some(key) = self.auto_refresh_health_key(kind) {
+            self.auto_refresh.note_success(key);
+        }
+    }
+
+    fn note_background_refresh_failure(&mut self, kind: &RequestKind, err: &SidecarError) {
+        let Some(key) = self.auto_refresh_health_key(kind) else {
+            return;
+        };
+        let message = Self::background_error_message(kind, err);
+        self.auto_refresh.note_failure(key, message);
+    }
+
+    fn background_error_message(kind: &RequestKind, err: &SidecarError) -> String {
+        if Self::is_frp_kind(kind) {
+            return Self::error_message_for_kind(kind, err);
+        }
+        if let SidecarError::Remote(remote) = err {
+            let message = remote.message.trim();
+            if !message.is_empty() {
+                return message.to_string();
+            }
+        }
+        err.to_string()
     }
 
     /// Assign a monotonic sequence to a request before dispatch. User actions
@@ -2711,8 +2914,12 @@ impl AppModel {
                         self.restore_feedback(before);
                     }
                 } else {
+                    let refresh_health = origin == RequestOrigin::Background;
                     match self.apply_inner(&kind, &value) {
                         Ok(message) => {
+                            if refresh_health {
+                                self.note_background_refresh_success(&kind);
+                            }
                             if feedback_allowed {
                                 if let Some(msg) = message {
                                     self.succeed(&kind, msg);
@@ -2727,7 +2934,24 @@ impl AppModel {
                             }
                         }
                         Err(err) => {
-                            if feedback_allowed {
+                            if refresh_health && !stale_state {
+                                self.note_background_refresh_failure(&kind, &SidecarError::Remote(
+                                    crate::ipc::IpcError { field: None, code: "invalid_response".into(), message: err.clone() },
+                                ));
+                            }
+                            if let RequestKind::Screenshot { id } = &kind {
+                                // Malformed screenshot payloads stay inline on
+                                // the record just like remote screenshot errors.
+                                if feedback_allowed {
+                                    self.audit
+                                        .set_screenshot_error(id, format!("加载截图失败：{err}"));
+                                    if seq > 0 {
+                                        self.last_feedback_seq = seq;
+                                    }
+                                } else {
+                                    self.restore_feedback(before);
+                                }
+                            } else if feedback_allowed {
                                 self.fail(&kind, err, None);
                                 if seq > 0 {
                                     self.last_feedback_seq = seq;
@@ -2752,7 +2976,21 @@ impl AppModel {
                     SidecarError::Remote(e) => e.field.clone(),
                     _ => None,
                 };
-                if matches!(kind, RequestKind::ProfileCreate { .. }) {
+                if matches!(kind, RequestKind::Screenshot { .. }) {
+                    // Screenshot load failures belong to the matching record:
+                    // render inline only, never as a global toast/banner.
+                    if feedback_allowed && !stale_state {
+                        if let RequestKind::Screenshot { id } = &kind {
+                            let message = Self::screenshot_error_message(&err);
+                            self.audit.set_screenshot_error(id, message);
+                        }
+                        if seq > 0 {
+                            self.last_feedback_seq = seq;
+                        }
+                    } else {
+                        self.restore_feedback(before);
+                    }
+                } else if matches!(kind, RequestKind::ProfileCreate { .. }) {
                     let (unsupported, reason) = match &err {
                         SidecarError::Remote(e) => {
                             let unsupported = matches!(
@@ -2806,6 +3044,9 @@ impl AppModel {
                         self.restore_feedback(before);
                     }
                 }
+                if origin == RequestOrigin::Background && !stale_state {
+                    self.note_background_refresh_failure(&kind, &err);
+                }
                 if seq > 0 {
                     for d in domains {
                         // Failed profile-list loads must not block an older
@@ -2821,6 +3062,7 @@ impl AppModel {
                 }
             }
         }
+        self.clear_pending_auto_refresh(&kind, seq);
     }
 }
 
@@ -2836,6 +3078,7 @@ pub fn unix_now_ms() -> i64 {
 mod tests {
     use super::*;
     use crate::ipc::IPC_VERSION;
+    use base64::Engine as _;
     use serde_json::json;
 
     fn event(seq: u64, name: &str) -> Event {
@@ -3679,25 +3922,323 @@ mod tests {
     }
 
     #[test]
-    fn test_audit_fallback_poll_every_8th_poll() {
+    fn test_history_poll_every_4th_issues_full_refresh_batch_with_applied_filter() {
         let mut model = AppModel::default();
-        model.workspace = Workspace::History;
+        model.select_workspace(Workspace::History);
+        model.audit.filter.tool = "click".into();
+        model.audit.filter_form.tool = "unsent-draft".into();
         let status = json!({"version": "0.1.0", "pid": 1, "url": "http://127.0.0.1:38471/mcp"});
         let now = 1_797_606_000_000i64;
-        let mut found = None;
-        for i in 0..8 {
+        let mut refreshes = 0usize;
+        let mut last_reqs = Vec::new();
+        for i in 1..=8 {
             model.apply_status_poll(SidecarState::Running, Ok(status.clone()));
             let reqs = model.overview_poll_requests(now);
-            if reqs.iter().any(|s| s.kind == RequestKind::AuditRefresh) {
-                found = Some((i + 1, reqs));
+            if reqs.is_empty() {
+                continue;
+            }
+            assert_eq!(i % 4, 0, "History refreshes on polls 4 and 8");
+            refreshes += 1;
+            assert!(reqs.iter().all(|s| s.origin == RequestOrigin::Background));
+            let kinds: Vec<&str> = reqs.iter().map(|s| s.kind.name()).collect();
+            assert_eq!(
+                kinds,
+                vec!["AuditRefresh", "AuditStats", "SessionsList", "ApprovalsList"]
+            );
+            let records = reqs.iter().find(|s| s.kind == RequestKind::AuditRefresh).unwrap();
+            assert_eq!(records.params["tool"], "click");
+            assert_eq!(records.params["limit"], 500);
+            last_reqs = reqs;
+        }
+        assert_eq!(refreshes, 2);
+        assert_eq!(last_reqs.len(), 4);
+    }
+
+    #[test]
+    fn test_tunnel_and_history_auto_refresh_enter_poll_health_and_dedupe() {
+        let mut model = AppModel::default();
+        let status = json!({"version": "0.1.0", "pid": 1, "url": "http://127.0.0.1:38471/mcp"});
+        let now = 1_797_606_000_000i64;
+        model.apply_status_poll(SidecarState::Running, Ok(status.clone()));
+
+        // Entering Tunnel issues one silent background frp.get and marks it in
+        // flight so duplicate event/poll refreshes coalesce.
+        assert!(model.select_workspace(Workspace::Tunnel));
+        let enter = model.enter_workspace_requests();
+        assert_eq!(enter.len(), 1);
+        assert_eq!(enter[0].method, "frp.get");
+        assert_eq!(enter[0].origin, RequestOrigin::Background);
+        let issued = model.issue_auto_refresh_request(enter[0].clone());
+        assert!(model.is_auto_refresh_pending(&RequestKind::FrpGet));
+        assert_eq!(model.pending_auto_refresh_kinds(), vec!["frp_get"]);
+        let notifications_before = model.notifications.items.len();
+        let action_before = model.last_action.clone();
+        model.apply_response(&issued, Ok(frp_state_json("running", json!(null))));
+        assert!(!model.is_auto_refresh_pending(&RequestKind::FrpGet));
+        assert_eq!(model.notifications.items.len(), notifications_before);
+        assert_eq!(model.last_action, action_before);
+
+        // Staying on Tunnel polls frp.get every 4th status poll.
+        for _ in 0..2 {
+            model.apply_status_poll(SidecarState::Running, Ok(status.clone()));
+            assert!(model.overview_poll_requests(now).is_empty());
+        }
+        model.apply_status_poll(SidecarState::Running, Ok(status.clone()));
+        let poll = model.overview_poll_requests(now);
+        assert_eq!(poll.len(), 1);
+        assert_eq!(poll[0].kind, RequestKind::FrpGet);
+        assert_eq!(poll[0].origin, RequestOrigin::Background);
+
+        // Leaving Tunnel stops its polling; polls in other workspaces stay quiet.
+        assert!(model.select_workspace(Workspace::Keys));
+        assert!(model.enter_workspace_requests().is_empty());
+        for _ in 0..4 {
+            model.apply_status_poll(SidecarState::Running, Ok(status.clone()));
+            assert!(model.overview_poll_requests(now).is_empty());
+        }
+
+        // Entering History issues records, stats, sessions and approvals using
+        // the applied filter (never the unsubmitted draft).
+        assert!(model.select_workspace(Workspace::History));
+        model.audit.filter.tool = "navigate".into();
+        model.audit.filter_form.tool = "draft-only".into();
+        let enter = model.enter_workspace_requests();
+        let kinds: Vec<&str> = enter.iter().map(|s| s.kind.name()).collect();
+        assert_eq!(
+            kinds,
+            vec!["AuditRefresh", "AuditStats", "SessionsList", "ApprovalsList"]
+        );
+        assert!(enter.iter().all(|s| s.origin == RequestOrigin::Background));
+        assert_eq!(enter[0].params["tool"], "navigate");
+        let issued: Vec<RequestSpec> = enter
+            .into_iter()
+            .map(|spec| model.issue_auto_refresh_request(spec))
+            .collect();
+        let mut pending = model.pending_auto_refresh_kinds();
+        pending.sort_unstable();
+        assert_eq!(
+            pending,
+            vec!["approvals_list", "audit_refresh", "audit_stats", "sessions_list"]
+        );
+        let notifications_before = model.notifications.items.len();
+        let action_before = model.last_action.clone();
+        model.apply_response(
+            &issued[0],
+            Ok(json!({"items": [{"id": "r1", "tool": "navigate", "result_status": "success", "ts": 1}], "total": 1})),
+        );
+        model.apply_response(&issued[1], Ok(json!({"total": 0})));
+        model.apply_response(&issued[2], Ok(json!({"sessions": []})));
+        model.apply_response(&issued[3], Ok(json!({"approvals": []})));
+        assert!(model.pending_auto_refresh_kinds().is_empty());
+        assert_eq!(model.notifications.items.len(), notifications_before);
+        assert_eq!(model.last_action, action_before);
+        assert_eq!(model.audit.filter_form.tool, "draft-only");
+
+        // Two consecutive background failures surface a page hint without
+        // toasts/banners; a success clears it.
+        for attempt in 1..=2 {
+            let spec = model.issue_auto_refresh_request(model.audit_refresh_request());
+            model.apply_response(&spec, Err(remote_error("sidecar_unavailable", "ipc timeout")));
+            if attempt == 1 {
+                assert!(model.history_refresh_hint().is_none());
+            } else {
+                let hint = model.history_refresh_hint().expect("history hint after 2 failures");
+                assert!(hint.contains("活动历史自动请求记录刷新连续失败 2 次"), "{hint}");
+                assert!(hint.contains("ipc timeout"), "{hint}");
+                assert!(hint.contains("将自动重试"), "{hint}");
             }
         }
-        let (poll, reqs) = found.expect("audit fallback at 8th poll");
-        assert_eq!(poll, 8);
-        let refresh = reqs.iter().find(|s| s.kind == RequestKind::AuditRefresh).unwrap();
-        assert_eq!(refresh.params["limit"], 500);
-        assert_eq!(refresh.origin, RequestOrigin::Background);
-        assert!(reqs.iter().any(|s| s.kind == RequestKind::AuditStats));
+        assert!(model.audit.error.is_none());
+        assert_eq!(model.notifications.items.len(), notifications_before);
+        assert_eq!(model.last_action, action_before);
+        let spec = model.issue_auto_refresh_request(model.audit_refresh_request());
+        model.apply_response(&spec, Ok(json!({"items": [], "total": 0})));
+        assert!(model.history_refresh_hint().is_none());
+
+        // Tunnel failures have their own page hint; leaving the page clears it.
+        assert!(model.select_workspace(Workspace::Tunnel));
+        for attempt in 1..=2 {
+            let spec = model.issue_auto_refresh_request(AppModel::frp_get_request().background());
+            model.apply_response(&spec, Err(remote_error("sidecar_unavailable", "frp timeout")));
+            if attempt == 1 {
+                assert!(model.tunnel_refresh_hint().is_none());
+            } else {
+                let hint = model.tunnel_refresh_hint().expect("tunnel hint after 2 failures");
+                assert!(hint.contains("内网穿透自动状态刷新连续失败 2 次"), "{hint}");
+                assert!(hint.contains("frp timeout"), "{hint}");
+            }
+        }
+        assert_eq!(model.notifications.items.len(), notifications_before);
+        assert_eq!(model.last_action, action_before);
+        let spec = model.issue_auto_refresh_request(AppModel::frp_get_request().background());
+        model.apply_response(&spec, Ok(frp_state_json("running", json!(null))));
+        assert!(model.tunnel_refresh_hint().is_none());
+        assert!(model.select_workspace(Workspace::History));
+        let spec = model.issue_auto_refresh_request(model.audit_refresh_request());
+        model.apply_response(&spec, Err(remote_error("sidecar_unavailable", "again")));
+        let spec = model.issue_auto_refresh_request(model.audit_refresh_request());
+        model.apply_response(&spec, Err(remote_error("sidecar_unavailable", "again")));
+        assert!(model.history_refresh_hint().is_some());
+        assert!(model.select_workspace(Workspace::Overview));
+        assert!(model.history_refresh_hint().is_none());
+    }
+
+    #[test]
+    fn test_screenshot_missing_error_is_inline_only_and_refresh_preserves_preview() {
+        let mut model = AppModel::default();
+        model.select_workspace(Workspace::History);
+        let notifications_before = model.notifications.items.len();
+        let action_before = model.last_action.clone();
+
+        // Missing original: inline record error only, no toast or page banner.
+        let missing = model.issue_request(AppModel::screenshot_request("shot_missing"));
+        model.apply_response(
+            &missing,
+            Err(remote_error("screenshot_not_found", "screenshot not found")),
+        );
+        let message = model
+            .audit
+            .screenshot_error_for("shot_missing")
+            .expect("inline screenshot error")
+            .to_string();
+        assert!(message.contains("截图原图已不存在"), "{message}");
+        assert!(message.contains("请确认截图存储设置"), "{message}");
+        assert!(model.audit.error.is_none(), "no global page banner for a missing screenshot");
+        assert_eq!(model.notifications.items.len(), notifications_before);
+        assert_eq!(model.last_action, action_before);
+        assert_eq!(model.last_error, None);
+        assert!(model.audit.screenshot_error_for("shot_other").is_none());
+
+        // Retrying when the original becomes available clears the record error
+        // and loads the preview.
+        let ok = model.issue_request(AppModel::screenshot_request("shot_missing"));
+        let png = b"\x89PNG\r\n\x1a\nfake-preview";
+        let encoded = base64::engine::general_purpose::STANDARD.encode(png);
+        model.apply_response(
+            &ok,
+            Ok(json!({
+                "id": "shot_missing", "mime": "image/png",
+                "size_bytes": png.len(), "data_base64": encoded
+            })),
+        );
+        assert!(model.audit.screenshot_error_for("shot_missing").is_none());
+        let preview = model.audit.screenshot.clone().expect("preview loaded");
+        assert_eq!(preview.id, "shot_missing");
+        assert_eq!(preview.bytes, png);
+
+        // Background History refresh keeps the opened preview intact.
+        let refresh = model.issue_auto_refresh_request(model.audit_refresh_request());
+        model.apply_response(
+            &refresh,
+            Ok(json!({
+                "items": [{"id": "r1", "tool": "screenshot", "result_status": "success",
+                            "ts": 10, "screenshot_id": "shot_missing"}],
+                "total": 1
+            })),
+        );
+        let after_refresh = model.audit.screenshot.as_ref().expect("preview survives refresh");
+        assert_eq!(after_refresh.id, "shot_missing");
+        assert_eq!(after_refresh.bytes, png);
+        assert_eq!(model.audit.page.items[0].screenshot_id, "shot_missing");
+
+        // If the opened original is deleted and the user reloads it, the
+        // matching screenshot_not_found clears that old preview and leaves only
+        // the inline error on the record; no toast or banner is raised.
+        let notifications_before_reload = model.notifications.items.len();
+        let action_before_reload = model.last_action.clone();
+        let reload = model.issue_request(AppModel::screenshot_request("shot_missing"));
+        model.apply_response(
+            &reload,
+            Err(remote_error("screenshot_not_found", "screenshot not found")),
+        );
+        assert!(
+            model.audit.screenshot.is_none(),
+            "reloading a deleted original must clear the old preview"
+        );
+        assert!(model
+            .audit
+            .screenshot_error_for("shot_missing")
+            .is_some_and(|m| m.contains("截图原图已不存在")));
+        assert!(model.audit.error.is_none());
+        assert_eq!(model.last_error, None);
+        assert_eq!(model.notifications.items.len(), notifications_before_reload);
+        assert_eq!(model.last_action, action_before_reload);
+
+        // Retrying once the original is available restores the preview.
+        let retry = model.issue_request(AppModel::screenshot_request("shot_missing"));
+        model.apply_response(
+            &retry,
+            Ok(json!({
+                "id": "shot_missing", "mime": "image/png",
+                "size_bytes": png.len(), "data_base64": encoded
+            })),
+        );
+        let preview = model.audit.screenshot.clone().expect("preview restored");
+        assert_eq!(preview.id, "shot_missing");
+        assert!(model.audit.screenshot_error_for("shot_missing").is_none());
+
+        // A newer preview for shot_missing is opened while an earlier request
+        // for shot_late is still in flight. When that late failure arrives it
+        // must not clear the other opened screenshot.
+        let late = model.issue_request(AppModel::screenshot_request("shot_late"));
+        let newer = model.issue_request(AppModel::screenshot_request("shot_missing"));
+        model.apply_response(
+            &newer,
+            Ok(json!({
+                "id": "shot_missing", "mime": "image/png",
+                "size_bytes": png.len(), "data_base64": encoded
+            })),
+        );
+        let notifications_before_late = model.notifications.items.len();
+        let action_before_late = model.last_action.clone();
+        model.apply_response(
+            &late,
+            Err(remote_error("screenshot_not_found", "screenshot not found")),
+        );
+        assert_eq!(
+            model.audit.screenshot.as_ref().map(|p| p.id.as_str()),
+            Some("shot_missing"),
+            "late failure must not clear another opened preview"
+        );
+        assert!(model.audit.screenshot_error_for("shot_late").is_none());
+        assert!(model.audit.error.is_none());
+        assert_eq!(model.notifications.items.len(), notifications_before_late);
+        assert_eq!(model.last_action, action_before_late);
+
+        // A current failure for a different record surfaces inline on that
+        // record only and still preserves the other opened preview.
+        let other_missing = model.issue_request(AppModel::screenshot_request("shot_other"));
+        model.apply_response(
+            &other_missing,
+            Err(remote_error("screenshot_not_found", "screenshot not found")),
+        );
+        assert_eq!(
+            model.audit.screenshot.as_ref().map(|p| p.id.as_str()),
+            Some("shot_missing")
+        );
+        assert!(model
+            .audit
+            .screenshot_error_for("shot_other")
+            .is_some_and(|m| m.contains("截图原图已不存在")));
+        assert_eq!(model.notifications.items.len(), notifications_before_late);
+        assert_eq!(model.last_action, action_before_late);
+
+        // Malformed screenshot responses also stay inline, never as a banner,
+        // and do not clear a preview opened for another record.
+        let notifications_before = model.notifications.items.len();
+        let bad = model.issue_request(AppModel::screenshot_request("shot_bad"));
+        model.apply_response(&bad, Ok(json!({"id": "shot_bad"})));
+        assert!(model
+            .audit
+            .screenshot_error_for("shot_bad")
+            .is_some_and(|m| m.contains("加载截图失败")));
+        assert_eq!(
+            model.audit.screenshot.as_ref().map(|p| p.id.as_str()),
+            Some("shot_missing")
+        );
+        assert!(model.audit.error.is_none());
+        assert_eq!(model.notifications.items.len(), notifications_before);
+        let _ = std::fs::remove_file(preview.path);
     }
 
     #[test]

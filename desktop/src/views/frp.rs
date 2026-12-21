@@ -1212,6 +1212,13 @@ pub(crate) fn render(
             error_box(&err, theme),
         ));
     }
+    if let Some(hint) = model.tunnel_refresh_hint() {
+        content = content.child(view.record_control_in_wrapper(
+            "frp-auto-refresh-hint",
+            div().w_full().min_w(px(0.0)).flex().flex_col(),
+            warning_box(&hint, theme).w_full().min_w(px(0.0)),
+        ));
+    }
     if frp.stale {
         let detail = if frp.snapshot_error.trim().is_empty() {
             "无法获取最新状态".to_string()
