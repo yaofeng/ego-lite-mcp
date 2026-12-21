@@ -208,6 +208,8 @@ impl UiFixture {
         let _ = model.overview.apply_recent(&self.recent);
         if let Some(frp) = &self.frp {
             let _ = model.frp.apply_state_value(frp, true);
+            model.overview.frp_last_success_unix = Some(self.now_unix);
+            model.overview.frp_refresh_failed = false;
             if let Some(token) = frp
                 .get("one_time_token")
                 .and_then(Value::as_str)
@@ -233,6 +235,9 @@ impl UiFixture {
                 };
             }
         }
+        model.overview.status_last_success_unix = Some(self.now_unix);
+        model.overview.doctor_checked_unix = Some(self.now_unix);
+        model.overview.mcp_stale = false;
         let now_ms = model.now_unix_ms();
         for item in &self.notifications {
             if let Some(level) = crate::notifications::NotificationLevel::parse(&item.level) {

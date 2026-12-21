@@ -83,6 +83,10 @@ fn model_json(m: &AppModel) -> Value {
     let dialog_can_submit = m.sessions.build_decision_params(true).is_ok();
     let settings_preview = m.settings.form.url_preview();
     let settings_validation_error = m.settings.form.pre_validate().err();
+    let overview_offset = m.utc_offset_seconds();
+    let mcp_status = crate::model::overview::mcp_status_view(m);
+    let browser_check = crate::model::overview::browser_check_view(m, overview_offset);
+    let frp_card = crate::model::overview::frp_card_view(m, overview_offset);
     let toast_ids: Vec<u64> = m
         .notifications
         .toasts(m.now_unix_ms())
@@ -144,6 +148,29 @@ fn model_json(m: &AppModel) -> Value {
                 "id": r.id, "ts": r.ts, "tool": r.tool, "browser_session_id": r.browser_session_id,
                 "result_status": r.result_status, "decision": r.decision, "duration_ms": r.duration_ms,
             })).collect::<Vec<_>>(),
+            "mcp_stale": m.overview.mcp_stale,
+            "doctor_checked_unix": m.overview.doctor_checked_unix,
+            "status_last_success_unix": m.overview.status_last_success_unix,
+            "frp_last_success_unix": m.overview.frp_last_success_unix,
+            "frp_refresh_failed": m.overview.frp_refresh_failed,
+            "service_cards": {
+                "mcp_status": mcp_status.0,
+                "mcp_status_tone": format!("{:?}", mcp_status.1),
+                "mcp_stale_time": crate::model::overview::mcp_stale_time(m, overview_offset),
+                "browser_label": browser_check.label,
+                "browser_compatible": browser_check.compatible,
+                "frp_status_label": frp_card.status_label,
+                "frp_tone": format!("{:?}", frp_card.tone),
+                "frp_stale": frp_card.stale,
+                "frp_dimmed": frp_card.dimmed,
+                "frp_headline": frp_card.headline,
+                "frp_detail": frp_card.detail,
+                "frp_action": format!("{:?}", frp_card.action),
+                "frp_action_label": frp_card.action_label,
+                "frp_online_clients": frp_card.online_clients,
+                "frp_registered_proxies": frp_card.registered_proxies,
+                "frp_current_connections": frp_card.current_connections,
+            },
         },
         "keys": {
             "count": m.keys.keys.len(),
@@ -250,6 +277,9 @@ fn model_json(m: &AppModel) -> Value {
             "active_tab": m.frp.active_tab.id(),
             "token_configured": m.frp.token_configured,
             "version": m.frp.version,
+            "stale": m.frp.stale,
+            "snapshot_at": m.frp.snapshot_at,
+            "snapshot_error": m.frp.snapshot_error,
             "state_last_error": m.frp.state_last_error,
             "error": m.frp.error,
             "error_field": m.frp.error_field,

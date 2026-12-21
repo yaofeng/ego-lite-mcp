@@ -316,3 +316,25 @@ EGOMCP_EGO_BROWSER_PATH="$PWD/bin/fakeego" \
 - **布局**：监听端口列宽度由 120px 缩至 80px（`SETTINGS_PORT_COL_WIDTH`），沿用共享 `text_field` 的 `px(10)` / `py(7)` 内边距与 1px 边框；内容区 58px 可同时显示 7 位 12px 数字（实测 shaping 宽度 47.38px，约留 10.6px 余量），端口校验（`1..65535`、`invalid_listen_port`）保持不变。端口输入覆盖共享 `text_field` 的 120px 最小宽度限制，避免父列缩窄后输入框溢出；900px 下仍与左侧地址/白名单左列、右侧外部 URL/白名单右列对齐，899px 下与地址同行、外部 URL 折行。
 - **验收**：`scripts/ui-theme-acceptance.py` 新增 `run_ppy53_port_width_acceptance`，覆盖 900×800 与 899×800：断言端口输入宽 80px、与地址/外部 URL 等高及列对齐、输入 7 位数字 `3899957` 后输入框保持 35.5px 单行且原有 `invalid_listen_port` 校验仍生效、七位数字 shaping 宽度小于端口内容宽度并留有余量；在两种宽度下继续输入完整 IPv6 验证单行布局、光标 Left/Home/End、保存请求与保存回显；新增截图 `900x800-port-seven-digits.png`、`899x800-port-seven-digits.png`。
 - **验证**：`cargo check --offline --all-targets` 与 `--features acceptance --all-targets`；`cargo test --offline`；`ui-theme-acceptance.py` 定向 `run_ppy53_settings_controls` + `run_ppy53_ipv6_900_acceptance` + `run_ppy53_port_width_acceptance` + `run_settings_layout`（272/272 通过）与全量回归见交付评论。
+
+## PPY-54 概览页改版：自动刷新、双服务状态与 frp 连接指标（2026-12-22）
+
+- **布局**：移除概览 hero 横幅与 4 张独立指标卡，改为并排两张服务卡片——左「Ego-Lite MCP」、右「内网穿透（frps）」，`<1000px` 时上下堆叠；下方保留原有「活动会话 / 最近活动」与「待审批操作 / 接入端」布局（`<925px` 断点不变）。
+  - 左卡：状态胶囊（运行中/已暂停/已停止/数据已过期/启动中）、`egomcp · v… · PID … · 活跃子进程 …`、MCP 接入 URL + 行内复制图标、按网络模式着色的风险提示（正文自动换行）、浏览器检测行（`浏览器 · HH:MM 检测通过/需检查/未检测`）、标题行右侧保留诊断/暂停（停止时为重启）图标按钮；底部 4 项指标：活动会话、待审批、今日调用（含成功率）、平均耗时（含较昨日%）。
+  - 右卡：状态胶囊（运行中/未启用/启动失败/已停止/数据已过期/未知）、说明文字（自动换行）与主操作链接（`查看内网穿透详情 →` / `前往内网穿透设置 →`）；底部 3 项 FRP 指标：在线 frpc（`metrics.online_clients`）、已注册代理（`metrics.registered_proxies`）、当前连接（汇总已注册代理 `conns`）。已下线代理与流量保留在内网穿透详情。
+  - 两张卡片的状态区与指标区之间使用 `flex_1` 状态区 + 固定 72px 指标页脚（1px 顶部分割线）；并排时父容器 `items_stretch` 等高，因此说明文字换行、FRP 未启用、数据过期等任意内容高度差异下分割线保持同一水平线。
+- **状态口径与降级**：
+  - FRP 未启用：灰色「未启用」，底部分连接数字显示 `—`（不展示旧值），提供「前往内网穿透设置 →」，MCP 卡片独立正常显示。
+  - 已注册但空闲（如 1 在线客户端 / 2 已注册代理 / 0 连接）：显示「代理已注册，当前空闲」+「尚未检测 MCP 入口是否可达」，不告警；在线客户端为 0 显示「暂无客户端接入」；有连接时显示「代理已注册，当前 N 条连接」。
+  - 数据过期（`frp.stale=true` 或后台 `frp.get` 请求失败）：琥珀色「数据已过期」+「上次成功 HH:MM:SS · 正在重试」+「以下为上次记录，当前状态未知」，旧指标数值淡化保留，恢复成功后自动清除；首次无数据显示「未知／—」；确认停止/启动失败时撤下连接数字并标明原因。
+  - MCP 状态轮询失败时保留旧状态并标记「数据已过期」+ 上次成功时间，恢复后清除。
+- **全页自动刷新**：移除概览页头「复制 URL」「全部刷新」与卡内刷新图标（页头右侧仅保留「自动更新中」与通知铃铛）；保留地址旁复制图标、风险提示、诊断与服务控制。进入或返回概览立即后台刷新统计/最近活动/FRP/会话/审批；1.5s MCP 状态轮询沿用，每 4 次（约 6s）补刷概览全部数据，每 40 次（约 60s）静默执行一次浏览器 Doctor 诊断并标注检测时间；后台刷新不弹成功通知、不重置滚动位置，同类请求仍在途去重。
+- **代码与测试**：`desktop/src/model/overview.rs` 新增 `frp_card_view` / `mcp_status_view` / `browser_check_view` / `frp_current_connections` / `frp_stale_time` 等纯视图口径及单测；`desktop/src/model/app.rs` 增加概览请求批次、时间戳、`mcp_stale` / `frp_refresh_failed` 状态与单测；`fixture.rs` 铺设默认 FRP 运行快照；`acceptance.rs` 暴露 `overview.service_cards` 与新鲜度字段；`ui-theme-acceptance.py` 更新 `run_shell_chrome_regression` / `run_overview_responsive_layouts` / `run_overview_icon_actions`，新增 `run_overview_service_cards` 覆盖说明文字换行、FRP 未启用、数据过期三种场景的对齐、状态口径、设置/详情链接跳转与窄窗口堆叠，并导出 `overview-service-cards-*.png` 截图。
+
+### 手动验收清单（概览页 PPY-54）
+
+- [ ] 概览页头无「复制 URL」「全部刷新」，卡片内无刷新图标；页头右侧显示「自动更新中」与通知铃铛。
+- [ ] 并排两张服务卡片；在说明文字换行、FRP 未启用、FRP 数据过期场景下，两张卡片分割线处于同一水平高度。
+- [ ] 左卡显示 Ego-Lite MCP 状态、元信息、URL+复制、风险提示、浏览器检测时间；底部 4 项指标正确。
+- [ ] 右卡显示内网穿透（frps）状态与说明；运行空闲时显示「代理已注册，当前空闲」与 3 项指标；未启用时显示 `—` 与设置入口；数据过期时旧值淡化并显示上次成功时间。
+- [ ] 窄窗口（<1000px）两张卡片上下堆叠；进入/返回概览立即刷新，停留在概览约每 6s 自动更新，约每分钟更新浏览器检测时间。
