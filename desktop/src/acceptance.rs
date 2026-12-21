@@ -196,6 +196,7 @@ fn model_json(m: &AppModel) -> Value {
                 "listen_host_mode": m.settings.form.listen_host_mode.id(),
                 "custom_listen_host": m.settings.form.custom_listen_host,
                 "host_select_all": m.settings.form.host_select_all,
+                "host_cursor": m.settings.form.host_cursor,
                 "listen_host_dropdown_open": m.settings.listen_host_dropdown_open,
                 "listen_port": m.settings.form.listen_port,
                 "network_mode": m.settings.form.network_mode,
@@ -1090,6 +1091,23 @@ fn window_layout_json(window: &WindowHandle<AppView>, cx: &mut VisualTestAppCont
                     "w": bounds.size.width.as_f32(), "h": bounds.size.height.as_f32(),
                 }))
             }).collect();
+            let host_input = view
+                .settings_host_input_metrics
+                .borrow()
+                .as_ref()
+                .map(|metrics| json!({
+                    "text": metrics.text,
+                    "cursor": metrics.cursor,
+                    "caret_x": metrics.caret_x,
+                    "caret_visible_x": metrics.caret_visible_x,
+                    "scroll_x": metrics.scroll_x,
+                    "text_width": metrics.text_width,
+                    "view_width": metrics.view_width,
+                    "content_x0": metrics.content_bounds.left().as_f32(),
+                    "content_y0": metrics.content_bounds.top().as_f32(),
+                    "content_w": metrics.content_bounds.size.width.as_f32(),
+                    "content_h": metrics.content_bounds.size.height.as_f32(),
+                }));
             json!({
                 "scroll": {
                     "x": offset.x.as_f32(), "y": offset.y.as_f32(),
@@ -1116,6 +1134,7 @@ fn window_layout_json(window: &WindowHandle<AppView>, cx: &mut VisualTestAppCont
                     "height": detail_viewport.size.height.as_f32(),
                 },
                 "control_bounds": control_bounds,
+                "host_input": host_input,
             })
         })
         .unwrap_or_else(|_| json!({"error": "window not readable"}))

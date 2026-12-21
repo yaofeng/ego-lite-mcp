@@ -378,6 +378,10 @@ pub struct SettingsForm {
     /// Select-all state used when custom mode was first entered: the next
     /// typed character or backspace replaces/clears the whole buffer.
     pub host_select_all: bool,
+    /// Byte offset of the caret inside `listen_host` (always a char boundary).
+    /// Kept for the single-line custom input so arrow/Home/End navigation and
+    /// horizontal scrolling can show the edit position.
+    pub host_cursor: usize,
     pub listen_port: String,
     pub network_mode: String,
     pub external_url: String,
@@ -408,6 +412,7 @@ impl Default for SettingsForm {
 impl SettingsForm {
     pub fn from_settings(s: &Settings) -> Self {
         let host = s.listen_host.trim().to_string();
+        let host_cursor = host.len();
         let (listen_host_mode, custom_listen_host) = if is_listen_host_preset(&host) {
             (ListenHostSelection::Preset, None)
         } else {
@@ -418,6 +423,7 @@ impl SettingsForm {
             listen_host_mode,
             custom_listen_host,
             host_select_all: false,
+            host_cursor,
             listen_port: s.listen_port.to_string(),
             network_mode: s.network_mode.clone(),
             external_url: s.external_url.clone(),
@@ -460,6 +466,7 @@ impl SettingsForm {
         self.listen_host = preset.to_string();
         self.listen_host_mode = ListenHostSelection::Preset;
         self.host_select_all = false;
+        self.host_cursor = self.listen_host.len();
         changed
     }
 
@@ -483,6 +490,7 @@ impl SettingsForm {
         self.listen_host = draft;
         self.listen_host_mode = ListenHostSelection::Custom;
         self.host_select_all = first_fill;
+        self.host_cursor = self.listen_host.len();
         true
     }
 
@@ -494,6 +502,7 @@ impl SettingsForm {
         let trimmed = self.listen_host.trim().to_string();
         self.listen_host = trimmed;
         self.host_select_all = false;
+        self.host_cursor = self.listen_host.len();
         if is_listen_host_preset(&self.listen_host) {
             self.listen_host_mode = ListenHostSelection::Preset;
         } else {
@@ -502,16 +511,59 @@ impl SettingsForm {
         }
     }
 
-    /// Edit the custom listen-host draft. Preset mode ignores edits; custom
-    /// mode applies one key, honoring select-all on the first edit and staying
-    /// in custom mode even when the text equals a preset value.
+    fn normalize_host_cursor(text: &str, cursor: usize) -> usize {
+        let mut cursor = cursor.min(text.len());
+        while cursor > 0 && !text.is_char_boundary(cursor) {
+            cursor -= 1;
+        }
+        cursor
+    }
+
+    fn prev_host_char_boundary(text: &str, cursor: usize) -> usize {
+        text[..cursor]
+            .char_indices()
+            .next_back()
+            .map(|(index, _)| index)
+            .unwrap_or(0)
+    }
+
+    fn next_host_char_boundary(text: &str, cursor: usize) -> usize {
+        text[cursor..]
+            .chars()
+            .next()
+            .map(|ch| cursor + ch.len_utf8())
+            .unwrap_or(text.len())
+    }
+
+    /// Move the custom-address caret, e.g. from clicking inside the field.
+    /// Clears select-all so the click places a caret at the clicked character.
+    pub fn set_listen_host_cursor(&mut self, cursor: usize) -> bool {
+        if !self.is_custom_listen_host() {
+            return false;
+        }
+        let cursor = Self::normalize_host_cursor(&self.listen_host, cursor);
+        let changed = self.host_cursor != cursor || self.host_select_all;
+        self.host_cursor = cursor;
+        self.host_select_all = false;
+        changed
+    }
+
+    /// Edit the single-line custom listen-host draft. Preset mode ignores
+    /// edits; custom mode applies one key, honoring select-all on the first
+    /// edit and staying in custom mode even when the text equals a preset
+    /// value. Arrow/Home/End keys move the caret and Delete removes forward.
+    /// Returns true when the text, caret, or selection changed so the view
+    /// repaints the caret/scroll position.
     pub fn apply_listen_host_key(&mut self, key: &str, key_char: Option<&str>) -> bool {
         if !self.is_custom_listen_host() {
             return false;
         }
         let select_all = self.host_select_all;
         let mut text = self.listen_host.clone();
+        let previous_cursor = Self::normalize_host_cursor(&text, self.host_cursor);
+        let mut cursor = previous_cursor;
         let mut changed = false;
+        let mut moved = false;
         match key {
             "backspace" => {
                 if select_all {
@@ -519,31 +571,80 @@ impl SettingsForm {
                         text.clear();
                         changed = true;
                     }
-                } else if text.pop().is_some() {
+                    cursor = 0;
+                } else if cursor > 0 {
+                    let prev = Self::prev_host_char_boundary(&text, cursor);
+                    text.replace_range(prev..cursor, "");
+                    cursor = prev;
                     changed = true;
                 }
             }
-            "enter" | "escape" | "tab" | "up" | "down" | "left" | "right" => {}
+            "delete" => {
+                if select_all {
+                    if !text.is_empty() {
+                        text.clear();
+                        changed = true;
+                    }
+                    cursor = 0;
+                } else if cursor < text.len() {
+                    let next = Self::next_host_char_boundary(&text, cursor);
+                    text.replace_range(cursor..next, "");
+                    changed = true;
+                }
+            }
+            "left" => {
+                cursor = if select_all {
+                    0
+                } else {
+                    Self::prev_host_char_boundary(&text, cursor)
+                };
+                moved = cursor != previous_cursor;
+            }
+            "right" => {
+                cursor = if select_all {
+                    text.len()
+                } else {
+                    Self::next_host_char_boundary(&text, cursor)
+                };
+                moved = cursor != previous_cursor;
+            }
+            "home" => {
+                cursor = 0;
+                moved = cursor != previous_cursor;
+            }
+            "end" => {
+                cursor = text.len();
+                moved = cursor != previous_cursor;
+            }
+            "enter" | "escape" | "tab" | "up" | "down" => {}
             _ => {
                 if let Some(ch) = key_char {
                     if !ch.is_empty() && !ch.chars().any(|c| c.is_control()) {
                         if select_all {
                             text.clear();
+                            cursor = 0;
                         }
-                        text.push_str(ch);
+                        text.insert_str(cursor, ch);
+                        cursor += ch.len();
                         changed = true;
                     }
                 }
             }
         }
-        if !matches!(key, "shift" | "control" | "alt" | "platform" | "cmd" | "function") {
+        let selection_changed = select_all
+            && !matches!(
+                key,
+                "shift" | "control" | "alt" | "platform" | "cmd" | "function"
+            );
+        if selection_changed {
             self.host_select_all = false;
         }
+        self.host_cursor = cursor;
         if changed {
             self.listen_host = text.clone();
             self.custom_listen_host = Some(text);
         }
-        changed
+        changed || moved || selection_changed
     }
 
     fn parse_num<T: std::str::FromStr>(label: &str, text: &str) -> Result<T, String> {
@@ -1526,5 +1627,84 @@ mod tests {
             .expect("apply get");
         assert!(!state.listen_host_dropdown_open);
         assert_eq!(state.form.listen_host_mode, ListenHostSelection::Preset);
+    }
+
+    #[test]
+    fn test_custom_host_full_ipv6_cursor_navigation_and_edit_position() {
+        const FULL: &str = "2001:0db8:85a3:0000:0000:8a2e:0370:7334";
+        let mut state = SettingsState::new();
+        assert!(state.choose_custom_listen_host());
+        assert!(state.form.host_select_all);
+        type_host(&mut state.form, FULL);
+        assert_eq!(state.form.listen_host, FULL);
+        assert_eq!(state.form.custom_listen_host.as_deref(), Some(FULL));
+        assert_eq!(state.form.host_cursor, FULL.len());
+        assert!(!state.form.host_select_all);
+
+        // Arrow/Home/End movement never truncates or rewrites the full value.
+        assert!(state.form.apply_listen_host_key("left", None));
+        assert_eq!(state.form.host_cursor, FULL.len() - 1);
+        assert!(state.form.apply_listen_host_key("left", None));
+        assert_eq!(state.form.host_cursor, FULL.len() - 2);
+        assert_eq!(state.form.listen_host, FULL);
+        assert!(state.form.apply_listen_host_key("home", None));
+        assert_eq!(state.form.host_cursor, 0);
+        assert!(!state.form.apply_listen_host_key("left", None));
+        assert!(state.form.apply_listen_host_key("end", None));
+        assert_eq!(state.form.host_cursor, FULL.len());
+        assert!(!state.form.apply_listen_host_key("right", None));
+        assert_eq!(state.form.listen_host, FULL);
+
+        // Editing happens at the caret; deleting the inserted char restores
+        // the complete IPv6 unchanged.
+        assert!(state.form.apply_listen_host_key("home", None));
+        assert!(state.form.apply_listen_host_key("2", Some("2")));
+        assert_eq!(state.form.listen_host, format!("2{FULL}"));
+        assert_eq!(state.form.host_cursor, 1);
+        assert!(state.form.apply_listen_host_key("home", None));
+        assert!(state.form.apply_listen_host_key("delete", None));
+        assert_eq!(state.form.listen_host, FULL);
+        assert_eq!(state.form.host_cursor, 0);
+        assert!(state.form.apply_listen_host_key("end", None));
+        assert!(state.form.apply_listen_host_key("backspace", None));
+        assert_eq!(state.form.listen_host, &FULL[..FULL.len() - 1]);
+        assert_eq!(state.form.host_cursor, FULL.len() - 1);
+        assert!(state.form.apply_listen_host_key("4", Some("4")));
+        assert_eq!(state.form.listen_host, FULL);
+        assert_eq!(state.form.custom_listen_host.as_deref(), Some(FULL));
+
+        // Click placement clears first-fill select-all and inserts at the
+        // clicked byte boundary.
+        let mut click = SettingsState::new();
+        assert!(click.choose_custom_listen_host());
+        assert!(click.form.host_select_all);
+        assert!(click.form.set_listen_host_cursor(4));
+        assert_eq!(click.form.host_cursor, 4);
+        assert!(!click.form.host_select_all);
+        assert!(click.form.apply_listen_host_key("x", Some("x")));
+        assert_eq!(click.form.listen_host, "127.x0.0.1");
+        assert_eq!(click.form.host_cursor, 5);
+
+        // Cursor movement with select-all active clears the selection and
+        // moves to the corresponding edge without changing the value.
+        let mut selected = SettingsState::new();
+        assert!(selected.choose_custom_listen_host());
+        assert!(selected.form.apply_listen_host_key("left", None));
+        assert!(!selected.form.host_select_all);
+        assert_eq!(selected.form.host_cursor, 0);
+        assert_eq!(selected.form.listen_host, "127.0.0.1");
+
+        // UTF-8 edits stay on char boundaries.
+        let mut utf8 = SettingsState::new();
+        assert!(utf8.choose_custom_listen_host());
+        utf8.form.listen_host = "a中b".into();
+        utf8.form.custom_listen_host = Some("a中b".into());
+        utf8.form.host_cursor = 0;
+        assert!(utf8.form.set_listen_host_cursor(2));
+        assert_eq!(utf8.form.host_cursor, 1);
+        assert!(utf8.form.apply_listen_host_key("right", None));
+        assert_eq!(utf8.form.host_cursor, 4);
+        assert!(utf8.form.apply_listen_host_key("backspace", None));
+        assert_eq!(utf8.form.listen_host, "ab");
     }
 }

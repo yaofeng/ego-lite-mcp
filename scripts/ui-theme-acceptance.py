@@ -3088,6 +3088,322 @@ class Runner:
         finally:
             d.quit()
 
+    def run_ppy53_ipv6_900_acceptance(self, fixture):
+        """PPY-53 regression: at 900px window width, entering a complete IPv6
+        custom listen address keeps the input single-line at the same height
+        as the port/external URL controls, keeps both columns aligned, scrolls
+        horizontally with a visible caret while editing, preserves the full
+        value through cursor movement and save, and echoes the saved IP."""
+        fix = json.loads(Path(fixture).read_text(encoding="utf-8"))
+        base_settings = json.loads(json.dumps(fix["settings"]["settings"]))
+        FULL = "2001:0db8:85a3:0000:0000:8a2e:0370:7334"
+        W, H = 900, 800
+        prefix = "ppy53.ipv6-900"
+
+        def make_settings(**overrides):
+            obj = json.loads(json.dumps(base_settings))
+            obj.update(overrides)
+            return obj
+
+        def payload(settings, url, listen_addr):
+            return {"settings": settings, "url": url, "listen_addr": listen_addr,
+                    "local_url": url}
+
+        d, _ = self.start_fixture(fixture, "settings", "ppy53-ipv6-900",
+                                  width=W, height=H)
+        try:
+            d.theme("light")
+
+            # VPN mode accepts a non-loopback IPv6 listen host for save echo.
+            self.scroll_workspace_to_control(d, "net-mode-vpn", W, H)
+            self.click_control(d, "net-mode-vpn", W, H, prefix + ".mode_vpn")
+            form = d.state()["settings"]["form"]
+            self.check(prefix + ".mode_vpn_preset_ready",
+                       form["network_mode"] == "vpn"
+                       and form["listen_host"] == "0.0.0.0"
+                       and form["listen_host_mode"] == "preset",
+                       {"form": form})
+
+            # Open the dropdown and switch to custom via the menu option.
+            host = self.scroll_workspace_to_control(
+                d, "field-settings-host", W, H)
+            self.check(prefix + ".host_control_visible",
+                       bool(host) and host["w"] > 0 and host["h"] > 0,
+                       {"bounds": host})
+            if host:
+                d.click((host["x0"] + host["x1"]) / 2.0,
+                        (host["y0"] + host["y1"]) / 2.0)
+            st = d.state()
+            self.check(prefix + ".dropdown_opened",
+                       st["settings"]["form"]["listen_host_dropdown_open"] is True,
+                       {"form": st["settings"]["form"]})
+            self.click_recorded(d, "settings-host-custom",
+                                prefix + ".choose_custom", W, H)
+            st = d.state()
+            form = st["settings"]["form"]
+            self.check(prefix + ".custom_seeded_select_all_focused",
+                       form["listen_host_mode"] == "custom"
+                       and form["listen_host"] == "0.0.0.0"
+                       and form["custom_listen_host"] == "0.0.0.0"
+                       and form["host_select_all"] is True
+                       and form["host_cursor"] == len("0.0.0.0")
+                       and (st.get("theme") or {}).get("focused_field") == "settings-host",
+                       {"form": form,
+                        "focused": (st.get("theme") or {}).get("focused_field")})
+
+            # Type the complete 39-char IPv6 address; it must stay intact.
+            d.type_text(FULL)
+            st = d.state()
+            form = st["settings"]["form"]
+            lay = d.layout()
+            cb = lay.get("control_bounds") or {}
+            hi = lay.get("host_input") or {}
+            self.check(prefix + ".full_ipv6_preserved_in_form",
+                       form["listen_host_mode"] == "custom"
+                       and form["listen_host"] == FULL
+                       and form["custom_listen_host"] == FULL
+                       and form["host_select_all"] is False
+                       and form["host_cursor"] == len(FULL)
+                       and st["settings"].get("validation_error") is None
+                       and st["settings"]["preview"]["local_url"] ==
+                       "http://[%s]:38999/mcp" % FULL,
+                       {"form": form,
+                        "validation_error": st["settings"].get("validation_error"),
+                        "preview": st["settings"].get("preview")})
+
+            row = cb.get("settings-listen-row")
+            host_b = cb.get("field-settings-host")
+            inp = cb.get("settings-host-custom-input")
+            toggle = cb.get("settings-host-dropdown-toggle")
+            port = cb.get("field-settings-port")
+            ext = cb.get("field-settings-external-url")
+            wh = cb.get("settings-whitelist-row")
+            hosts = cb.get("field-settings-allowed-hosts")
+            origins = cb.get("field-settings-allowed-origins")
+            heights = [b["h"] for b in (host_b, inp, port, ext) if b]
+            self.check(prefix + ".controls_equal_height_single_line",
+                       bool(row) and bool(host_b) and bool(inp) and bool(port)
+                       and bool(ext) and len(heights) == 4
+                       and max(heights) - min(heights) <= 0.5
+                       and abs(inp["h"] - 35.5) <= 0.5
+                       and abs(host_b["h"] - inp["h"]) <= 0.5
+                       and row["h"] <= 62.0
+                       and abs(row["y1"] - host_b["y1"]) <= 0.5
+                       and row["w"] >= 600.0,
+                       {"row": row, "host": host_b, "input": inp,
+                        "port": port, "external": ext})
+            self.check(prefix + ".dropdown_toggle_centered_in_short_row",
+                       bool(toggle) and bool(inp) and bool(host_b)
+                       and 20.0 <= toggle["w"] <= 32.0
+                       and 20.0 <= toggle["h"] <= 32.0
+                       and abs((toggle["y0"] + toggle["y1"]) / 2.0
+                               - (inp["y0"] + inp["y1"]) / 2.0) <= 0.5
+                       and toggle["x0"] >= inp["x1"] - 0.5
+                       and toggle["x1"] <= host_b["x1"] + 0.5,
+                       {"toggle": toggle, "input": inp, "host": host_b})
+            self.check(prefix + ".listen_and_whitelist_columns_aligned",
+                       bool(host_b) and bool(port) and bool(ext) and bool(hosts)
+                       and bool(origins) and bool(wh)
+                       and abs(host_b["y0"] - port["y0"]) <= 0.5
+                       and abs(host_b["y0"] - ext["y0"]) <= 0.5
+                       and abs(host_b["h"] - hosts["h"]) <= 0.5
+                       and abs(port["h"] - origins["h"]) <= 0.5
+                       and host_b["x1"] <= port["x0"] - 4.0
+                       and port["x1"] <= ext["x0"] - 4.0
+                       and abs(host_b["x0"] - hosts["x0"]) <= 0.5
+                       and abs(port["x1"] - hosts["x1"]) <= 1.0
+                       and abs(ext["x0"] - origins["x0"]) <= 0.5
+                       and abs(ext["x1"] - origins["x1"]) <= 1.0
+                       and abs(wh["x0"] - row["x0"]) <= 0.5
+                       and abs(wh["x1"] - row["x1"]) <= 1.0,
+                       {"row": row, "host": host_b, "port": port,
+                        "external": ext, "whitelist_row": wh,
+                        "hosts": hosts, "origins": origins})
+            self.check(prefix + ".single_line_clips_and_scrolls_with_visible_caret",
+                       bool(inp) and bool(hi)
+                       and hi.get("text") == FULL
+                       and hi.get("cursor") == len(FULL)
+                       and hi.get("text_width", 0.0) > hi.get("view_width", 0.0) + 50.0
+                       and hi.get("scroll_x", 0.0) > 0.0
+                       and hi.get("caret_x", 0.0) >= hi.get("text_width", 0.0) - 1.0
+                       and 0.0 <= hi.get("caret_visible_x", -1.0)
+                       <= hi.get("view_width", 0.0) - 1.5
+                       and abs(hi.get("content_h", 0.0) - 19.5) <= 0.5
+                       and abs(hi.get("view_width", 0.0) - (inp["w"] - 22.0)) <= 1.0,
+                       {"input": inp, "host_input": hi})
+
+            shots_dir = self.out / "screenshots" / "settings"
+            shots_dir.mkdir(parents=True, exist_ok=True)
+            shot_path = shots_dir / "900x800-custom-ipv6-single-line.png"
+            shot = d.shot(str(shot_path))
+            self.check(prefix + ".ipv6_focused_screenshot_dims",
+                       shot.get("dims") == [W * 2, H * 2], shot)
+            self.artifacts.setdefault("settings_screenshots", []).append(
+                shot_path.name)
+
+            # Cursor navigation shows the edit position and never truncates the
+            # full IPv6 value; Home returns to the start, End to the end.
+            before_caret = hi.get("caret_x", 0.0)
+            d.cmd("key left")
+            st = d.state()
+            lay = d.layout()
+            hi_left = lay.get("host_input") or {}
+            cb_left = lay.get("control_bounds") or {}
+            self.check(prefix + ".cursor_left_visible_and_value_intact",
+                       st["settings"]["form"]["listen_host"] == FULL
+                       and st["settings"]["form"]["host_cursor"] == len(FULL) - 1
+                       and hi_left.get("text") == FULL
+                       and hi_left.get("caret_x", before_caret) < before_caret
+                       and 0.0 <= hi_left.get("caret_visible_x", -1.0)
+                       <= hi_left.get("view_width", 0.0) - 1.5
+                       and abs((cb_left.get("settings-host-custom-input") or {})
+                               .get("h", 0.0) - 35.5) <= 0.5,
+                       {"form": st["settings"]["form"], "host_input": hi_left,
+                        "input": cb_left.get("settings-host-custom-input")})
+            d.cmd("key home")
+            st = d.state()
+            lay = d.layout()
+            hi_home = lay.get("host_input") or {}
+            cb_home = lay.get("control_bounds") or {}
+            self.check(prefix + ".cursor_home_scrolls_to_start_and_keeps_full_ip",
+                       st["settings"]["form"]["listen_host"] == FULL
+                       and st["settings"]["form"]["host_cursor"] == 0
+                       and hi_home.get("text") == FULL
+                       and hi_home.get("scroll_x") == 0.0
+                       and abs(hi_home.get("caret_visible_x", -1.0)) <= 0.5
+                       and abs((cb_home.get("settings-host-custom-input") or {})
+                               .get("h", 0.0) - 35.5) <= 0.5
+                       and abs((cb_home.get("field-settings-host") or {})
+                               .get("y0", -1.0)
+                               - (cb_home.get("field-settings-external-url") or {})
+                               .get("y0", -2.0)) <= 0.5,
+                       {"form": st["settings"]["form"], "host_input": hi_home})
+
+            # Mouse click inside the single-line field places the caret at the
+            # clicked glyph position while keeping the value/height/alignment.
+            inp_home = cb_home.get("settings-host-custom-input")
+            if inp_home:
+                d.click(inp_home["x0"] + 11.0 + 100.0,
+                        (inp_home["y0"] + inp_home["y1"]) / 2.0)
+            st = d.state()
+            lay = d.layout()
+            hi_click = lay.get("host_input") or {}
+            cb_click = lay.get("control_bounds") or {}
+            click_cursor = st["settings"]["form"]["host_cursor"]
+            self.check(prefix + ".mouse_click_places_caret_and_keeps_layout",
+                       st["settings"]["form"]["listen_host"] == FULL
+                       and 0 < click_cursor < len(FULL)
+                       and hi_click.get("text") == FULL
+                       and 0.0 <= hi_click.get("caret_visible_x", -1.0)
+                       <= hi_click.get("view_width", 0.0) - 1.5
+                       and abs((cb_click.get("settings-host-custom-input") or {})
+                               .get("h", 0.0) - 35.5) <= 0.5
+                       and abs((cb_click.get("field-settings-host") or {})
+                               .get("y0", -1.0)
+                               - (cb_click.get("field-settings-external-url") or {})
+                               .get("y0", -2.0)) <= 0.5,
+                       {"form": st["settings"]["form"], "host_input": hi_click,
+                        "input": cb_click.get("settings-host-custom-input"),
+                        "external": cb_click.get("field-settings-external-url")})
+
+            d.cmd("key end")
+            st = d.state()
+            lay = d.layout()
+            hi_end = lay.get("host_input") or {}
+            cb_end = lay.get("control_bounds") or {}
+            self.check(prefix + ".cursor_end_restores_tail_view_with_full_ip",
+                       st["settings"]["form"]["listen_host"] == FULL
+                       and st["settings"]["form"]["host_cursor"] == len(FULL)
+                       and hi_end.get("text") == FULL
+                       and hi_end.get("scroll_x", 0.0) > 0.0
+                       and 0.0 <= hi_end.get("caret_visible_x", -1.0)
+                       <= hi_end.get("view_width", 0.0) - 1.5
+                       and abs((cb_end.get("settings-host-custom-input") or {})
+                               .get("h", 0.0) - 35.5) <= 0.5
+                       and abs((cb_end.get("field-settings-host") or {})
+                               .get("h", 0.0) - 35.5) <= 0.5
+                       and abs((cb_end.get("field-settings-port") or {})
+                               .get("h", 0.0) - 35.5) <= 0.5
+                       and abs((cb_end.get("field-settings-external-url") or {})
+                               .get("h", 0.0) - 35.5) <= 0.5,
+                       {"form": st["settings"]["form"], "host_input": hi_end})
+
+            # Save request carries the complete IPv6 and success echoes it back
+            # as an editable custom address with aligned/equal-height controls.
+            seq_before = d.state()["model_meta"]["next_request_seq"]
+            self.click_header_control(d, "settings-save", W, H,
+                                      prefix + ".save")
+            st = d.state()
+            reqs = self.requests_after(st, seq_before)
+            update = next((r for r in reqs if r.get("kind") == "SettingsUpdate"), None)
+            params = (update or {}).get("params") or {}
+            self.check(prefix + ".save_request_contains_full_ipv6",
+                       bool(update)
+                       and params.get("listen_host") == FULL
+                       and params.get("listen_port") == 38999
+                       and params.get("network_mode") == "vpn",
+                       {"params": params,
+                        "kinds": [r.get("kind") for r in reqs]})
+            if update:
+                saved = make_settings(
+                    listen_host=FULL, listen_port=38999, network_mode="vpn",
+                    external_url="", allowed_hosts=[], allowed_origins=[])
+                url = "http://[%s]:38999/mcp" % FULL
+                listen_addr = "[%s]:38999" % FULL
+                d.respond(update["seq"], payload(saved, url, listen_addr))
+            st = d.state()
+            form = st["settings"]["form"]
+            lay = d.layout()
+            cb_echo = lay.get("control_bounds") or {}
+            hi_echo = lay.get("host_input") or {}
+            echo_host = cb_echo.get("field-settings-host")
+            echo_inp = cb_echo.get("settings-host-custom-input")
+            echo_port = cb_echo.get("field-settings-port")
+            echo_ext = cb_echo.get("field-settings-external-url")
+            echo_hosts = cb_echo.get("field-settings-allowed-hosts")
+            echo_origins = cb_echo.get("field-settings-allowed-origins")
+            echo_heights = [b["h"] for b in (echo_host, echo_inp, echo_port, echo_ext) if b]
+            self.check(prefix + ".save_echo_keeps_full_ipv6_custom_editable",
+                       form["listen_host_mode"] == "custom"
+                       and form["listen_host"] == FULL
+                       and form["custom_listen_host"] == FULL
+                       and form["host_select_all"] is False
+                       and form["host_cursor"] == len(FULL)
+                       and form["network_mode"] == "vpn"
+                       and st["settings"]["current"]["listen_host"] == FULL
+                       and st["settings"]["effective_url"] ==
+                       "http://[%s]:38999/mcp" % FULL
+                       and st["settings"].get("error") is None
+                       and "已保存并生效" in (st["settings"].get("last_result") or "")
+                       and FULL in (st["settings"].get("last_result") or ""),
+                       {"form": form,
+                        "current": st["settings"]["current"],
+                        "effective_url": st["settings"]["effective_url"],
+                        "last_result": st["settings"].get("last_result"),
+                        "error": st["settings"].get("error")})
+            self.check(prefix + ".save_echo_layout_equal_height_and_aligned",
+                       bool(echo_host) and bool(echo_inp) and bool(echo_port)
+                       and bool(echo_ext) and bool(echo_hosts)
+                       and bool(echo_origins) and len(echo_heights) == 4
+                       and max(echo_heights) - min(echo_heights) <= 0.5
+                       and abs(echo_inp["h"] - 35.5) <= 0.5
+                       and abs(echo_host["y0"] - echo_port["y0"]) <= 0.5
+                       and abs(echo_host["y0"] - echo_ext["y0"]) <= 0.5
+                       and abs(echo_host["x0"] - echo_hosts["x0"]) <= 0.5
+                       and abs(echo_port["x1"] - echo_hosts["x1"]) <= 1.0
+                       and abs(echo_ext["x0"] - echo_origins["x0"]) <= 0.5
+                       and abs(echo_ext["x1"] - echo_origins["x1"]) <= 1.0
+                       and hi_echo.get("text") == FULL
+                       and hi_echo.get("text_width", 0.0) > hi_echo.get("view_width", 0.0) + 50.0
+                       and 0.0 <= hi_echo.get("caret_visible_x", -1.0)
+                       <= hi_echo.get("view_width", 0.0),
+                       {"host": echo_host, "input": echo_inp,
+                        "port": echo_port, "external": echo_ext,
+                        "hosts": echo_hosts, "origins": echo_origins,
+                        "host_input": hi_echo})
+        finally:
+            d.quit()
+
     def run_overview_icon_actions(self, fixture):
         """Overview hero compact icon-only actions: inline copy next to the
         URL, top-right refresh/doctor/pause group with tooltips/aria hints,
@@ -5103,6 +5419,7 @@ def main():
             else:
                 runner.check("responsive.fixture_exists", False, {"path": str(stress)})
             runner.run_ppy53_settings_controls(fixture)
+            runner.run_ppy53_ipv6_900_acceptance(fixture)
             runner.run_overview_icon_actions(fixture)
             if stress.is_file():
                 runner.run_settings_layout(fixture, stress)

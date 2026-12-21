@@ -24,9 +24,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 #[cfg(target_os = "macos")]
 use gpui::{MouseButton, MouseDownEvent};
 use gpui::{
-    App, Bounds, ClipboardItem, Context, Entity, FocusHandle, Global, KeyDownEvent, QuitMode,
-    Render, ScrollHandle, Subscription, TitlebarOptions, Window, WindowAppearance, WindowBounds,
-    WindowHandle, WindowId, WindowOptions, div, point, prelude::*, px, rgb, size,
+    App, Bounds, ClipboardItem, Context, Entity, FocusHandle, Global, KeyDownEvent, Pixels, Point,
+    QuitMode, Render, ScrollHandle, ShapedLine, Subscription, TitlebarOptions, Window,
+    WindowAppearance, WindowBounds, WindowHandle, WindowId, WindowOptions, div, point, prelude::*,
+    px, rgb, size,
 };
 use gpui_platform::application;
 use serde_json::json;
@@ -53,6 +54,22 @@ const STATUS_REFRESH_INTERVAL: Duration = Duration::from_millis(1500);
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
 
 pub(crate) type SharedAppModel = Rc<RefCell<AppModel>>;
+
+/// Last-painted geometry/text shape of the single-line custom listen-host
+/// input. Used for click-to-place-caret and exposed in acceptance layout JSON
+/// to assert the caret stays visible while the full IP scrolls horizontally.
+#[cfg_attr(not(feature = "acceptance"), allow(dead_code))]
+pub(crate) struct SettingsHostInputMetrics {
+    pub(crate) content_bounds: Bounds<Pixels>,
+    pub(crate) text: String,
+    pub(crate) line: ShapedLine,
+    pub(crate) cursor: usize,
+    pub(crate) caret_x: f32,
+    pub(crate) caret_visible_x: f32,
+    pub(crate) scroll_x: f32,
+    pub(crate) text_width: f32,
+    pub(crate) view_width: f32,
+}
 
 const TEXT_FIELDS: [TextFieldId; 25] = [
     TextFieldId::KeyName,
@@ -180,6 +197,9 @@ pub(crate) struct AppView {
     /// dropdown overlay (tracked in all builds for anchoring/outside clicks).
     settings_host_anchor_bounds: Rc<RefCell<Option<Bounds<gpui::Pixels>>>>,
     settings_host_dropdown_bounds: Rc<RefCell<Option<Bounds<gpui::Pixels>>>>,
+    /// Single-line custom listen-host text/caret metrics (all builds; used by
+    /// mouse-click caret placement and acceptance layout diagnostics).
+    pub(crate) settings_host_input_metrics: Rc<RefCell<Option<SettingsHostInputMetrics>>>,
     field_focus: HashMap<TextFieldId, FocusHandle>,
     theme_state: ThemeState,
     appearance_sub: Option<Subscription>,
@@ -268,6 +288,7 @@ impl AppView {
             profile_overlay_notify_pending: false,
             settings_host_anchor_bounds: Rc::new(RefCell::new(None)),
             settings_host_dropdown_bounds: Rc::new(RefCell::new(None)),
+            settings_host_input_metrics: Rc::new(RefCell::new(None)),
             field_focus,
             theme_state: ThemeState::new(prefs.theme, SystemAppearance::Light),
             appearance_sub: None,
@@ -777,6 +798,25 @@ impl AppView {
                 }
             })
             .child(element)
+    }
+
+    /// Map a click position over the custom listen-host input to a byte
+    /// cursor index using the last painted shaped line and scroll offset.
+    pub(crate) fn settings_host_cursor_at(&self, position: Point<Pixels>) -> Option<usize> {
+        let current = self.model.borrow().settings.form.listen_host.clone();
+        let metrics = self.settings_host_input_metrics.borrow();
+        let metrics = metrics.as_ref()?;
+        if metrics.text != current {
+            return None;
+        }
+        if current.is_empty() {
+            return Some(0);
+        }
+        let left = metrics.content_bounds.left().as_f32();
+        let right = metrics.content_bounds.right().as_f32();
+        let click_x = position.x.as_f32().clamp(left, right);
+        let local_x = px(click_x - left + metrics.scroll_x);
+        Some(metrics.line.closest_index_for_x(local_x))
     }
 
     fn render_settings_host_dropdown_overlay(
