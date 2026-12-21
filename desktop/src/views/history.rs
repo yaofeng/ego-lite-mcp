@@ -19,6 +19,18 @@ use crate::model::overview as ov;
 use crate::model::{AppModel, AuditRecord, StatusTone, TextFieldId};
 use crate::theme::Theme;
 
+fn warning_box(message: &str, theme: &Theme) -> Div {
+    div()
+        .p(px(10.0))
+        .bg(rgb(theme.warning_soft))
+        .text_color(rgb(theme.warning))
+        .text_size(px(12.0))
+        .border_1()
+        .border_color(rgb(theme.warning_border))
+        .rounded(px(9.0))
+        .child(message.to_string())
+}
+
 /// Desktop default scheme A (single-row compact filter bar) applies from this
 /// window width upward; narrower windows switch to scheme B (summary bar +
 /// expandable filter panel) so every control stays reachable.
@@ -907,6 +919,13 @@ pub(crate) fn render(
         .gap(px(8.0))
         .overflow_hidden();
 
+    if let Some(hint) = model.history_refresh_hint() {
+        root = root.child(view.record_control_in_wrapper(
+            "history-auto-refresh-hint",
+            div().w_full().min_w(px(0.0)).flex().flex_col(),
+            warning_box(&hint, theme).w_full().min_w(px(0.0)),
+        ));
+    }
     if let Some(err) = &audit.error {
         root = root.child(error_box(err, theme).w_full().min_w(px(0.0)));
     }
@@ -943,24 +962,6 @@ pub(crate) fn render(
                     .child(subheading("活动历史与会话", theme).flex_none())
                     .child(status_pill("实时", StatusTone::Success, theme).flex_none())
                     .child(faint(header_meta, theme).truncate()),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .flex_none()
-                    .gap(px(6.0))
-                    .child(view.record_control_flex_none(
-                        "audit-refresh",
-                        secondary_button("audit-refresh", "刷新", theme)
-                            .on_click(cx.listener(|view, _, _, cx| view.history_refresh(cx))),
-                    ))
-                    .child(view.record_control_flex_none(
-                        "audit-stats-refresh",
-                        secondary_button("audit-stats-refresh", "刷新统计", theme)
-                            .on_click(cx.listener(|view, _, _, cx| view.audit_stats(cx))),
-                    )),
             ),
     );
 
@@ -1918,28 +1919,44 @@ pub(crate) fn render_detail(
                 .child(faint(format!("screenshot_id={}", row.screenshot_id), theme).truncate()),
         );
     }
+    if let Some(message) = model.audit.screenshot_error_for(&row.screenshot_id) {
+        detail = detail.child(view.record_control_in_wrapper(
+            "audit-screenshot-error",
+            div().w_full().min_w(px(0.0)).flex().flex_col(),
+            error_box(message, theme).w_full().min_w(px(0.0)),
+        ));
+    }
     if let Some(preview) = &model.audit.screenshot {
-        if row.screenshot_id.is_empty() || row.screenshot_id == preview.id {
-            detail = detail
-                .child(
-                    info_box(
-                        &format!(
-                            "截图 {} · {} · {} 字节",
-                            preview.id, preview.mime, preview.size_bytes
-                        ),
-                        theme,
-                    )
+        if !row.screenshot_id.is_empty() && row.screenshot_id == preview.id {
+            detail = detail.child(view.record_control_in_wrapper(
+                "audit-screenshot-preview",
+                div().w_full().min_w(px(0.0)).flex().flex_col(),
+                div()
                     .w_full()
-                    .min_w(px(0.0)),
-                )
-                .child(
-                    div()
-                        .border_1()
-                        .border_color(rgb(theme.border))
-                        .rounded(px(9.0))
-                        .p(px(4.0))
-                        .child(img(preview.path.clone()).max_w(px(260.0))),
-                );
+                    .min_w(px(0.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(
+                        info_box(
+                            &format!(
+                                "截图 {} · {} · {} 字节",
+                                preview.id, preview.mime, preview.size_bytes
+                            ),
+                            theme,
+                        )
+                        .w_full()
+                        .min_w(px(0.0)),
+                    )
+                    .child(
+                        div()
+                            .border_1()
+                            .border_color(rgb(theme.border))
+                            .rounded(px(9.0))
+                            .p(px(4.0))
+                            .child(img(preview.path.clone()).max_w(px(260.0))),
+                    ),
+            ));
         }
     }
     detail

@@ -327,6 +327,14 @@ pub struct ScreenshotPreview {
     pub bytes: Vec<u8>,
 }
 
+/// Per-record screenshot load failure. Rendered inline inside the matching
+/// record; it never raises a global notification or page error banner.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScreenshotError {
+    pub id: String,
+    pub message: String,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PageApplyMode {
     First,
@@ -359,6 +367,7 @@ pub struct AuditState {
     pub stats: Option<AuditStats>,
     pub selected_id: Option<String>,
     pub screenshot: Option<ScreenshotPreview>,
+    pub screenshot_error: Option<ScreenshotError>,
     pub last_result: Option<String>,
     pub error: Option<String>,
     /// Ids that arrived with the latest refresh (briefly highlighted in UI).
@@ -378,6 +387,7 @@ impl Default for AuditState {
             stats: None,
             selected_id: None,
             screenshot: None,
+            screenshot_error: None,
             last_result: None,
             error: None,
             new_ids: Vec::new(),
@@ -605,9 +615,30 @@ impl AuditState {
             path,
             bytes,
         });
+        if self
+            .screenshot_error
+            .as_ref()
+            .is_some_and(|error| error.id == id)
+        {
+            self.screenshot_error = None;
+        }
         self.error = None;
         self.last_result = Some(format!("已加载截图 {id}（{size_bytes} 字节）"));
         Ok(())
+    }
+
+    pub fn set_screenshot_error(&mut self, id: &str, message: impl Into<String>) {
+        self.screenshot_error = Some(ScreenshotError {
+            id: id.to_string(),
+            message: message.into(),
+        });
+    }
+
+    pub fn screenshot_error_for(&self, id: &str) -> Option<&str> {
+        self.screenshot_error
+            .as_ref()
+            .filter(|error| error.id == id)
+            .map(|error| error.message.as_str())
     }
 
     pub fn set_error(&mut self, message: impl Into<String>) {
@@ -759,6 +790,52 @@ mod tests {
         assert_eq!(preview.bytes, png);
         assert_eq!(std::fs::read(&preview.path).unwrap(), png);
         let _ = std::fs::remove_file(&preview.path);
+    }
+
+    #[test]
+    fn screenshot_error_is_scoped_and_survives_refresh_until_success() {
+        let mut audit = AuditState::new();
+        audit.set_screenshot_error("shot_1", "截图原图已不存在");
+        assert_eq!(audit.screenshot_error_for("shot_1"), Some("截图原图已不存在"));
+        assert_eq!(audit.screenshot_error_for("shot_2"), None);
+
+        // Background refresh preserves both the open preview and a record error.
+        audit
+            .apply_page_result(
+                &json!({"items": [row("r1", "screenshot", "success", "allow", 5)], "total": 1}),
+                PageApplyMode::First,
+            )
+            .expect("first");
+        let png = b"png-bytes";
+        let encoded = base64::engine::general_purpose::STANDARD.encode(png);
+        audit
+            .apply_screenshot_result(
+                "shot_other",
+                &json!({"id": "shot_other", "mime": "image/png", "size_bytes": png.len(), "data_base64": encoded}),
+            )
+            .expect("preview");
+        let preview_path = audit.screenshot.as_ref().unwrap().path.clone();
+        audit
+            .apply_page_result(
+                &json!({"items": [row("r2", "screenshot", "success", "allow", 6)], "total": 2}),
+                PageApplyMode::Refresh,
+            )
+            .expect("refresh");
+        assert_eq!(audit.screenshot_error_for("shot_1"), Some("截图原图已不存在"));
+        assert_eq!(audit.screenshot.as_ref().unwrap().id, "shot_other");
+        assert_eq!(audit.screenshot.as_ref().unwrap().bytes, png);
+
+        // Success for the same record clears only that error and replaces preview.
+        audit
+            .apply_screenshot_result(
+                "shot_1",
+                &json!({"id": "shot_1", "mime": "image/png", "size_bytes": png.len(), "data_base64": encoded}),
+            )
+            .expect("preview shot_1");
+        assert_eq!(audit.screenshot_error_for("shot_1"), None);
+        assert_eq!(audit.screenshot.as_ref().unwrap().id, "shot_1");
+        let _ = std::fs::remove_file(preview_path);
+        let _ = std::fs::remove_file(&audit.screenshot.as_ref().unwrap().path);
     }
     #[test]
     fn filter_form_multi_select_toggle_labels_and_clear() {

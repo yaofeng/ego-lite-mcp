@@ -15,7 +15,7 @@ pub use app::{
 };
 pub use audit::{
     AuditFilter, AuditFilterForm, AuditPageState, AuditRecord, AuditState, AuditStats,
-    PageApplyMode, ScreenshotPreview,
+    PageApplyMode, ScreenshotError, ScreenshotPreview,
 };
 pub use frp::{
     AddressForm, ExternalAddress, FRP_DEFAULT_LISTEN_HOST, FRP_DEFAULT_LISTEN_PORT,

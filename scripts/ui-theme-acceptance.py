@@ -27,6 +27,7 @@ temporary data dirs; the optional runtime phase requires explicit paths and
 only checks theme switching (it does not create sessions/keys).
 """
 import argparse
+import base64
 import json
 import os
 import queue
@@ -169,9 +170,20 @@ class Driver:
     def draghit(self, x, y, click_count=1):
         return self.cmd("draghit %.1f %.1f %d" % (x, y, click_count))
 
-    def respond(self, seq, value):
-        payload = {"seq": seq, "value": value}
+    def respond(self, seq, value=None, error=None):
+        payload = {"seq": seq}
+        if error is not None:
+            payload["error"] = error
+        else:
+            payload["value"] = value
         return self.cmd("respond " + json.dumps(payload, ensure_ascii=False))
+
+    def poll(self):
+        return self.cmd("poll")
+
+    def push_event_refresh(self, event, seq, data):
+        payload = {"type": "push_event_refresh", "event": event, "seq": seq, "data": data}
+        return self.cmd("message " + json.dumps(payload, ensure_ascii=False))
 
     def quit(self):
         if self.closed:
@@ -1608,20 +1620,19 @@ class Runner:
                        {"workspace": st.get("workspace")})
             controls_h = d.layout().get("control_bounds") or {}
             hd_h = controls_h.get("drag-header")
-            sessions_btn = controls_h.get("sessions-refresh")
-            self.check(prefix + ".history_drag_header_clear_of_actions",
-                       bool(hd_h) and bool(sessions_btn)
-                       and hd_h["x1"] <= sessions_btn["x0"] - 8.0 + 0.5,
-                       {"drag_header": hd_h, "action": sessions_btn})
-            seq_before = st["model_meta"]["next_request_seq"]
-            result, _ = self.click_header_control(d, "sessions-refresh", W, H,
-                                                  prefix + ".sessions_refresh")
-            st = d.state()
-            reqs = self.requests_after(st, seq_before)
-            self.check(prefix + ".sessions_refresh_click_works",
-                       result is not None and any(r.get("kind") == "SessionsList" for r in reqs)
-                       and len(st.get("drag_events") or []) == drag_count,
-                       {"requests": [r.get("kind") for r in reqs[:5]]})
+            bell_h = controls_h.get("notifications-bell")
+            # History header no longer has a manual refresh button; the page
+            # auto-refreshes on entry and on the status poll cadence.
+            self.check(prefix + ".history_manual_refresh_buttons_removed",
+                       bool(hd_h) and bool(bell_h)
+                       and hd_h["x1"] <= bell_h["x0"] - 8.0 + 0.5
+                       and "sessions-refresh" not in controls_h
+                       and "audit-refresh" not in controls_h
+                       and "audit-stats-refresh" not in controls_h,
+                       {"drag_header": hd_h, "bell": bell_h,
+                        "sessions_refresh": controls_h.get("sessions-refresh"),
+                        "audit_refresh": controls_h.get("audit-refresh"),
+                        "audit_stats_refresh": controls_h.get("audit-stats-refresh")})
         finally:
             d.quit()
 
@@ -2173,9 +2184,8 @@ class Runner:
         return result, bounds
 
     def dismiss_toasts(self, d, width=1280, height=800):
-        """Dismiss visible in-flow notification toasts so tests that assert
-        layout geometry get a stable viewport (toasts reserve space above the
-        workspace instead of overlaying it)."""
+        """Dismiss visible floating notification toasts (top-right overlay)
+        when a test needs an unobstructed view of workspace controls."""
         for _ in range(4):
             st = d.state()
             toasts = (st.get("notifications") or {}).get("toasts") or []
@@ -3946,8 +3956,7 @@ class Runner:
                                and b["y1"] <= H - 6.0 + 0.5,
                                {"bounds": b})
                 for ctrl in ("audit-query", "audit-clear", "audit-match-count",
-                             "audit-filter-divider", "audit-refresh",
-                             "audit-stats-refresh"):
+                             "audit-filter-divider"):
                     b = controls.get(ctrl)
                     self.check(prefix + ".control_in_window." + ctrl,
                                bool(b) and b["x0"] >= 208.0 - 0.5
@@ -3955,6 +3964,11 @@ class Runner:
                                and b["y0"] >= 66.0 - 0.5
                                and b["y1"] <= H - 6.0 + 0.5,
                                {"bounds": b})
+                self.check(prefix + ".manual_refresh_controls_removed",
+                           all(k not in controls for k in
+                               ("audit-refresh", "audit-stats-refresh", "sessions-refresh")),
+                           {k: controls.get(k) for k in
+                            ("audit-refresh", "audit-stats-refresh", "sessions-refresh")})
                 if W >= 1120:
                     a_fields = {k: controls.get(k) for k in
                                 ("audit-tool-field", "audit-key-field",
@@ -4083,10 +4097,10 @@ class Runner:
                 d.quit()
 
     def run_notification_layout_regression(self, fixture):
-        """F-02 regression: stacked toasts reserve layout space above the
-        workspace instead of overlaying it, so the one-time Token notice,
-        error banner, overview metrics and history avg metric stay readable
-        in narrow windows and under three stacked notifications."""
+        """F-02 regression: transient notifications use the old floating
+        top-right toast style (340px wide, 74px from the top, 18px from the
+        right edge) overlaying the workspace instead of reserving layout
+        space, while the bell, unread badge and message center keep working."""
         base = json.loads(Path(fixture).read_text(encoding="utf-8"))
         fx = json.loads(json.dumps(base))
         cfg = {
@@ -4131,33 +4145,128 @@ class Runner:
         fx_path = self.work / "frp-notification-layout.json"
         fx_path.write_text(json.dumps(fx, ensure_ascii=False), encoding="utf-8")
 
-        def overlaps(a, b):
-            return (a["x0"] < b["x1"] - 0.5 and a["x1"] > b["x0"] + 0.5
-                    and a["y0"] < b["y1"] - 0.5 and a["y1"] > b["y0"] + 0.5)
+        def floating_ok(toasts, W):
+            return (bool(toasts) and abs(toasts["w"] - 340.0) <= 0.5
+                    and abs(toasts["x0"] - (W - 358.0)) <= 0.5
+                    and abs(toasts["x1"] - (W - 18.0)) <= 0.5
+                    and abs(toasts["y0"] - 74.0) <= 0.5)
 
         for W, H in ((720, 800), (1280, 800)):
-            tag = "f02-tunnel-%dx%d" % (W, H)
+            tag = "f02-floating-%dx%d" % (W, H)
             d, _ = self.start_fixture(fx_path, "overview", tag, width=W, height=H)
             try:
                 d.theme("light")
-                d.nav("tunnel")
                 st = d.state()
-                prefix = "f02.tunnel.%dx%d" % (W, H)
-                self.check(prefix + ".three_toasts_visible",
-                           len(st["notifications"]["toasts"]) == 3, st["notifications"])
                 layout = d.layout()
                 controls = layout.get("control_bounds") or {}
                 scroll = layout.get("scroll") or {}
+                prefix = "f02.floating.%dx%d" % (W, H)
                 toasts = controls.get("notification-toasts")
-                self.check(prefix + ".toasts_in_content_width",
-                           bool(toasts) and toasts["x0"] >= 208.0 - 0.5
-                           and toasts["x1"] <= W - 6.0 + 0.5
-                           and toasts["y0"] >= 66.0 - 0.5 and toasts["y1"] <= H - 6.0 + 0.5,
-                           {"toasts": toasts, "scroll": scroll})
-                self.check(prefix + ".toasts_do_not_overlay_workspace",
-                           bool(toasts) and bool(scroll) and scroll.get("height", 0) > 0
-                           and toasts["y1"] <= scroll["top"] + 0.5,
-                           {"toasts": toasts, "scroll": scroll})
+                self.check(prefix + ".three_toasts_visible",
+                           len(st["notifications"]["toasts"]) == 3
+                           and st["notifications"]["unread"] == 3, st["notifications"])
+                self.check(prefix + ".top_right_floating_geometry",
+                           floating_ok(toasts, W),
+                           {"toasts": toasts, "expected": {"x0": W - 358, "x1": W - 18, "w": 340, "y0": 74}})
+                self.check(prefix + ".floating_toasts_do_not_reserve_layout_space",
+                           bool(scroll) and abs(scroll.get("top", 0) - 66.0) <= 0.5
+                           and abs(scroll.get("height", 0) - (H - 66.0)) <= 0.5
+                           and bool(toasts) and toasts["y1"] > scroll["top"],
+                           {"scroll": scroll, "toasts": toasts, "window_height": H})
+                bell = controls.get("notifications-bell")
+                badge = controls.get("notifications-bell-badge")
+                self.check(prefix + ".floating_toasts_below_header_keep_bell_and_badge",
+                           bool(bell) and bool(badge)
+                           and 25.0 <= bell["w"] <= 27.0 and 25.0 <= bell["h"] <= 27.0
+                           and bell["y1"] <= 66.0
+                           and bool(toasts) and toasts["y0"] >= 66.5,
+                           {"bell": bell, "badge": badge, "toasts": toasts})
+                dismiss_bounds = [controls.get("toast-dismiss-%d" % i)
+                                  for i in st["notifications"]["toasts"]]
+                self.check(prefix + ".toasts_stack_vertically_inside_floating_stack",
+                           len(dismiss_bounds) == 3
+                           and all(bool(b) and bool(toasts)
+                                   and b["x0"] >= toasts["x0"] - 0.5
+                                   and b["x1"] <= toasts["x1"] + 0.5
+                                   for b in dismiss_bounds)
+                           and all(dismiss_bounds[i]["y1"] < dismiss_bounds[i + 1]["y0"]
+                                   for i in range(len(dismiss_bounds) - 1)),
+                           {"dismiss": dismiss_bounds, "toasts": toasts})
+                # Scrolling the workspace must not move the floating stack.
+                before_scroll = controls.get("notification-toasts")
+                d.scroll(300, (scroll["top"] + scroll["bottom"]) / 2.0, 220)
+                after_scroll = (d.layout().get("control_bounds") or {}).get("notification-toasts")
+                self.check(prefix + ".toasts_stay_floating_while_workspace_scrolls",
+                           bool(before_scroll) and bool(after_scroll)
+                           and abs(before_scroll["x0"] - after_scroll["x0"]) <= 0.5
+                           and abs(before_scroll["y0"] - after_scroll["y0"]) <= 0.5,
+                           {"before": before_scroll, "after": after_scroll})
+                d.scroll(300, (scroll["top"] + scroll["bottom"]) / 2.0, -220)
+                if W == 720:
+                    shot = self.out / "screenshots" / "f02-floating-toasts-720x800.png"
+                    shot.parent.mkdir(parents=True, exist_ok=True)
+                    d.shot(str(shot))
+                    self.artifacts.setdefault("f02_screenshots", []).append(shot.name)
+
+                # Bell opens the existing message center; marking all read
+                # clears the badge but keeps toasts and history.
+                result, _ = self.click_header_control(
+                    d, "notifications-bell", W, H, prefix + ".open_message_center")
+                st = d.state()
+                self.check(prefix + ".message_center_opens_over_toasts",
+                           result is not None
+                           and (st.get("theme") or {}).get("notifications_open") is True
+                           and st["notifications"]["toasts"] == [3, 2, 1]
+                           and len(st["notifications"]["items"]) == 3,
+                           {"theme": st.get("theme"), "toasts": st["notifications"]["toasts"]})
+                self.click_recorded(d, "notifications-mark-all-read", prefix + ".mark_all_read")
+                st = d.state()
+                controls_after_read = d.layout().get("control_bounds") or {}
+                self.check(prefix + ".mark_all_read_clears_badge_keeps_toasts_and_history",
+                           st["notifications"]["unread"] == 0
+                           and controls_after_read.get("notifications-bell-badge") is None
+                           and st["notifications"]["toasts"] == [3, 2, 1]
+                           and len(st["notifications"]["items"]) == 3,
+                           {"notifications": st["notifications"],
+                            "badge": controls_after_read.get("notifications-bell-badge")})
+                self.click_recorded(d, "notifications-close", prefix + ".close_message_center")
+                st = d.state()
+                self.check(prefix + ".message_center_closes",
+                           (st.get("theme") or {}).get("notifications_open") is False,
+                           {"theme": st.get("theme")})
+                self.click_recorded(d, "toast-dismiss-3", prefix + ".dismiss_newest_toast")
+                st = d.state()
+                controls_dismissed = d.layout().get("control_bounds") or {}
+                self.check(prefix + ".toast_dismiss_keeps_history_and_remaining_toasts",
+                           st["notifications"]["toasts"] == [2, 1]
+                           and len(st["notifications"]["items"]) == 3
+                           and st["notifications"]["unread"] == 0
+                           and controls_dismissed.get("toast-dismiss-3") is None
+                           and ("toast-dismiss-2" in controls_dismissed),
+                           {"notifications": st["notifications"],
+                            "dismiss3": controls_dismissed.get("toast-dismiss-3")})
+                self.click_header_control(
+                    d, "notifications-bell", W, H, prefix + ".reopen_message_center")
+                st = d.state()
+                self.check(prefix + ".dismissed_toast_remains_in_message_center_history",
+                           (st.get("theme") or {}).get("notifications_open") is True
+                           and len(st["notifications"]["items"]) == 3,
+                           {"theme": st.get("theme"), "items": len(st["notifications"]["items"])})
+                self.click_recorded(d, "notifications-filter-error", prefix + ".filter_error")
+                st = d.state()
+                self.check(prefix + ".message_center_filter_works",
+                           (st.get("theme") or {}).get("notification_filter") == "error",
+                           {"filter": (st.get("theme") or {}).get("notification_filter")})
+                self.click_recorded(d, "notifications-close", prefix + ".close_after_filter")
+
+                # Tunnel content stays within the viewport while toasts float
+                # above the workspace without shifting its scroll origin.
+                d.nav("tunnel")
+                layout = d.layout()
+                scroll = layout.get("scroll") or {}
+                self.check(prefix + ".tunnel_scroll_origin_unchanged_by_toasts",
+                           bool(scroll) and abs(scroll.get("top", 0) - 66.0) <= 0.5,
+                           {"scroll": scroll})
                 for ctrl in ("frp-token-panel", "frp-error-banner",
                              "frp-metric-online-clients", "frp-metric-registered-proxies",
                              "frp-metric-offline-proxies"):
@@ -4166,7 +4275,6 @@ class Runner:
                         layout = d.layout()
                         controls = layout.get("control_bounds") or {}
                         scroll = layout.get("scroll") or {}
-                        toasts = controls.get("notification-toasts")
                         b = controls.get(ctrl)
                         if not b or not scroll or scroll.get("height", 0) <= 0:
                             break
@@ -4186,45 +4294,969 @@ class Runner:
                     layout = d.layout()
                     controls = layout.get("control_bounds") or {}
                     scroll = layout.get("scroll") or {}
-                    toasts = controls.get("notification-toasts")
                     b = controls.get(ctrl)
                     visible = bool(b and scroll and b["w"] > 0 and b["h"] > 0
                                    and b["x0"] >= 208.0 - 0.5 and b["x1"] <= W - 6.0 + 0.5
                                    and b["y0"] >= scroll["top"] - 0.5
                                    and b["y1"] <= scroll["bottom"] + 0.5)
-                    self.check(prefix + ".readable." + ctrl, visible and not overlaps(toasts or {}, b or {}),
-                               {"bounds": b, "toasts": toasts, "scroll": scroll})
+                    self.check(prefix + ".tunnel_readable." + ctrl, visible,
+                               {"bounds": b, "scroll": scroll})
+                controls_tunnel = d.layout().get("control_bounds") or {}
+                self.check(prefix + ".tunnel_toasts_still_floating",
+                           floating_ok(controls_tunnel.get("notification-toasts"), W),
+                           {"toasts": controls_tunnel.get("notification-toasts")})
                 if W == 720:
-                    shot = self.out / "screenshots" / "f02-narrow-tunnel.png"
+                    shot = self.out / "screenshots" / "f02-narrow-tunnel-floating.png"
                     shot.parent.mkdir(parents=True, exist_ok=True)
                     d.shot(str(shot))
                     self.artifacts.setdefault("f02_screenshots", []).append(shot.name)
             finally:
                 d.quit()
 
-        # History page: the avg-duration tile must stay visible below toasts.
+        # History page: floating toasts do not push the avg-duration metric or
+        # reserve space above the fixed-viewport workspace.
         tag = "f02-history-720x800"
         d, _ = self.start_fixture(fx_path, "history", tag, width=720, height=800)
         try:
             d.theme("light")
             st = d.state()
-            self.check("f02.history.720x800.three_toasts_visible",
-                       len(st["notifications"]["toasts"]) == 3, st["notifications"])
             layout = d.layout()
             controls = layout.get("control_bounds") or {}
+            scroll = layout.get("scroll") or {}
             toasts = controls.get("notification-toasts")
             avg = controls.get("history-stat-avg")
-            self.check("f02.history.720x800.avg_metric_readable",
+            self.check("f02.history.720x800.floating_toasts_visible",
+                       len(st["notifications"]["toasts"]) == 3
+                       and floating_ok(toasts, 720)
+                       and "audit-list" in controls,
+                       {"toasts": toasts, "scroll": scroll,
+                        "controls": sorted(controls.keys()),
+                        "notifications": st["notifications"]})
+            self.check("f02.history.720x800.avg_metric_visible",
                        bool(avg) and avg["w"] > 0 and avg["h"] > 0
                        and avg["x0"] >= 208.0 - 0.5 and avg["x1"] <= 720.0 - 6.0 + 0.5
-                       and avg["y0"] >= 66.0 - 0.5 and avg["y1"] <= 800.0 - 6.0 + 0.5
-                       and not overlaps(toasts or {}, avg or {}),
-                       {"avg": avg, "toasts": toasts})
-            self.check("f02.history.720x800.toasts_above_metric",
-                       bool(toasts) and bool(avg) and toasts["y1"] <= avg["y0"] + 0.5,
-                       {"avg": avg, "toasts": toasts})
+                       and avg["y0"] >= 66.0 - 0.5 and avg["y1"] <= 800.0 - 6.0 + 0.5,
+                       {"avg": avg})
         finally:
             d.quit()
+
+    def run_auto_refresh_and_screenshot(self, fixture):
+        """Tunnel/History entry + timer auto refresh, removed manual refresh
+        buttons, polling stop on leaving, failure page hints, and screenshot
+        history preview (available + missing originals, refresh retention)."""
+        base = json.loads(Path(fixture).read_text(encoding="utf-8"))
+        fx = json.loads(json.dumps(base))
+        cfg = {
+            "listen_host": "127.0.0.1",
+            "listen_port": 7000,
+            "proxy_bind_host": "127.0.0.1",
+            "token_configured": True,
+            "tls_force": True,
+            "allowed_ports": "6000-6100",
+            "http_port": 0,
+            "https_port": 0,
+            "external_addresses": [
+                {"id": "addr_1", "label": "公网入口", "host": "frp.example.com",
+                 "port": 7000, "enabled": True},
+            ],
+        }
+
+        def frp_state(proxies=0, clients=0, online=0):
+            proxy_rows = [{
+                "name": "web-%d" % (i + 1), "type": "tcp",
+                "entry": "frp.example.com:%d" % (6000 + i),
+                "entry_available": True, "client_id": "c1", "client_key": "c1",
+                "client_online": True, "client_known": True, "state": "online",
+                "registered": True, "today_traffic_in": 10 + i,
+                "today_traffic_out": 20 + i,
+            } for i in range(proxies)]
+            client_rows = [{
+                "key": "c%d" % (i + 1), "name": "office-pc-%d" % (i + 1),
+                "client_id": "c%d" % (i + 1), "online": True,
+                "registered": 1, "total": 1,
+            } for i in range(clients)]
+            return {"state": {
+                "status": "running",
+                "running": True,
+                "dirty": False,
+                "applied": cfg,
+                "draft": cfg,
+                "token_configured": True,
+                "token_masked": "egofrp_••••••••",
+                "version": "0.72.1",
+                "started_at": "2026-12-18T14:20:00Z",
+                "last_error": "",
+                "proxies": proxy_rows,
+                "clients": client_rows,
+                "metrics": {
+                    "online_clients": online,
+                    "registered_proxies": proxies,
+                    "offline_proxies": 0,
+                },
+                "events": [],
+            }}
+
+        frp_fixture = json.loads(json.dumps(frp_state()["state"]))
+        frp_fixture["active_tab"] = "services"
+        fx["frp"] = frp_fixture
+        snapshot_row = next(r for r in fx["audit_page"]["items"]
+                            if r["id"] == "req_snapshot_01")
+        missing_row = json.loads(json.dumps(snapshot_row))
+        missing_row.update({
+            "id": "req_screenshot_missing_01",
+            "mcp_request_id": "req_screenshot_missing_01",
+            "tool": "screenshot",
+            "screenshot_id": "shot_missing_01",
+            "ts": 1797604320000,
+            "result_summary": "{\"screenshot_id\":\"shot_missing_01\"}",
+        })
+        fx["audit_page"]["items"].insert(3, missing_row)
+        fx["audit_page"]["total"] = len(fx["audit_page"]["items"])
+        fx_path = self.work / "auto-refresh-screenshot.json"
+        fx_path.write_text(json.dumps(fx, ensure_ascii=False), encoding="utf-8")
+        all_items = fx["audit_page"]["items"]
+        stats = fx["audit_stats"]
+        sessions_doc = fx["sessions"]
+        approvals_doc = fx["approvals"]
+
+        def controls(d):
+            return d.layout().get("control_bounds") or {}
+
+        def make_stats(total):
+            value = json.loads(json.dumps(stats))
+            value["total"] = total
+            return value
+
+        def respond_batch(d, requests, values):
+            for req in requests:
+                d.respond(req["seq"], values[req["kind"]])
+
+        # ---- Tunnel entry/poll/dedupe/failure hint + stop on leave ----
+        prefix = "auto_refresh.tunnel"
+        d, _ = self.start_fixture(fx_path, "overview", "auto-refresh-tunnel",
+                                  width=1280, height=800)
+        try:
+            d.theme("light")
+            s0 = d.state()
+            seq0 = s0["model_meta"]["next_request_seq"]
+            d.nav("tunnel")
+            s = d.state()
+            enter = self.requests_after(s, seq0)
+            self.check(prefix + ".enter_issues_one_background_frp_get",
+                       len(enter) == 1
+                       and s["auto_refresh"]["pending"] == ["frp_get"],
+                       {"requests": enter, "pending": s["auto_refresh"]["pending"]})
+            self.assert_request(prefix + ".enter_request", enter[0] if enter else None,
+                                "frp.get", "FrpGet", {}, origin="Background")
+            cb = controls(d)
+            self.check(prefix + ".header_manual_refresh_and_config_removed",
+                       cb.get("frp-refresh") is None
+                       and cb.get("frp-header-config") is None
+                       and "frp-tab-config" in cb,
+                       {"refresh": cb.get("frp-refresh"),
+                        "header_config": cb.get("frp-header-config"),
+                        "in_page_config_tab": cb.get("frp-tab-config")})
+            result, _ = self.click_control(d, "frp-tab-config", 1280, 800,
+                                           prefix + ".open_config_tab")
+            s = d.state()
+            self.check(prefix + ".in_page_config_tab_opens",
+                       result is not None and s["frp"]["active_tab"] == "config",
+                       {"result": result, "tab": s["frp"]["active_tab"]})
+            d.cmd("focus frp-http-port")
+            d.type_text("8080")
+            s = d.state()
+            self.check(prefix + ".draft_edit_recorded",
+                       s["frp"]["form"]["http_port"] == "8080"
+                       and s["frp"]["form_dirty"] is True
+                       and (s.get("theme") or {}).get("focused_field") == "frp-http-port",
+                       {"form": s["frp"]["form"],
+                        "form_dirty": s["frp"]["form_dirty"],
+                        "focused": (s.get("theme") or {}).get("focused_field")})
+            before = d.state()
+            if enter:
+                d.respond(enter[0]["seq"], frp_state(proxies=1, clients=1, online=1))
+            s = d.state()
+            self.check(prefix + ".entry_success_silent_and_updates_services_clients",
+                       s["frp"]["running"] is True
+                       and s["frp"]["proxies_count"] == 1
+                       and s["frp"]["clients_count"] == 1
+                       and s["frp"]["metrics"].get("online_clients") == 1
+                       and s["auto_refresh"]["pending"] == []
+                       and s["notifications"] == before["notifications"]
+                       and s["last_action"] == before["last_action"]
+                       and s["model_meta"]["last_feedback_seq"]
+                       == before["model_meta"]["last_feedback_seq"]
+                       and s["frp"].get("error") is None,
+                       {"frp": s["frp"], "pending": s["auto_refresh"]["pending"],
+                        "notifications_changed": s["notifications"] != before["notifications"],
+                        "last_action": s["last_action"],
+                        "last_error": s["last_error"]})
+            self.check(prefix + ".entry_refresh_preserves_draft_tab_and_focus",
+                       s["frp"]["form"]["http_port"] == "8080"
+                       and s["frp"]["form_dirty"] is True
+                       and s["frp"]["active_tab"] == "config"
+                       and (s.get("theme") or {}).get("focused_field") == "frp-http-port",
+                       {"form": s["frp"]["form"], "tab": s["frp"]["active_tab"],
+                        "focused": (s.get("theme") or {}).get("focused_field")})
+            for i in range(3):
+                poll = d.poll()
+                self.check("%s.quiet_poll_%d" % (prefix, i + 1),
+                           poll["requests"] == [] and poll["planned"] == [], poll)
+            poll = d.poll()
+            poll_reqs = poll["requests"]
+            self.check(prefix + ".fourth_poll_issues_background_frp_get",
+                       poll["planned"] == ["FrpGet"]
+                       and len(poll_reqs) == 1
+                       and d.state()["auto_refresh"]["pending"] == ["frp_get"],
+                       {"poll": poll, "pending": d.state()["auto_refresh"]["pending"]})
+            self.assert_request(prefix + ".poll_request",
+                                poll_reqs[0] if poll_reqs else None,
+                                "frp.get", "FrpGet", {}, origin="Background")
+            s = d.state()
+            seq_before_event = s["model_meta"]["next_request_seq"]
+            d.push_event_refresh("frp.updated", 10, {"status": "running"})
+            s = d.state()
+            dup_reqs = self.requests_after(s, seq_before_event)
+            self.check(prefix + ".event_refresh_dedupes_pending_poll",
+                       dup_reqs == []
+                       and s["auto_refresh"]["pending"] == ["frp_get"],
+                       {"requests": dup_reqs, "pending": s["auto_refresh"]["pending"]})
+            before_resp = d.state()
+            if poll_reqs:
+                d.respond(poll_reqs[0]["seq"], frp_state(proxies=2, clients=2, online=3))
+            s = d.state()
+            self.check(prefix + ".poll_success_updates_silently",
+                       s["frp"]["proxies_count"] == 2
+                       and s["frp"]["clients_count"] == 2
+                       and s["frp"]["metrics"].get("online_clients") == 3
+                       and s["auto_refresh"]["pending"] == []
+                       and s["auto_refresh"]["tunnel_hint"] is None
+                       and s["notifications"] == before_resp["notifications"]
+                       and s["last_action"] == before_resp["last_action"]
+                       and s["model_meta"]["last_feedback_seq"]
+                       == before_resp["model_meta"]["last_feedback_seq"]
+                       and s["frp"].get("error") is None,
+                       {"frp": s["frp"], "pending": s["auto_refresh"]["pending"],
+                        "hint": s["auto_refresh"]["tunnel_hint"]})
+            self.check(prefix + ".poll_refresh_preserves_draft_tab_and_focus",
+                       s["frp"]["form"]["http_port"] == "8080"
+                       and s["frp"]["form_dirty"] is True
+                       and s["frp"]["active_tab"] == "config"
+                       and (s.get("theme") or {}).get("focused_field") == "frp-http-port",
+                       {"form": s["frp"]["form"], "tab": s["frp"]["active_tab"],
+                        "focused": (s.get("theme") or {}).get("focused_field")})
+
+            # Two consecutive background failures surface a page hint only.
+            for attempt, event_seq in ((1, 11), (2, 12)):
+                before_event = d.state()
+                seq_ev = before_event["model_meta"]["next_request_seq"]
+                d.push_event_refresh("frp.updated", event_seq, {"status": "error"})
+                mid = d.state()
+                fail_reqs = self.requests_after(mid, seq_ev)
+                self.check("%s.failure_event_%d_issues_frp_get" % (prefix, attempt),
+                           len(fail_reqs) == 1
+                           and fail_reqs[0]["kind"] == "FrpGet"
+                           and fail_reqs[0]["origin"] == "Background"
+                           and mid["auto_refresh"]["pending"] == ["frp_get"],
+                           {"requests": fail_reqs,
+                            "pending": mid["auto_refresh"]["pending"]})
+                if fail_reqs:
+                    d.respond(fail_reqs[0]["seq"],
+                              error={"code": "sidecar_unavailable",
+                                     "message": "frp ipc timeout"})
+                after = d.state()
+                failures = (after["auto_refresh"].get("failures") or {}).get("tunnel") or {}
+                if attempt == 1:
+                    self.check(prefix + ".first_failure_no_hint",
+                               failures.get("consecutive_failures") == 1
+                               and after["auto_refresh"]["tunnel_hint"] is None
+                               and "frp-auto-refresh-hint" not in controls(d)
+                               and after["frp"].get("error") is None
+                               and after["notifications"] == before_event["notifications"]
+                               and after["last_action"] == before_event["last_action"],
+                               {"failures": after["auto_refresh"].get("failures"),
+                                "hint": after["auto_refresh"]["tunnel_hint"],
+                                "frp_error": after["frp"].get("error"),
+                                "notifications_changed":
+                                    after["notifications"] != before_event["notifications"]})
+                else:
+                    hint = after["auto_refresh"]["tunnel_hint"] or ""
+                    self.check(prefix + ".second_failure_shows_page_hint_without_toast",
+                               failures.get("consecutive_failures") == 2
+                               and "内网穿透自动状态刷新连续失败 2 次" in hint
+                               and "frp ipc timeout" in hint
+                               and "frp-auto-refresh-hint" in controls(d)
+                               and after["frp"].get("error") is None
+                               and after["notifications"] == before_event["notifications"]
+                               and after["last_action"] == before_event["last_action"]
+                               and after["model_meta"]["last_feedback_seq"]
+                               == before_event["model_meta"]["last_feedback_seq"],
+                               {"failures": after["auto_refresh"].get("failures"),
+                                "hint": hint,
+                                "controls": list(controls(d).keys()),
+                                "frp_error": after["frp"].get("error"),
+                                "notifications_changed":
+                                    after["notifications"] != before_event["notifications"]})
+            before_success = d.state()
+            seq_ev = before_success["model_meta"]["next_request_seq"]
+            d.push_event_refresh("frp.updated", 13, {"status": "running"})
+            mid = d.state()
+            ok_reqs = self.requests_after(mid, seq_ev)
+            if ok_reqs:
+                d.respond(ok_reqs[0]["seq"], frp_state(proxies=3, clients=3, online=5))
+            s = d.state()
+            self.check(prefix + ".success_clears_hint_and_keeps_draft",
+                       s["auto_refresh"]["tunnel_hint"] is None
+                       and "frp-auto-refresh-hint" not in controls(d)
+                       and "tunnel" not in (s["auto_refresh"].get("failures") or {})
+                       and s["frp"]["proxies_count"] == 3
+                       and s["frp"]["clients_count"] == 3
+                       and s["frp"]["metrics"].get("online_clients") == 5
+                       and s["frp"]["form"]["http_port"] == "8080"
+                       and s["notifications"] == before_success["notifications"]
+                       and s["last_action"] == before_success["last_action"],
+                       {"hint": s["auto_refresh"]["tunnel_hint"],
+                        "failures": s["auto_refresh"].get("failures"),
+                        "frp": s["frp"]})
+            seq_leave = d.state()["model_meta"]["next_request_seq"]
+            d.nav("keys")
+            s = d.state()
+            self.check(prefix + ".leaving_page_stops_polling",
+                       s["workspace"] == "Keys"
+                       and self.requests_after(s, seq_leave) == []
+                       and s["auto_refresh"]["pending"] == []
+                       and s["auto_refresh"]["tunnel_hint"] is None,
+                       {"workspace": s["workspace"],
+                        "requests": self.requests_after(s, seq_leave),
+                        "pending": s["auto_refresh"]["pending"]})
+            for i in range(4):
+                poll = d.poll()
+                self.check("%s.keys_poll_%d_no_tunnel_refresh" % (prefix, i + 1),
+                           poll["requests"] == [] and poll["planned"] == [], poll)
+        finally:
+            d.quit()
+
+        # ---- History entry/poll/dedupe/failure hint + state retention ----
+        prefix = "auto_refresh.history"
+        d, _ = self.start_fixture(fx_path, "overview", "auto-refresh-history",
+                                  width=1280, height=800)
+        try:
+            d.theme("light")
+            s0 = d.state()
+            seq0 = s0["model_meta"]["next_request_seq"]
+            d.nav("history")
+            s = d.state()
+            enter = self.requests_after(s, seq0)
+            kinds = [r.get("kind") for r in enter]
+            self.check(prefix + ".enter_issues_four_background_requests",
+                       kinds == ["AuditRefresh", "AuditStats", "SessionsList",
+                                 "ApprovalsList"]
+                       and all(r.get("origin") == "Background" for r in enter)
+                       and s["auto_refresh"]["pending"] == [
+                           "approvals_list", "audit_refresh", "audit_stats",
+                           "sessions_list"],
+                       {"kinds": kinds, "requests": enter,
+                        "pending": s["auto_refresh"]["pending"]})
+            self.assert_request(prefix + ".enter_audit_refresh", enter[0] if enter else None,
+                                "audit.query", "AuditRefresh", {"limit": 500},
+                                origin="Background")
+            self.assert_request(prefix + ".enter_audit_stats",
+                                enter[1] if len(enter) > 1 else None,
+                                "audit.stats", "AuditStats", {}, origin="Background")
+            self.assert_request(prefix + ".enter_sessions_list",
+                                enter[2] if len(enter) > 2 else None,
+                                "sessions.list", "SessionsList", {},
+                                origin="Background")
+            self.assert_request(prefix + ".enter_approvals_list",
+                                enter[3] if len(enter) > 3 else None,
+                                "approvals.list", "ApprovalsList", {},
+                                origin="Background")
+            cb = controls(d)
+            self.check(prefix + ".header_and_record_refresh_buttons_removed",
+                       all(cb.get(k) is None for k in
+                           ("sessions-refresh", "audit-refresh",
+                            "audit-stats-refresh"))
+                       and "audit-query" in cb,
+                       {"sessions_refresh": cb.get("sessions-refresh"),
+                        "audit_refresh": cb.get("audit-refresh"),
+                        "audit_stats_refresh": cb.get("audit-stats-refresh"),
+                        "audit_query": cb.get("audit-query")})
+            before = d.state()
+            respond_batch(d, enter, {
+                "AuditRefresh": {"items": all_items, "total": len(all_items)},
+                "AuditStats": stats,
+                "SessionsList": sessions_doc,
+                "ApprovalsList": approvals_doc,
+            })
+            s = d.state()
+            self.check(prefix + ".enter_responses_apply_silently",
+                       s["auto_refresh"]["pending"] == []
+                       and len(s["audit"]["page"]["items"]) == len(all_items)
+                       and s["audit"]["page"]["total"] == len(all_items)
+                       and s["audit"]["stats"]["total"] == stats["total"]
+                       and s["notifications"] == before["notifications"]
+                       and s["last_action"] == before["last_action"]
+                       and s["model_meta"]["last_feedback_seq"]
+                       == before["model_meta"]["last_feedback_seq"]
+                       and s["audit"].get("error") is None,
+                       {"pending": s["auto_refresh"]["pending"],
+                        "items": len(s["audit"]["page"]["items"]),
+                        "stats": s["audit"]["stats"],
+                        "notifications_changed":
+                            s["notifications"] != before["notifications"]})
+
+            # Change session selection through the detail page and return,
+            # then expand a record and apply a non-empty filter.
+            sid2 = "sess_a1b2c3d4e5f60718"
+            session2 = next(x for x in sessions_doc["sessions"] if x["id"] == sid2)
+            seq_open = d.state()["model_meta"]["next_request_seq"]
+            result, _ = self.click_control(d, "session-select-" + sid2, 1280, 800,
+                                           prefix + ".select_second_session")
+            s = d.state()
+            open_reqs = self.requests_after(s, seq_open)
+            self.check(prefix + ".session_selection_changes",
+                       result is not None
+                       and s["sessions"].get("detail_open") is True
+                       and s["sessions"].get("selected_session_id") == sid2
+                       and len(open_reqs) == 2,
+                       {"result": result, "sessions": s["sessions"],
+                        "requests": open_reqs})
+            if len(open_reqs) == 2:
+                self.assert_request(prefix + ".open_session_detail_request",
+                                    open_reqs[0], "sessions.get", "SessionDetail",
+                                    {"id": sid2})
+                self.assert_request(prefix + ".open_session_audit_request",
+                                    open_reqs[1], "audit.session", "SessionAudit",
+                                    {"session_id": sid2, "limit": 50},
+                                    origin="Background")
+                d.respond(open_reqs[0]["seq"], {"session": session2})
+                d.respond(open_reqs[1]["seq"], {"items": all_items,
+                                                "total": len(all_items)})
+            result, _ = self.click_control(d, "session-back", 1280, 800,
+                                           prefix + ".back_to_history_list")
+            s = d.state()
+            self.check(prefix + ".session_selection_survives_back",
+                       result is not None
+                       and s["sessions"].get("detail_open") is False
+                       and s["sessions"].get("selected_session_id") == sid2,
+                       {"sessions": s["sessions"]})
+            self.scroll_into_list_view(d, "audit-row-card-req_resume_01")
+            result, _ = self.click_control(d, "audit-row-card-req_resume_01",
+                                           1280, 800,
+                                           prefix + ".select_expand_row")
+            s = d.state()
+            self.scroll_into_list_view(
+                d, "audit-detail-toggle-req_resume_01-params")
+            result2, _ = self.click_control(
+                d, "audit-detail-toggle-req_resume_01-params", 1280, 800,
+                prefix + ".expand_long_detail")
+            s = d.state()
+            self.check(prefix + ".row_expanded_before_refresh",
+                       result is not None and result2 is not None
+                       and s["audit"].get("selected_id") == "req_resume_01"
+                       and "req_resume_01:params" in
+                       ((s.get("theme") or {}).get("audit_detail_expanded") or []),
+                       {"selected": s["audit"].get("selected_id"),
+                        "expanded": (s.get("theme") or {}).get(
+                            "audit_detail_expanded")})
+            seq_clear = s["model_meta"]["next_request_seq"]
+            result, _ = self.click_control(d, "audit-clear", 1280, 800,
+                                           prefix + ".clear_filters")
+            s = d.state()
+            clear_reqs = self.requests_after(s, seq_clear)
+            self.check(prefix + ".clear_issues_query_and_stats",
+                       result is not None
+                       and [r.get("kind") for r in clear_reqs]
+                       == ["AuditQuery", "AuditStats"]
+                       and clear_reqs[0].get("params") == {"limit": 500}
+                       and clear_reqs[1].get("origin") == "Background",
+                       {"requests": clear_reqs})
+            if len(clear_reqs) == 2:
+                d.respond(clear_reqs[0]["seq"],
+                          {"items": all_items, "total": len(all_items)})
+                d.respond(clear_reqs[1]["seq"], stats)
+            s = d.state()
+            self.check(prefix + ".clear_preserves_selection_and_expanded",
+                       s["audit"].get("selected_id") == "req_resume_01"
+                       and "req_resume_01:params" in
+                       ((s.get("theme") or {}).get("audit_detail_expanded") or []),
+                       {"selected": s["audit"].get("selected_id"),
+                        "expanded": (s.get("theme") or {}).get(
+                            "audit_detail_expanded")})
+            d.cmd("focus audit-tool")
+            d.type_text("resume_request")
+            s = d.state()
+            self.check(prefix + ".filter_draft_typed",
+                       s["audit"]["filter_form"]["tool"] == "resume_request"
+                       and s["audit"]["filter"]["tool"] == "",
+                       {"form": s["audit"]["filter_form"],
+                        "filter": s["audit"]["filter"]})
+            seq_query = s["model_meta"]["next_request_seq"]
+            result, _ = self.click_control(d, "audit-query", 1280, 800,
+                                           prefix + ".apply_filter_query")
+            s = d.state()
+            filter_reqs = self.requests_after(s, seq_query)
+            self.check(prefix + ".filter_query_requests",
+                       result is not None
+                       and [r.get("kind") for r in filter_reqs]
+                       == ["AuditQuery", "AuditStats"]
+                       and filter_reqs[0].get("params")
+                       == {"limit": 500, "tool": "resume_request"}
+                       and filter_reqs[1].get("params")
+                       == {"tool": "resume_request"},
+                       {"requests": filter_reqs})
+            filtered_items = [r for r in all_items
+                              if r.get("tool") == "resume_request"]
+            stats_129 = make_stats(129)
+            if len(filter_reqs) == 2:
+                d.respond(filter_reqs[0]["seq"],
+                          {"items": filtered_items,
+                           "total": len(filtered_items)})
+                d.respond(filter_reqs[1]["seq"], stats_129)
+            s = d.state()
+            self.check(prefix + ".applied_filter_and_stats_updated",
+                       s["audit"]["filter"]["tool"] == "resume_request"
+                       and s["audit"]["filter"]["key_id"] == ""
+                       and s["audit"]["page"]["total"] == len(filtered_items)
+                       and s["audit"]["stats"]["total"] == 129
+                       and s["audit"].get("selected_id") == "req_resume_01"
+                       and "req_resume_01:params" in
+                       ((s.get("theme") or {}).get("audit_detail_expanded") or []),
+                       {"filter": s["audit"]["filter"], "page": s["audit"]["page"],
+                        "stats": s["audit"]["stats"],
+                        "selected": s["audit"].get("selected_id"),
+                        "expanded": (s.get("theme") or {}).get(
+                            "audit_detail_expanded")})
+            d.cmd("focus audit-key-id")
+            d.type_text("draft-key-7f")
+            s = d.state()
+            self.check(prefix + ".unsubmitted_draft_recorded",
+                       s["audit"]["filter_form"]["key_id"] == "draft-key-7f"
+                       and s["audit"]["filter"]["key_id"] == "",
+                       {"form": s["audit"]["filter_form"],
+                        "filter": s["audit"]["filter"]})
+            base_notif = s["notifications"]
+            base_action = s["last_action"]
+            base_feedback = s["model_meta"]["last_feedback_seq"]
+            base_error = s["audit"].get("error")
+            for i in range(3):
+                poll = d.poll()
+                self.check("%s.quiet_poll_%d" % (prefix, i + 1),
+                           poll["requests"] == [] and poll["planned"] == [], poll)
+            poll = d.poll()
+            poll_reqs = poll["requests"]
+            self.check(prefix + ".fourth_poll_issues_full_batch_with_applied_filter",
+                       poll["planned"] == ["AuditRefresh", "AuditStats",
+                                           "SessionsList", "ApprovalsList"]
+                       and [r.get("kind") for r in poll_reqs]
+                       == ["AuditRefresh", "AuditStats", "SessionsList",
+                           "ApprovalsList"]
+                       and all(r.get("origin") == "Background" for r in poll_reqs)
+                       and d.state()["auto_refresh"]["pending"] == [
+                           "approvals_list", "audit_refresh", "audit_stats",
+                           "sessions_list"],
+                       {"poll": poll,
+                        "pending": d.state()["auto_refresh"]["pending"]})
+            self.assert_request(prefix + ".poll_audit_refresh",
+                                poll_reqs[0] if poll_reqs else None,
+                                "audit.query", "AuditRefresh",
+                                {"limit": 500, "tool": "resume_request"},
+                                origin="Background")
+            self.assert_request(prefix + ".poll_audit_stats",
+                                poll_reqs[1] if len(poll_reqs) > 1 else None,
+                                "audit.stats", "AuditStats",
+                                {"tool": "resume_request"},
+                                origin="Background")
+            self.assert_request(prefix + ".poll_sessions_list",
+                                poll_reqs[2] if len(poll_reqs) > 2 else None,
+                                "sessions.list", "SessionsList", {},
+                                origin="Background")
+            self.assert_request(prefix + ".poll_approvals_list",
+                                poll_reqs[3] if len(poll_reqs) > 3 else None,
+                                "approvals.list", "ApprovalsList", {},
+                                origin="Background")
+            s = d.state()
+            seq_before_event = s["model_meta"]["next_request_seq"]
+            d.push_event_refresh("audit.updated", 20, {
+                "id": "req_event_dedupe", "tool": "navigate",
+                "mcp_method": "tools/call", "result_status": "success",
+            })
+            s = d.state()
+            dup_reqs = self.requests_after(s, seq_before_event)
+            dup_kinds = [r.get("kind") for r in dup_reqs]
+            self.check(prefix + ".event_refresh_dedupes_pending_batch",
+                       not any(k in dup_kinds for k in
+                               ("AuditRefresh", "AuditStats", "SessionsList",
+                                "ApprovalsList"))
+                       and any(k.startswith("Overview") for k in dup_kinds)
+                       and s["auto_refresh"]["pending"] == [
+                           "approvals_list", "audit_refresh", "audit_stats",
+                           "sessions_list"],
+                       {"requests": dup_reqs,
+                        "pending": s["auto_refresh"]["pending"]})
+            before_resp = d.state()
+            new_row = json.loads(json.dumps(
+                next(r for r in all_items if r["id"] == "req_resume_01")))
+            new_row.update({"id": "req_resume_auto",
+                            "mcp_request_id": "req_resume_auto",
+                            "ts": 1797604340000})
+            updated_rows = [new_row] + filtered_items
+            stats_130 = make_stats(130)
+            sessions_update = json.loads(json.dumps(sessions_doc))
+            for sess in sessions_update["sessions"]:
+                if sess["id"] == sid2:
+                    sess["title"] = "自动刷新后的会话"
+            approvals_update = json.loads(json.dumps(approvals_doc))
+            extra_approval = json.loads(json.dumps(approvals_update["approvals"][0]))
+            extra_approval.update({"id": "appr_auto_refresh",
+                                   "status": "approved",
+                                   "decided_at": "2026-12-18T14:33:00Z"})
+            approvals_update["approvals"].append(extra_approval)
+            respond_batch(d, poll_reqs, {
+                "AuditRefresh": {"items": updated_rows,
+                                 "total": len(updated_rows)},
+                "AuditStats": stats_130,
+                "SessionsList": sessions_update,
+                "ApprovalsList": approvals_update,
+            })
+            s = d.state()
+            approval_ids = [a.get("id") for a in s["sessions"]["approvals"]]
+            self.check(prefix + ".background_success_updates_all_silently",
+                       s["audit"]["page"]["total"] == len(updated_rows)
+                       and any(r.get("id") == "req_resume_auto"
+                               for r in s["audit"]["page"]["items"])
+                       and s["audit"]["stats"]["total"] == 130
+                       and "appr_auto_refresh" in approval_ids
+                       and s["auto_refresh"]["pending"] == []
+                       and s["notifications"] == before_resp["notifications"]
+                       and s["last_action"] == before_resp["last_action"]
+                       and s["model_meta"]["last_feedback_seq"]
+                       == before_resp["model_meta"]["last_feedback_seq"]
+                       and s["audit"].get("error") is None,
+                       {"page_total": s["audit"]["page"]["total"],
+                        "stats": s["audit"]["stats"],
+                        "approvals": approval_ids,
+                        "pending": s["auto_refresh"]["pending"],
+                        "notifications_changed":
+                            s["notifications"] != before_resp["notifications"]})
+            self.check(prefix + ".background_refresh_keeps_expansion_session_filter_and_draft",
+                       s["audit"].get("selected_id") == "req_resume_01"
+                       and "req_resume_01:params" in
+                       ((s.get("theme") or {}).get("audit_detail_expanded") or [])
+                       and s["sessions"].get("selected_session_id") == sid2
+                       and (s["sessions"].get("selected_session") or {}).get("title")
+                       == "自动刷新后的会话"
+                       and s["sessions"]["sessions"][1].get("title")
+                       == "自动刷新后的会话"
+                       and s["audit"]["filter"]["tool"] == "resume_request"
+                       and s["audit"]["filter"]["key_id"] == ""
+                       and s["audit"]["filter_form"]["key_id"] == "draft-key-7f",
+                       {"selected": s["audit"].get("selected_id"),
+                        "expanded": (s.get("theme") or {}).get(
+                            "audit_detail_expanded"),
+                        "selected_session": s["sessions"].get(
+                            "selected_session_id"),
+                        "session": s["sessions"].get("selected_session"),
+                        "filter": s["audit"]["filter"],
+                        "form": s["audit"]["filter_form"]})
+
+            # Two consecutive AuditRefresh failures show a page hint, no toast.
+            def fail_history_batch(attempt):
+                for i in range(3):
+                    p = d.poll()
+                    self.check("%s.failure_%d_quiet_poll_%d"
+                               % (prefix, attempt, i + 1),
+                               p["requests"] == [] and p["planned"] == [], p)
+                p = d.poll()
+                reqs = p["requests"]
+                self.check("%s.failure_%d_batch" % (prefix, attempt),
+                           len(reqs) == 4 and d.state()["auto_refresh"]["pending"]
+                           == ["approvals_list", "audit_refresh", "audit_stats",
+                               "sessions_list"],
+                           {"poll": p})
+                pre = d.state()
+                for req in reqs:
+                    if req["kind"] == "AuditRefresh":
+                        d.respond(req["seq"], error={
+                            "code": "sidecar_unavailable",
+                            "message": "ipc timeout"})
+                    elif req["kind"] == "AuditStats":
+                        d.respond(req["seq"], stats_130)
+                    elif req["kind"] == "SessionsList":
+                        d.respond(req["seq"], sessions_update)
+                    else:
+                        d.respond(req["seq"], approvals_update)
+                return pre, d.state()
+
+            pre1, after1 = fail_history_batch(1)
+            failures1 = after1["auto_refresh"].get("failures") or {}
+            self.check(prefix + ".first_failure_no_hint",
+                       (failures1.get("history.records") or {}).get(
+                           "consecutive_failures") == 1
+                       and after1["auto_refresh"]["history_hint"] is None
+                       and "history-auto-refresh-hint" not in controls(d)
+                       and after1["audit"].get("error") is None
+                       and after1["notifications"] == pre1["notifications"]
+                       and after1["last_action"] == pre1["last_action"],
+                       {"failures": failures1,
+                        "hint": after1["auto_refresh"]["history_hint"],
+                        "audit_error": after1["audit"].get("error")})
+            pre2, after2 = fail_history_batch(2)
+            hint2 = after2["auto_refresh"]["history_hint"] or ""
+            self.check(prefix + ".second_failure_shows_page_hint_without_toast",
+                       ((after2["auto_refresh"].get("failures") or {}).get(
+                           "history.records") or {}).get("consecutive_failures") == 2
+                       and "活动历史自动请求记录刷新连续失败 2 次" in hint2
+                       and "ipc timeout" in hint2
+                       and "history-auto-refresh-hint" in controls(d)
+                       and after2["audit"].get("error") is None
+                       and after2["notifications"] == pre2["notifications"]
+                       and after2["last_action"] == pre2["last_action"]
+                       and after2["model_meta"]["last_feedback_seq"]
+                       == pre2["model_meta"]["last_feedback_seq"],
+                       {"failures": after2["auto_refresh"].get("failures"),
+                        "hint": hint2,
+                        "controls": list(controls(d).keys()),
+                        "audit_error": after2["audit"].get("error"),
+                        "notifications_changed":
+                            after2["notifications"] != pre2["notifications"]})
+            for i in range(3):
+                p = d.poll()
+                self.check("%s.recovery_quiet_poll_%d" % (prefix, i + 1),
+                           p["requests"] == [] and p["planned"] == [], p)
+            p = d.poll()
+            recovery_reqs = p["requests"]
+            pre_ok = d.state()
+            respond_batch(d, recovery_reqs, {
+                "AuditRefresh": {"items": updated_rows,
+                                 "total": len(updated_rows)},
+                "AuditStats": stats_130,
+                "SessionsList": sessions_update,
+                "ApprovalsList": approvals_update,
+            })
+            s = d.state()
+            self.check(prefix + ".success_clears_hint",
+                       s["auto_refresh"]["history_hint"] is None
+                       and "history-auto-refresh-hint" not in controls(d)
+                       and s["auto_refresh"]["pending"] == []
+                       and s["audit"].get("selected_id") == "req_resume_01"
+                       and s["notifications"] == pre_ok["notifications"]
+                       and s["last_action"] == pre_ok["last_action"],
+                       {"hint": s["auto_refresh"]["history_hint"],
+                        "failures": s["auto_refresh"].get("failures"),
+                        "controls": list(controls(d).keys())})
+            seq_leave = d.state()["model_meta"]["next_request_seq"]
+            d.nav("keys")
+            s = d.state()
+            self.check(prefix + ".leaving_page_stops_polling",
+                       s["workspace"] == "Keys"
+                       and self.requests_after(s, seq_leave) == []
+                       and s["auto_refresh"]["pending"] == []
+                       and s["auto_refresh"]["history_hint"] is None,
+                       {"workspace": s["workspace"],
+                        "requests": self.requests_after(s, seq_leave),
+                        "pending": s["auto_refresh"]["pending"]})
+            for i in range(4):
+                p = d.poll()
+                self.check("%s.keys_poll_%d_no_history_refresh" % (prefix, i + 1),
+                           p["requests"] == [] and p["planned"] == [], p)
+        finally:
+            d.quit()
+
+        # ---- Screenshot history preview: available + missing originals ----
+        prefix = "screenshot_history"
+        png_b64 = ("iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAAAGUlEQVR4nGNQ"
+                   "WFDxnxLMMGrAqAGjBgwXAwDE8jcfjRYaDgAAAABJRU5ErkJggg==")
+        png = base64.b64decode(png_b64)
+        d, _ = self.start_fixture(fx_path, "overview", "screenshot-history",
+                                  width=1280, height=800)
+        preview_paths = []
+        try:
+            d.theme("light")
+            s0 = d.state()
+            seq0 = s0["model_meta"]["next_request_seq"]
+            d.nav("history")
+            s = d.state()
+            enter = self.requests_after(s, seq0)
+            respond_batch(d, enter, {
+                "AuditRefresh": {"items": all_items, "total": len(all_items)},
+                "AuditStats": stats,
+                "SessionsList": sessions_doc,
+                "ApprovalsList": approvals_doc,
+            })
+            self.scroll_into_list_view(d, "audit-row-card-req_snapshot_01")
+            result, _ = self.click_control(d, "audit-row-card-req_snapshot_01",
+                                           1280, 800,
+                                           prefix + ".select_existing_record")
+            s = d.state()
+            self.check(prefix + ".existing_screenshot_record_selected",
+                       result is not None
+                       and s["audit"].get("selected_id") == "req_snapshot_01",
+                       {"result": result, "selected": s["audit"].get("selected_id")})
+            self.scroll_into_list_view(d, "audit-load-shot")
+            seq_shot = d.state()["model_meta"]["next_request_seq"]
+            result, _ = self.click_control(d, "audit-load-shot", 1280, 800,
+                                           prefix + ".load_existing_screenshot")
+            s = d.state()
+            shot_reqs = self.requests_after(s, seq_shot)
+            self.assert_request(prefix + ".available_screenshot_request",
+                                shot_reqs[0] if shot_reqs else None,
+                                "screenshots.get", "Screenshot",
+                                {"id": "shot_demo_01"})
+            if shot_reqs:
+                d.respond(shot_reqs[0]["seq"], {
+                    "id": "shot_demo_01", "mime": "image/png",
+                    "size_bytes": len(png), "data_base64": png_b64,
+                })
+            s = d.state()
+            preview = s["audit"].get("screenshot")
+            if preview and preview.get("path"):
+                preview_paths.append(Path(preview["path"]))
+            exists_ok = bool(preview and preview.get("path")
+                             and Path(preview["path"]).is_file()
+                             and Path(preview["path"]).read_bytes() == png)
+            self.check(prefix + ".available_preview_loads_from_existing_record",
+                       isinstance(preview, dict)
+                       and preview.get("id") == "shot_demo_01"
+                       and preview.get("mime") == "image/png"
+                       and preview.get("byte_len") == len(png)
+                       and preview.get("size_bytes") == len(png)
+                       and exists_ok
+                       and s["audit"].get("screenshot_error") is None
+                       and s["audit"].get("error") is None,
+                       {"preview": preview, "exists_ok": exists_ok,
+                        "screenshot_error": s["audit"].get("screenshot_error"),
+                        "audit_error": s["audit"].get("error")})
+            self.scroll_into_list_view(d, "audit-screenshot-preview")
+            cb = controls(d)
+            self.check(prefix + ".available_preview_rendered_inline",
+                       "audit-screenshot-preview" in cb
+                       and "audit-screenshot-error" not in cb,
+                       {"preview": cb.get("audit-screenshot-preview"),
+                        "error": cb.get("audit-screenshot-error")})
+            shot = self.out / "screenshots" / "screenshot-history-available.png"
+            shot.parent.mkdir(parents=True, exist_ok=True)
+            d.shot(str(shot))
+            self.artifacts.setdefault("screenshot_history_screenshots", []).append(shot.name)
+
+            # Background page auto refresh must not reset the open preview.
+            for i in range(3):
+                p = d.poll()
+                self.check("%s.quiet_poll_%d" % (prefix, i + 1),
+                           p["requests"] == [] and p["planned"] == [], p)
+            p = d.poll()
+            refresh_reqs = p["requests"]
+            before_refresh = d.state()
+            respond_batch(d, refresh_reqs, {
+                "AuditRefresh": {"items": all_items, "total": len(all_items)},
+                "AuditStats": stats,
+                "SessionsList": sessions_doc,
+                "ApprovalsList": approvals_doc,
+            })
+            s = d.state()
+            preview2 = s["audit"].get("screenshot")
+            self.check(prefix + ".auto_refresh_preserves_open_preview",
+                       preview2 == preview
+                       and s["audit"].get("selected_id") == "req_snapshot_01"
+                       and s["notifications"] == before_refresh["notifications"]
+                       and s["last_action"] == before_refresh["last_action"]
+                       and s["audit"].get("error") is None,
+                       {"preview": preview2, "selected": s["audit"].get("selected_id"),
+                        "notifications_changed":
+                            s["notifications"] != before_refresh["notifications"]})
+            cb = controls(d)
+            self.check(prefix + ".auto_refresh_keeps_preview_control_visible",
+                       "audit-screenshot-preview" in cb
+                       and "audit-screenshot-error" not in cb,
+                       {"preview": cb.get("audit-screenshot-preview"),
+                        "error": cb.get("audit-screenshot-error")})
+
+            # Missing original: explicit inline message in that record only,
+            # other row controls remain and no global toast/banner appears.
+            missing_id = "req_screenshot_missing_01"
+            self.scroll_into_list_view(d, "audit-row-card-" + missing_id)
+            result, _ = self.click_control(d, "audit-row-card-" + missing_id,
+                                           1280, 800,
+                                           prefix + ".select_missing_record")
+            s = d.state()
+            cb = controls(d)
+            self.check(prefix + ".missing_record_selected_without_stale_preview",
+                       result is not None
+                       and s["audit"].get("selected_id") == missing_id
+                       and "audit-screenshot-preview" not in cb
+                       and "audit-screenshot-error" not in cb,
+                       {"result": result, "selected": s["audit"].get("selected_id"),
+                        "controls": list(cb.keys())})
+            self.scroll_into_list_view(d, "audit-load-shot")
+            before_missing = d.state()
+            seq_missing = before_missing["model_meta"]["next_request_seq"]
+            result, _ = self.click_control(d, "audit-load-shot", 1280, 800,
+                                           prefix + ".load_missing_screenshot")
+            s = d.state()
+            missing_reqs = self.requests_after(s, seq_missing)
+            self.assert_request(prefix + ".missing_screenshot_request",
+                                missing_reqs[0] if missing_reqs else None,
+                                "screenshots.get", "Screenshot",
+                                {"id": "shot_missing_01"})
+            if missing_reqs:
+                d.respond(missing_reqs[0]["seq"], error={
+                    "code": "screenshot_not_found",
+                    "message": "screenshot not found"})
+            s = d.state()
+            err = s["audit"].get("screenshot_error")
+            notif_text = json.dumps(s["notifications"], ensure_ascii=False)
+            self.check(prefix + ".missing_original_shows_inline_only",
+                       isinstance(err, dict)
+                       and err.get("id") == "shot_missing_01"
+                       and "截图原图已不存在" in (err.get("message") or "")
+                       and "请确认截图存储设置" in (err.get("message") or "")
+                       and s["audit"].get("error") is None
+                       and s.get("last_error") is None
+                       and s["notifications"] == before_missing["notifications"]
+                       and "screenshot_not_found" not in notif_text
+                       and s.get("last_action") == before_missing["last_action"],
+                       {"screenshot_error": err,
+                        "audit_error": s["audit"].get("error"),
+                        "last_action": s.get("last_action"),
+                        "last_error": s.get("last_error"),
+                        "notifications_changed":
+                            s["notifications"] != before_missing["notifications"]})
+            self.scroll_into_list_view(d, "audit-screenshot-error")
+            cb = controls(d)
+            row_card = cb.get("audit-row-card-" + missing_id)
+            load_btn = cb.get("audit-load-shot")
+            detail = cb.get("audit-detail-" + missing_id)
+            self.check(prefix + ".missing_error_inline_and_row_actions_preserved",
+                       bool(cb.get("audit-screenshot-error"))
+                       and "audit-screenshot-preview" not in cb
+                       and bool(row_card) and bool(load_btn) and bool(detail),
+                       {"error": cb.get("audit-screenshot-error"),
+                        "preview": cb.get("audit-screenshot-preview"),
+                        "row_card": row_card, "load_button": load_btn,
+                        "detail": detail})
+            shot = self.out / "screenshots" / "screenshot-history-missing.png"
+            shot.parent.mkdir(parents=True, exist_ok=True)
+            d.shot(str(shot))
+            self.artifacts.setdefault("screenshot_history_screenshots", []).append(shot.name)
+            readonly = "audit-detail-text-%s-result" % missing_id
+            self.scroll_into_list_view(d, readonly)
+            result, _ = self.click_control(d, readonly, 1280, 800,
+                                           prefix + ".click_readonly_detail_after_error")
+            s = d.state()
+            self.check(prefix + ".row_remains_interactive_after_missing_error",
+                       result is not None
+                       and s["audit"].get("selected_id") == missing_id
+                       and s["audit"].get("screenshot_error", {}).get("id")
+                       == "shot_missing_01",
+                       {"result": result, "selected": s["audit"].get("selected_id"),
+                        "screenshot_error": s["audit"].get("screenshot_error")})
+        finally:
+            d.quit()
+            for path in preview_paths:
+                try:
+                    path.unlink()
+                except OSError:
+                    pass
 
     def run_notifications_bell_icon(self, fixture):
         """Shared header notification entry is a bell icon button reusing the
@@ -4410,6 +5442,7 @@ def main():
             stress = Path(args.stress_fixture).resolve()
             runner.run_ppy44_features(fixture)
             runner.run_notification_layout_regression(fixture)
+            runner.run_auto_refresh_and_screenshot(fixture)
             runner.run_notifications_bell_icon(fixture)
             runner.run_audit_filter_toolbar(fixture)
             runner.run_row_and_detail_redesign(fixture)
