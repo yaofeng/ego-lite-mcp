@@ -986,16 +986,26 @@ func composeClientKey(user, clientID string) string {
 	}
 }
 
-// clientCacheKey picks a stable identity across reconnects: explicit clientID
-// when present, otherwise hostname, otherwise the per-run identity.
+// clientCacheKey picks a stable identity for the offline-client cache. An
+// explicit clientID is stable across reconnects and wins. When no clientID is
+// configured frps uses the per-connection runID as the effective clientID
+// (and keeps it on that client's proxy stats), so key the cache by runID as
+// well. Never fall back to hostname for those clients: multiple frpc instances
+// on one host share a hostname and would overwrite each other's cache entry.
 func clientCacheKey(c adminClientItem) string {
-	if c.ClientID != "" && (c.RunID == "" || c.ClientID != c.RunID) {
+	if c.ClientID != "" && c.ClientID != c.RunID {
 		return "id:" + c.User + "\x00" + c.ClientID
 	}
-	if h := strings.TrimSpace(c.Hostname); h != "" {
-		return "host:" + c.User + "\x00" + h
+	if c.RunID != "" {
+		return "run:" + c.User + "\x00" + c.RunID
 	}
-	return "run:" + c.User + "\x00" + c.ClientID + "\x00" + c.RunID
+	if c.ClientID != "" {
+		return "run:" + c.User + "\x00" + c.ClientID
+	}
+	if key := strings.TrimSpace(c.Key); key != "" {
+		return "key:" + c.User + "\x00" + key
+	}
+	return "host:" + c.User + "\x00" + strings.TrimSpace(c.Hostname)
 }
 
 func deriveProxyMeta(typ string, p adminProxyItem, cfg Config) proxyMeta {

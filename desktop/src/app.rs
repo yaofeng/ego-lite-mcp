@@ -1981,6 +1981,7 @@ impl Render for AppView {
                 .into_any_element()
         };
 
+        let toasts = views::notifications::render_toasts(self, &model, &theme, cx);
         let content_area = div()
             .flex_1()
             .min_w(px(0.0))
@@ -1989,9 +1990,9 @@ impl Render for AppView {
             .flex_col()
             .overflow_hidden()
             .child(views::shell::page_header(self, &model, &theme, cx))
+            .child(toasts)
             .child(workspace_body);
 
-        let toasts = views::notifications::render_toasts(self, &model, &theme, cx);
         let drawer = views::notifications::render_drawer(self, &model, &theme, cx);
         let filter_panel_overlay = if history_fixed {
             views::history::render_filter_panel_overlay(self, &model, &theme, cx, window_width)
@@ -2047,7 +2048,6 @@ impl Render for AppView {
             .child(views::shell::sidebar(self, &model, &theme, cx))
             .child(content_area)
             .when_some(filter_panel_overlay, |el, overlay| el.child(overlay))
-            .child(toasts)
             .child(drawer)
             .when_some(profile_dropdown_overlay, |el, overlay| el.child(overlay))
             .when_some(approval_modal, |el, modal| el.child(modal))

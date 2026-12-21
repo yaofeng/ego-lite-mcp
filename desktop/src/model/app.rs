@@ -701,6 +701,38 @@ impl AppModel {
         }
     }
 
+    fn is_frp_kind(kind: &RequestKind) -> bool {
+        matches!(
+            kind,
+            RequestKind::FrpGet
+                | RequestKind::FrpRefresh
+                | RequestKind::FrpSaveDraft
+                | RequestKind::FrpDiscardDraft
+                | RequestKind::FrpGenerateToken
+                | RequestKind::FrpApply { .. }
+                | RequestKind::FrpStart
+                | RequestKind::FrpStop
+                | RequestKind::FrpRestart
+                | RequestKind::FrpRestoreAndStart
+        )
+    }
+
+    /// User-facing message for a failed request. FRP errors already carry a
+    /// descriptive Chinese message and localized field; drop the internal IPC
+    /// error code prefix from banners and notifications while keeping the
+    /// reason intact.
+    fn error_message_for_kind(kind: &RequestKind, err: &SidecarError) -> String {
+        if Self::is_frp_kind(kind) {
+            if let SidecarError::Remote(remote) = err {
+                let message = remote.message.trim();
+                if !message.is_empty() {
+                    return message.to_string();
+                }
+            }
+        }
+        err.to_string()
+    }
+
     /// Local UTC offset in seconds (fixture override when set).
     pub fn utc_offset_seconds(&self) -> i64 {
         self.utc_offset_override
@@ -2758,7 +2790,8 @@ impl AppModel {
                             }
                         }
                         if !handled {
-                            self.fail(&kind, err.to_string(), error_field);
+                            let message = Self::error_message_for_kind(&kind, &err);
+                            self.fail(&kind, message, error_field);
                         }
                         if seq > 0 {
                             self.last_feedback_seq = seq;
@@ -4589,6 +4622,49 @@ mod tests {
         model.apply_response(&token_req, Ok(json!({"state": frp_state_json("running", json!(null))["state"], "token": "egofrp_late_secret"})));
         assert_eq!(model.frp.one_time_token.as_deref(), Some("egofrp_late_secret"));
         assert!(model.last_action.as_deref().unwrap().contains("接入令牌"));
+    }
+
+    #[test]
+    fn test_frp_error_hides_internal_code_and_keeps_field_and_reason() {
+        let mut model = AppModel::default();
+        model.workspace = Workspace::Tunnel;
+        let reason = "frps 启动失败：listen tcp 127.0.0.1:7000: bind: address already in use";
+        let message = format!(
+            "应用配置并重启 frps 失败：{reason}；已保留草稿，可恢复上次可用配置并启动"
+        );
+        model.apply_result(
+            RequestKind::FrpApply { start: true },
+            Err(SidecarError::Remote(crate::ipc::IpcError {
+                field: Some("listen_port".into()),
+                code: "frp_apply_failed".into(),
+                message: message.clone(),
+            })),
+        );
+        assert_eq!(model.frp.error_field.as_deref(), Some("listen_port"));
+        assert_eq!(model.frp.error.as_deref(), Some(message.as_str()));
+        assert!(!model.frp.error.as_deref().unwrap().contains("frp_apply_failed"));
+        assert_eq!(model.last_error.as_deref(), Some(message.as_str()));
+        assert!(!model.last_action.as_deref().unwrap().contains("frp_apply_failed"));
+        assert!(model.last_action.as_deref().unwrap().contains(reason));
+        let body = &model.notifications.items[0].body;
+        assert!(!body.contains("frp_apply_failed"), "notification: {body}");
+        assert!(body.contains(message.as_str()), "notification: {body}");
+
+        // The subsequent state snapshot carries the same cause; the workspace
+        // folds it into the single inline banner rather than repeating it.
+        model.frp.state_last_error = reason.into();
+        assert_eq!(model.frp.display_error().as_deref(), Some(message.as_str()));
+
+        // Non-FRP workspaces keep their existing code-prefixed diagnostics.
+        model.apply_result(
+            RequestKind::SettingsUpdate,
+            Err(SidecarError::Remote(crate::ipc::IpcError {
+                field: None,
+                code: "listen_failed".into(),
+                message: "端口被占用".into(),
+            })),
+        );
+        assert!(model.settings.error.as_deref().unwrap().contains("listen_failed"));
     }
 
 }

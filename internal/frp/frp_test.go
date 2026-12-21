@@ -604,6 +604,245 @@ remotePort = %d
 	}
 }
 
+func startEmbeddedFrpc(t *testing.T, tomlText string) func() {
+	t.Helper()
+	cfgPath := filepath.Join(t.TempDir(), "frpc.toml")
+	if err := os.WriteFile(cfgPath, []byte(tomlText), 0o600); err != nil {
+		t.Fatalf("write frpc config: %v", err)
+	}
+	common, proxyCfgs, visitorCfgs, _, err := frpconfig.LoadClientConfig(cfgPath, false)
+	if err != nil {
+		t.Fatalf("frpc config rejected by frp parser: %v\n%s", err, tomlText)
+	}
+	csrc := source.NewConfigSource()
+	if err := csrc.ReplaceAll(proxyCfgs, visitorCfgs); err != nil {
+		t.Fatalf("config source: %v", err)
+	}
+	agg := source.NewAggregator(csrc)
+	clientSvc, err := frpclient.NewService(frpclient.ServiceOptions{
+		Common:                 common,
+		ConfigSourceAggregator: agg,
+	})
+	if err != nil {
+		t.Fatalf("frpc service: %v", err)
+	}
+	cctx, ccancel := context.WithCancel(context.Background())
+	clientDone := make(chan struct{})
+	go func() {
+		_ = clientSvc.Run(cctx)
+		close(clientDone)
+	}()
+	stopped := false
+	stop := func() {
+		if stopped {
+			return
+		}
+		stopped = true
+		clientSvc.Close()
+		ccancel()
+		select {
+		case <-clientDone:
+		case <-time.After(3 * time.Second):
+		}
+	}
+	t.Cleanup(stop)
+	return stop
+}
+
+// TestEmbeddedFrpsSameHostClientsWithoutClientID reproduces the two-frpc
+// scenario where both instances run on the same host with no explicit
+// clientID. frps assigns each connection a distinct runID as its effective
+// clientID; disconnecting one must retain its offline client record and keep
+// its offline proxy associated with that client while the other stays online.
+func TestEmbeddedFrpsSameHostClientsWithoutClientID(t *testing.T) {
+	dir := t.TempDir()
+	db, err := store.Open(filepath.Join(dir, "state.db"))
+	if err != nil {
+		t.Fatalf("store: %v", err)
+	}
+	defer db.Close()
+	m := newTestManager(t, dir, db)
+
+	listenPort := freePort(t)
+	remoteMain := freePort(t)
+	remoteBackup := freePort(t)
+	for remoteBackup == remoteMain || remoteBackup == listenPort {
+		remoteBackup = freePort(t)
+	}
+	for remoteMain == listenPort {
+		remoteMain = freePort(t)
+	}
+	input := DraftInput{
+		ListenHost: "127.0.0.1", ListenPort: listenPort, ProxyBindHost: "127.0.0.1",
+		TLSForce: true, AllowedPorts: fmt.Sprintf("%d,%d", remoteMain, remoteBackup),
+		ExternalAddresses: []ExternalAddress{
+			{ID: "addr_primary", Label: "本机入口", Host: "127.0.0.1", Port: listenPort, Enabled: true},
+		},
+	}
+	if _, ferr := m.SaveDraft(input); ferr != nil {
+		t.Fatalf("save draft: %v", ferr)
+	}
+	if _, _, ferr := m.GenerateToken(); ferr != nil {
+		t.Fatalf("token: %v", ferr)
+	}
+	state, ferr := m.Apply(input, true)
+	if ferr != nil || state.Status != StatusRunning {
+		t.Fatalf("apply+start: %+v %v", state, ferr)
+	}
+	info := m.AccessInfo(true)
+	if !info.OK || len(info.Frpc.Configs) != 1 {
+		t.Fatalf("access info = %+v", info)
+	}
+	baseTOML := info.Frpc.Configs[0].ConfigTOML
+	if strings.Contains(baseTOML, "clientID") {
+		t.Fatalf("generated frpc config must not configure clientID:\n%s", baseTOML)
+	}
+	localMain := freePort(t)
+	localBackup := freePort(t)
+	tomlMain := baseTOML + fmt.Sprintf(`
+[[proxies]]
+name = "echo-main"
+type = "tcp"
+localIP = "127.0.0.1"
+localPort = %d
+remotePort = %d
+`, localMain, remoteMain)
+	tomlBackup := baseTOML + fmt.Sprintf(`
+[[proxies]]
+name = "echo-backup"
+type = "tcp"
+localIP = "127.0.0.1"
+localPort = %d
+remotePort = %d
+`, localBackup, remoteBackup)
+	stopMain := startEmbeddedFrpc(t, tomlMain)
+	defer stopMain()
+	stopBackup := startEmbeddedFrpc(t, tomlBackup)
+
+	waitFor(t, 8*time.Second, "both same-host clients online", func() bool {
+		st := m.Get()
+		if len(st.Clients) != 2 || len(st.Proxies) != 2 {
+			return false
+		}
+		if st.Metrics.OnlineClients != 2 || st.Metrics.RegisteredProxies != 2 || st.Metrics.OfflineProxies != 0 {
+			return false
+		}
+		onlineClients := 0
+		for _, c := range st.Clients {
+			if c.Online {
+				onlineClients++
+			}
+		}
+		onlineProxies := 0
+		for _, p := range st.Proxies {
+			if p.State == "online" && p.Registered && p.ClientKnown && p.ClientOnline {
+				onlineProxies++
+			}
+		}
+		return onlineClients == 2 && onlineProxies == 2
+	})
+	st := m.Get()
+	var mainClientID, backupClientID string
+	for _, p := range st.Proxies {
+		switch p.Name {
+		case "echo-main":
+			mainClientID = p.ClientID
+		case "echo-backup":
+			backupClientID = p.ClientID
+		}
+	}
+	if mainClientID == "" || backupClientID == "" || mainClientID == backupClientID {
+		t.Fatalf("expected distinct per-connection client IDs, main=%q backup=%q", mainClientID, backupClientID)
+	}
+
+	// Disconnect only echo-backup.
+	stopBackup()
+	waitFor(t, 8*time.Second, "backup client retained offline", func() bool {
+		st := m.Get()
+		if len(st.Clients) != 2 || len(st.Proxies) != 2 {
+			return false
+		}
+		var backupProxy, mainProxy *ProxyView
+		for i := range st.Proxies {
+			switch st.Proxies[i].Name {
+			case "echo-backup":
+				backupProxy = &st.Proxies[i]
+			case "echo-main":
+				mainProxy = &st.Proxies[i]
+			}
+		}
+		return backupProxy != nil && mainProxy != nil &&
+			backupProxy.State == "offline" && !backupProxy.Registered &&
+			backupProxy.ClientKnown && !backupProxy.ClientOnline &&
+			mainProxy.State == "online" && mainProxy.Registered &&
+			mainProxy.ClientKnown && mainProxy.ClientOnline &&
+			st.Metrics.OnlineClients == 1 && st.Metrics.RegisteredProxies == 1 && st.Metrics.OfflineProxies == 1
+	})
+	st = m.Get()
+	if len(st.Clients) != 2 {
+		t.Fatalf("clients after disconnect = %+v", st.Clients)
+	}
+	var onlineClient, offlineClient *ClientView
+	for i := range st.Clients {
+		if st.Clients[i].Online {
+			onlineClient = &st.Clients[i]
+		} else {
+			offlineClient = &st.Clients[i]
+		}
+	}
+	if onlineClient == nil || offlineClient == nil {
+		t.Fatalf("expected one online and one offline client: %+v", st.Clients)
+	}
+	if onlineClient.ClientID != mainClientID {
+		t.Errorf("online client id = %q, want main proxy client id %q", onlineClient.ClientID, mainClientID)
+	}
+	if offlineClient.ClientID != backupClientID {
+		t.Errorf("offline client id = %q, want backup proxy client id %q", offlineClient.ClientID, backupClientID)
+	}
+	if offlineClient.Key == "" || offlineClient.Key == onlineClient.Key {
+		t.Errorf("offline client key must be distinct and retained: online=%+v offline=%+v", onlineClient, offlineClient)
+	}
+	if offlineClient.Name == "" {
+		t.Errorf("offline client missing display name: %+v", offlineClient)
+	}
+	if offlineClient.DisconnectedAt == 0 {
+		t.Errorf("offline client missing disconnectedAt: %+v", offlineClient)
+	}
+	if offlineClient.Registered != 0 || offlineClient.Total != 1 {
+		t.Errorf("offline client proxy counts = %+v, want total=1 registered=0", offlineClient)
+	}
+	if onlineClient.Registered != 1 || onlineClient.Total != 1 {
+		t.Errorf("online client proxy counts = %+v, want total=1 registered=1", onlineClient)
+	}
+	var mainProxy, backupProxy *ProxyView
+	for i := range st.Proxies {
+		switch st.Proxies[i].Name {
+		case "echo-main":
+			mainProxy = &st.Proxies[i]
+		case "echo-backup":
+			backupProxy = &st.Proxies[i]
+		}
+	}
+	if mainProxy == nil || backupProxy == nil {
+		t.Fatalf("proxies after disconnect = %+v", st.Proxies)
+	}
+	if backupProxy.ClientKey != offlineClient.Key {
+		t.Errorf("offline proxy owner = %q, want offline client key %q", backupProxy.ClientKey, offlineClient.Key)
+	}
+	if mainProxy.ClientKey != onlineClient.Key {
+		t.Errorf("online proxy owner = %q, want online client key %q", mainProxy.ClientKey, onlineClient.Key)
+	}
+	if !backupProxy.ClientKnown || backupProxy.ClientOnline {
+		t.Errorf("offline proxy client association = known:%v online:%v", backupProxy.ClientKnown, backupProxy.ClientOnline)
+	}
+	if !mainProxy.ClientKnown || !mainProxy.ClientOnline {
+		t.Errorf("online proxy client association = known:%v online:%v", mainProxy.ClientKnown, mainProxy.ClientOnline)
+	}
+	if st.Metrics.OnlineClients != 1 || st.Metrics.RegisteredProxies != 1 || st.Metrics.OfflineProxies != 1 {
+		t.Errorf("metrics after disconnect = %+v", st.Metrics)
+	}
+}
+
 func waitFor(t *testing.T, timeout time.Duration, what string, cond func() bool) {
 	t.Helper()
 	deadline := time.Now().Add(timeout)

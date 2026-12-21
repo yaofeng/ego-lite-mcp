@@ -1054,7 +1054,9 @@ class Runner:
                        {"audit_row": audit_bounds, "session_row": session_bounds})
             # Wheel over the records list scrolls only that list.
             before = a0
-            d.scroll(300, H / 2.0, -min(320, before["max_y"]))
+            d.scroll(a0.get("left", 230.0) + a0.get("width", 200.0) / 2.0,
+                     (a0.get("top", 0.0) + a0.get("bottom", float(H))) / 2.0,
+                     -min(320, before["max_y"]))
             after = d.layout()["audit_scroll"]
             self.check(prefix + ".wheel_scrolls_records_list",
                        after["y"] < 0 and after["y"] <= before["y"],
@@ -1174,7 +1176,9 @@ class Runner:
                 before = d.layout()["detail_scroll"]
                 if before["y"] <= -before["max_y"] + 0.5:
                     break
-                d.scroll(360, H / 2.0, -min(240, before["max_y"] + before["y"]))
+                d.scroll(before.get("left", 230.0) + before.get("width", 200.0) / 2.0,
+                         (before.get("top", 0.0) + before.get("bottom", float(H))) / 2.0,
+                         -min(240, before["max_y"] + before["y"]))
                 after = d.layout()["detail_scroll"]
                 detail_moves.append({"before": before, "after": after})
                 if after["y"] >= before["y"]:
@@ -1196,9 +1200,12 @@ class Runner:
             self.artifacts.setdefault("history_navigation_screenshots", []).append(body_shot.name)
             for _ in range(16):
                 layout = d.layout()
-                if layout["detail_scroll"]["y"] >= -0.01:
+                ds = layout["detail_scroll"]
+                if ds["y"] >= -0.01:
                     break
-                d.scroll(360, H / 2.0, 340)
+                d.scroll(ds.get("left", 230.0) + ds.get("width", 200.0) / 2.0,
+                         (ds.get("top", 0.0) + ds.get("bottom", float(H))) / 2.0,
+                         340)
             layout_back_top = d.layout()
             self.check(prefix + ".detail_scroll_back_to_top",
                        abs(layout_back_top["detail_scroll"]["y"]) < 0.01,
@@ -1280,8 +1287,11 @@ class Runner:
             returned_shot = shots_dir / ("%dx%d-%s-list-returned.png" % (W, H, mode))
             d.shot(str(returned_shot))
             self.artifacts.setdefault("history_navigation_screenshots", []).append(returned_shot.name)
-            y_returned = returned_layout["audit_scroll"]["y"]
-            d.scroll(300, H / 2.0, 180 if y_returned < -10 else -180)
+            ret_sc = returned_layout["audit_scroll"]
+            y_returned = ret_sc["y"]
+            d.scroll(ret_sc.get("left", 230.0) + ret_sc.get("width", 200.0) / 2.0,
+                     (ret_sc.get("top", 0.0) + ret_sc.get("bottom", float(H))) / 2.0,
+                     180 if y_returned < -10 else -180)
             after_return = d.layout()["audit_scroll"]
             self.check(prefix + ".list_scrolls_again_after_return",
                        after_return["y"] != y_returned
@@ -1327,7 +1337,10 @@ class Runner:
                        abs(layout0["audit_scroll"]["y"]) < 0.01
                        and layout0["audit_scroll"]["max_y"] > 0,
                        {"audit_scroll": layout0["audit_scroll"]})
-            d.scroll(300, H / 2.0, -min(160, layout0["audit_scroll"]["max_y"]))
+            a0 = layout0["audit_scroll"]
+            d.scroll(a0.get("left", 230.0) + a0.get("width", 200.0) / 2.0,
+                     (a0.get("top", 0.0) + a0.get("bottom", float(H))) / 2.0,
+                     -min(160, a0["max_y"]))
             pre_layout = d.layout()
             pre_scroll = pre_layout["audit_scroll"]
             pre_bounds, pre_visible = self.control_bounds_in_layout(pre_layout, card_control, W, H)
@@ -2159,6 +2172,17 @@ class Runner:
                          (bounds["y0"] + bounds["y1"]) / 2.0)
         return result, bounds
 
+    def dismiss_toasts(self, d, width=1280, height=800):
+        """Dismiss visible in-flow notification toasts so tests that assert
+        layout geometry get a stable viewport (toasts reserve space above the
+        workspace instead of overlaying it)."""
+        for _ in range(4):
+            st = d.state()
+            toasts = (st.get("notifications") or {}).get("toasts") or []
+            if not toasts:
+                break
+            self.click_recorded(d, "toast-dismiss-%d" % toasts[0], None,
+                                width=width, height=height)
 
     def run_overview_responsive_layouts(self, fixture, stress):
         """R-01/R-03: overview metric cards wrap to 2x2 below 925px and stay
@@ -3211,6 +3235,9 @@ class Runner:
                                      "total": fixture_data["audit_page"]["total"]})
             if stats_req:
                 d.respond(stats_req["seq"], fixture_data["audit_stats"])
+            # Query/stats success toasts reserve space above the workspace;
+            # dismiss them before comparing the restored list height.
+            self.dismiss_toasts(d, W, H)
             s = d.state()
             layout2 = d.layout()
             cb2 = layout2.get("control_bounds") or {}
@@ -3640,17 +3667,30 @@ class Runner:
                                and "session-context-summary" not in cb0,
                                {"right": right, "info": info, "preview": preview,
                                 "expected_right": expected_right})
-                    d.scroll(360, H / 2.0, -160)
+                    pre_scroll_layout = d.layout()
+                    pre_scroll_cb = pre_scroll_layout.get("control_bounds") or {}
+                    pre_scroll_ds = pre_scroll_layout.get("detail_scroll") or {}
+                    right_before = pre_scroll_cb.get("session-right-panel")
+                    info_before = pre_scroll_cb.get("session-info-card")
+                    preview_before = pre_scroll_cb.get("session-preview-card")
+                    d.scroll(pre_scroll_ds.get("left", 230.0)
+                             + pre_scroll_ds.get("width", 200.0) / 2.0,
+                             (pre_scroll_ds.get("top", 0.0)
+                              + pre_scroll_ds.get("bottom", float(H))) / 2.0,
+                             -160)
                     layout1 = d.layout()
                     cb1 = layout1.get("control_bounds") or {}
                     self.check(prefix + ".left_scrolls_right_stays_fixed",
                                layout1["detail_scroll"]["y"] < -1.0
                                and abs(layout1["scroll"]["max_y"]) < 0.5
-                               and cb1.get("session-right-panel") == right
-                               and cb1.get("session-info-card") == info
-                               and cb1.get("session-preview-card") == preview,
+                               and bool(right_before) and bool(info_before)
+                               and bool(preview_before)
+                               and cb1.get("session-right-panel") == right_before
+                               and cb1.get("session-info-card") == info_before
+                               and cb1.get("session-preview-card") == preview_before,
                                {"detail_scroll": layout1["detail_scroll"],
                                 "page_scroll": layout1["scroll"],
+                                "right_before": right_before,
                                 "right_after": cb1.get("session-right-panel")})
                 else:
                     summary_b = cb0.get("session-context-summary")
@@ -3664,7 +3704,12 @@ class Runner:
                                and summary_b["x1"] <= W - 6.0 + 0.5,
                                {"summary": summary_b, "info_open": info_open,
                                 "preview_open": prev_open})
-                    d.scroll(360, H / 2.0, -140)
+                    ds_now = d.layout().get("detail_scroll") or {}
+                    d.scroll(ds_now.get("left", 230.0)
+                             + ds_now.get("width", 200.0) / 2.0,
+                             (ds_now.get("top", 0.0)
+                              + ds_now.get("bottom", float(H))) / 2.0,
+                             -140)
                     layout_pre = d.layout()
                     y_scrolled = layout_pre["detail_scroll"]["y"]
                     self.click_control(d, "session-preview-open", W, H,
@@ -4037,6 +4082,150 @@ class Runner:
             finally:
                 d.quit()
 
+    def run_notification_layout_regression(self, fixture):
+        """F-02 regression: stacked toasts reserve layout space above the
+        workspace instead of overlaying it, so the one-time Token notice,
+        error banner, overview metrics and history avg metric stay readable
+        in narrow windows and under three stacked notifications."""
+        base = json.loads(Path(fixture).read_text(encoding="utf-8"))
+        fx = json.loads(json.dumps(base))
+        cfg = {
+            "listen_host": "127.0.0.1",
+            "listen_port": 7000,
+            "proxy_bind_host": "127.0.0.1",
+            "token_configured": True,
+            "tls_force": True,
+            "allowed_ports": "6000-6100",
+            "http_port": 0,
+            "https_port": 0,
+            "external_addresses": [],
+        }
+        fx["frp"] = {
+            "status": "running",
+            "running": True,
+            "dirty": False,
+            "applied": cfg,
+            "draft": cfg,
+            "token_configured": True,
+            "token_masked": "egofrp_••••••••",
+            "version": "0.72.1",
+            "started_at": "2026-12-18T14:20:00Z",
+            "last_error": "frps 启动失败：listen tcp 127.0.0.1:7000: bind: address already in use",
+            "proxies": [],
+            "clients": [],
+            "metrics": {"online_clients": 2, "registered_proxies": 3, "offline_proxies": 1},
+            "events": [],
+            "one_time_token": "egofrp_FIXTURE_ONCE_TOKEN_0123456789abcdefghijklmnopqrstuvwxyz",
+            "error": "应用配置并重启 frps 失败：frps 启动失败：listen tcp 127.0.0.1:7000: bind: address already in use；已保留草稿，可恢复上次可用配置并启动",
+            "error_field": "listen_port",
+            "active_tab": "config",
+        }
+        fx["notifications"] = [
+            {"level": "error", "sticky": True, "source": "内网穿透",
+             "body": "操作失败：应用配置并重启 frps 失败：listen tcp 127.0.0.1:7000: bind: address already in use；已保留草稿"},
+            {"level": "warning", "sticky": True, "source": "监听与权限",
+             "body": "配置已保存，重启后已连接的 frpc 客户端与代理会短暂中断，请确认所有接入地址与 Token 均可用。"},
+            {"level": "success", "sticky": True, "source": "API Key",
+             "body": "已生成 frpc 接入令牌（仅显示一次，已写入配置草稿），请立即复制并妥善保存。"},
+        ]
+        fx_path = self.work / "frp-notification-layout.json"
+        fx_path.write_text(json.dumps(fx, ensure_ascii=False), encoding="utf-8")
+
+        def overlaps(a, b):
+            return (a["x0"] < b["x1"] - 0.5 and a["x1"] > b["x0"] + 0.5
+                    and a["y0"] < b["y1"] - 0.5 and a["y1"] > b["y0"] + 0.5)
+
+        for W, H in ((720, 800), (1280, 800)):
+            tag = "f02-tunnel-%dx%d" % (W, H)
+            d, _ = self.start_fixture(fx_path, "overview", tag, width=W, height=H)
+            try:
+                d.theme("light")
+                d.nav("tunnel")
+                st = d.state()
+                prefix = "f02.tunnel.%dx%d" % (W, H)
+                self.check(prefix + ".three_toasts_visible",
+                           len(st["notifications"]["toasts"]) == 3, st["notifications"])
+                layout = d.layout()
+                controls = layout.get("control_bounds") or {}
+                scroll = layout.get("scroll") or {}
+                toasts = controls.get("notification-toasts")
+                self.check(prefix + ".toasts_in_content_width",
+                           bool(toasts) and toasts["x0"] >= 208.0 - 0.5
+                           and toasts["x1"] <= W - 6.0 + 0.5
+                           and toasts["y0"] >= 66.0 - 0.5 and toasts["y1"] <= H - 6.0 + 0.5,
+                           {"toasts": toasts, "scroll": scroll})
+                self.check(prefix + ".toasts_do_not_overlay_workspace",
+                           bool(toasts) and bool(scroll) and scroll.get("height", 0) > 0
+                           and toasts["y1"] <= scroll["top"] + 0.5,
+                           {"toasts": toasts, "scroll": scroll})
+                for ctrl in ("frp-token-panel", "frp-error-banner",
+                             "frp-metric-online-clients", "frp-metric-registered-proxies",
+                             "frp-metric-offline-proxies"):
+                    b = None
+                    for _ in range(8):
+                        layout = d.layout()
+                        controls = layout.get("control_bounds") or {}
+                        scroll = layout.get("scroll") or {}
+                        toasts = controls.get("notification-toasts")
+                        b = controls.get(ctrl)
+                        if not b or not scroll or scroll.get("height", 0) <= 0:
+                            break
+                        if (b["x0"] >= 208.0 - 0.5 and b["x1"] <= W - 6.0 + 0.5
+                                and b["y0"] >= scroll["top"] - 0.5
+                                and b["y1"] <= scroll["bottom"] + 0.5):
+                            break
+                        cx = scroll["left"] + scroll["width"] / 2.0
+                        cy = (scroll["top"] + scroll["bottom"]) / 2.0
+                        if b["y1"] > scroll["bottom"] - 0.5:
+                            dy = -min(180.0, max(20.0, b["y1"] - (scroll["bottom"] - 4.0)))
+                        elif b["y0"] < scroll["top"] + 0.5:
+                            dy = min(180.0, max(20.0, (scroll["top"] + 4.0) - b["y0"]))
+                        else:
+                            break
+                        d.scroll(cx, cy, dy)
+                    layout = d.layout()
+                    controls = layout.get("control_bounds") or {}
+                    scroll = layout.get("scroll") or {}
+                    toasts = controls.get("notification-toasts")
+                    b = controls.get(ctrl)
+                    visible = bool(b and scroll and b["w"] > 0 and b["h"] > 0
+                                   and b["x0"] >= 208.0 - 0.5 and b["x1"] <= W - 6.0 + 0.5
+                                   and b["y0"] >= scroll["top"] - 0.5
+                                   and b["y1"] <= scroll["bottom"] + 0.5)
+                    self.check(prefix + ".readable." + ctrl, visible and not overlaps(toasts or {}, b or {}),
+                               {"bounds": b, "toasts": toasts, "scroll": scroll})
+                if W == 720:
+                    shot = self.out / "screenshots" / "f02-narrow-tunnel.png"
+                    shot.parent.mkdir(parents=True, exist_ok=True)
+                    d.shot(str(shot))
+                    self.artifacts.setdefault("f02_screenshots", []).append(shot.name)
+            finally:
+                d.quit()
+
+        # History page: the avg-duration tile must stay visible below toasts.
+        tag = "f02-history-720x800"
+        d, _ = self.start_fixture(fx_path, "history", tag, width=720, height=800)
+        try:
+            d.theme("light")
+            st = d.state()
+            self.check("f02.history.720x800.three_toasts_visible",
+                       len(st["notifications"]["toasts"]) == 3, st["notifications"])
+            layout = d.layout()
+            controls = layout.get("control_bounds") or {}
+            toasts = controls.get("notification-toasts")
+            avg = controls.get("history-stat-avg")
+            self.check("f02.history.720x800.avg_metric_readable",
+                       bool(avg) and avg["w"] > 0 and avg["h"] > 0
+                       and avg["x0"] >= 208.0 - 0.5 and avg["x1"] <= 720.0 - 6.0 + 0.5
+                       and avg["y0"] >= 66.0 - 0.5 and avg["y1"] <= 800.0 - 6.0 + 0.5
+                       and not overlaps(toasts or {}, avg or {}),
+                       {"avg": avg, "toasts": toasts})
+            self.check("f02.history.720x800.toasts_above_metric",
+                       bool(toasts) and bool(avg) and toasts["y1"] <= avg["y0"] + 0.5,
+                       {"avg": avg, "toasts": toasts})
+        finally:
+            d.quit()
+
     def finish(self):
         passed = sum(1 for c in self.checks if c["ok"] and not c.get("skipped"))
         skipped = sum(1 for c in self.checks if c.get("skipped"))
@@ -4102,6 +4291,7 @@ def main():
                     runner.check("stress.fixture_exists", False, {"path": str(stress)})
             stress = Path(args.stress_fixture).resolve()
             runner.run_ppy44_features(fixture)
+            runner.run_notification_layout_regression(fixture)
             runner.run_audit_filter_toolbar(fixture)
             runner.run_row_and_detail_redesign(fixture)
             if stress.is_file():

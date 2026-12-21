@@ -31,26 +31,36 @@ fn warning_box(message: &str, theme: &Theme) -> Div {
         .child(message.to_string())
 }
 
-fn metric_card(label: &str, value: String, theme: &Theme) -> Div {
-    div()
-        .flex_1()
-        .min_w(px(130.0))
-        .p(px(11.0))
-        .bg(rgb(theme.surface_alt))
-        .border_1()
-        .border_color(rgb(theme.border))
-        .rounded(px(10.0))
-        .flex()
-        .flex_col()
-        .gap(px(3.0))
-        .child(faint(label, theme))
-        .child(
-            div()
-                .text_size(px(18.0))
-                .font_weight(FontWeight::BOLD)
-                .text_color(rgb(theme.text))
-                .child(value),
-        )
+fn metric_card(
+    view: &AppView,
+    id: &str,
+    label: &str,
+    value: String,
+    theme: &Theme,
+) -> impl IntoElement {
+    view.record_control_in_wrapper(
+        format!("frp-metric-{id}"),
+        div().flex_1().min_w(px(130.0)).flex(),
+        div()
+            .flex_1()
+            .min_w(px(0.0))
+            .p(px(11.0))
+            .bg(rgb(theme.surface_alt))
+            .border_1()
+            .border_color(rgb(theme.border))
+            .rounded(px(10.0))
+            .flex()
+            .flex_col()
+            .gap(px(3.0))
+            .child(faint(label, theme))
+            .child(
+                div()
+                    .text_size(px(18.0))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(theme.text))
+                    .child(value),
+            ),
+    )
 }
 
 fn config_field(
@@ -332,16 +342,22 @@ fn hero(
             .flex_wrap()
             .gap(px(10.0))
             .child(metric_card(
+                view,
+                "online-clients",
                 "在线客户端",
                 frp.metrics.online_clients.to_string(),
                 theme,
             ))
             .child(metric_card(
+                view,
+                "registered-proxies",
                 "已注册服务",
                 frp.metrics.registered_proxies.to_string(),
                 theme,
             ))
             .child(metric_card(
+                view,
+                "offline-proxies",
                 "已下线代理（本次运行观察）",
                 frp.metrics.offline_proxies.to_string(),
                 theme,
@@ -1183,17 +1199,17 @@ pub(crate) fn render(
     let mut content = div().flex().flex_col().gap(px(14.0)).w_full();
 
     if let Some(token) = &frp.one_time_token {
-        content = content.child(token_panel(theme, token, cx));
+        content = content.child(view.record_control_in_wrapper(
+            "frp-token-panel",
+            div().w_full().min_w(px(0.0)).flex().flex_col(),
+            token_panel(theme, token, cx),
+        ));
     }
-    if let Some(err) = &frp.error {
-        content = content.child(error_box(err, theme));
-    }
-    if !frp.state_last_error.trim().is_empty()
-        && frp.error.as_deref() != Some(frp.state_last_error.as_str())
-    {
-        content = content.child(error_box(
-            &format!("frps 最近错误：{}", frp.state_last_error),
-            theme,
+    if let Some(err) = frp.display_error() {
+        content = content.child(view.record_control_in_wrapper(
+            "frp-error-banner",
+            div().w_full().min_w(px(0.0)).flex().flex_col(),
+            error_box(&err, theme),
         ));
     }
     if frp.stale {

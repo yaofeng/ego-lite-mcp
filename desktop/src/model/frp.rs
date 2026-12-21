@@ -873,6 +873,27 @@ impl FrpState {
         self.last_result = None;
     }
 
+    /// User-facing error text for the workspace banner. The operation error
+    /// and frps's last startup error usually describe the same cause; merge
+    /// them into one message so the same failure is not shown twice, while
+    /// preserving both the localized field error and the underlying reason.
+    pub fn display_error(&self) -> Option<String> {
+        let primary = self
+            .error
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let last = self.state_last_error.trim();
+        match (primary, last.is_empty()) {
+            (Some(primary), false) if !primary.contains(last) => {
+                Some(format!("{primary}；最近错误：{last}"))
+            }
+            (Some(primary), _) => Some(primary.to_string()),
+            (None, false) => Some(format!("frps 最近错误：{last}")),
+            (None, true) => None,
+        }
+    }
+
     pub fn take_one_time_token(&mut self) -> Option<String> {
         let token = self.one_time_token.take();
         if token.is_some() {
@@ -1167,4 +1188,36 @@ mod tests {
         state.remove_address(0);
         assert!(state.form.external_addresses.is_empty());
     }
+    #[test]
+    fn test_display_error_merges_duplicate_state_error() {
+        let mut state = FrpState::new();
+        assert_eq!(state.display_error(), None);
+
+        let reason = "frps 启动失败：listen tcp 127.0.0.1:7000: bind: address already in use";
+        let primary = format!(
+            "应用配置并重启 frps 失败：{reason}；已保留草稿，可恢复上次可用配置并启动"
+        );
+        state.set_error_with_field(Some("listen_port".into()), primary.clone());
+        state.state_last_error = reason.into();
+        assert_eq!(state.error_field.as_deref(), Some("listen_port"));
+        let merged = state.display_error().expect("merged error");
+        assert_eq!(merged, primary);
+        assert!(!merged.contains("最近错误"), "duplicate state error must be folded: {merged}");
+
+        // Distinct secondary detail is appended into the same single banner.
+        state.state_last_error = "额外原因".into();
+        let merged = state.display_error().expect("combined error");
+        assert!(merged.starts_with(&primary));
+        assert!(merged.contains("最近错误：额外原因"), "{merged}");
+
+        // Without an operation error the persisted frps error still shows.
+        state.error = None;
+        state.error_field = None;
+        state.state_last_error = reason.into();
+        assert_eq!(
+            state.display_error().as_deref(),
+            Some(format!("frps 最近错误：{reason}").as_str())
+        );
+    }
+
 }

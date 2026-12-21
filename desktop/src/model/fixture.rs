@@ -46,6 +46,15 @@ pub struct FixtureDrafts {
     pub focused_field: Option<String>,
 }
 
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default)]
+pub struct FixtureNotification {
+    pub level: String,
+    pub source: String,
+    pub body: String,
+    pub sticky: bool,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct UiFixture {
     #[serde(default)]
@@ -67,6 +76,14 @@ pub struct UiFixture {
     pub settings: Value,
     #[serde(default)]
     pub drafts: FixtureDrafts,
+    /// Optional embedded-frps state (the same JSON shape as `frp.get`), plus
+    /// optional UI-only `one_time_token`, `error`, `error_field` and
+    /// `active_tab` keys for layout acceptance fixtures.
+    #[serde(default)]
+    pub frp: Option<Value>,
+    /// Optional pre-seeded notification items for toast layout fixtures.
+    #[serde(default)]
+    pub notifications: Vec<FixtureNotification>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -189,6 +206,47 @@ impl UiFixture {
         let _ = model.overview.apply_today_stats(&self.today_stats);
         let _ = model.overview.apply_yesterday_stats(&self.yesterday_stats);
         let _ = model.overview.apply_recent(&self.recent);
+        if let Some(frp) = &self.frp {
+            let _ = model.frp.apply_state_value(frp, true);
+            if let Some(token) = frp
+                .get("one_time_token")
+                .and_then(Value::as_str)
+                .filter(|t| !t.trim().is_empty())
+            {
+                model.frp.one_time_token = Some(token.to_string());
+            }
+            if let Some(err) = frp.get("error").and_then(Value::as_str) {
+                model.frp.set_error_with_field(
+                    frp.get("error_field")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    err,
+                );
+            } else if let Some(field) = frp.get("error_field").and_then(Value::as_str) {
+                model.frp.error_field = Some(field.to_string());
+            }
+            if let Some(tab) = frp.get("active_tab").and_then(Value::as_str) {
+                model.frp.active_tab = match tab {
+                    "clients" => super::FrpTabs::Clients,
+                    "services" => super::FrpTabs::Services,
+                    _ => super::FrpTabs::Config,
+                };
+            }
+        }
+        let now_ms = model.now_unix_ms();
+        for item in &self.notifications {
+            if let Some(level) = crate::notifications::NotificationLevel::parse(&item.level) {
+                if item.sticky {
+                    model
+                        .notifications
+                        .push_sticky(level, &item.source, &item.body, now_ms);
+                } else {
+                    model
+                        .notifications
+                        .push(level, &item.source, &item.body, now_ms);
+                }
+            }
+        }
 
         // Seed non-default drafts so theme switches can prove they preserve
         // unsaved inputs, filters, selections and counts.
@@ -503,6 +561,65 @@ mod tests {
         assert_eq!(model.keys.wizard.name, f.drafts.key_wizard_name.clone().unwrap());
         assert!(!model.keys.show_wizard);
         assert_eq!(model.settings.form.listen_port, "38999");
+    }
+
+    #[test]
+    fn fixture_seeds_frp_state_error_token_and_notifications() {
+        let mut value: serde_json::Value = serde_json::from_str(FIXTURE_JSON).unwrap();
+        value["frp"] = serde_json::json!({
+            "status": "running",
+            "running": true,
+            "dirty": false,
+            "applied": {
+                "listen_host": "127.0.0.1",
+                "listen_port": 7000,
+                "proxy_bind_host": "127.0.0.1",
+                "token_configured": true,
+                "tls_force": true,
+                "allowed_ports": "6000-6100",
+                "http_port": 0,
+                "https_port": 0,
+                "external_addresses": []
+            },
+            "draft": {
+                "listen_host": "127.0.0.1",
+                "listen_port": 7000,
+                "proxy_bind_host": "127.0.0.1",
+                "token_configured": true,
+                "tls_force": true,
+                "allowed_ports": "6000-6100",
+                "http_port": 0,
+                "https_port": 0,
+                "external_addresses": []
+            },
+            "token_configured": true,
+            "token_masked": "egofrp_••••••••",
+            "version": "0.72.1",
+            "last_error": "listen tcp 127.0.0.1:7000: bind: address already in use",
+            "metrics": {"online_clients": 2, "registered_proxies": 3, "offline_proxies": 1},
+            "one_time_token": "egofrp_fixture_token",
+            "error": "应用配置并重启 frps 失败：listen tcp 127.0.0.1:7000: bind: address already in use；已保留草稿",
+            "error_field": "listen_port",
+            "active_tab": "config"
+        });
+        value["notifications"] = serde_json::json!([
+            {"level": "error", "source": "内网穿透", "body": "操作失败：长错误提示"},
+            {"level": "warning", "source": "监听与权限", "body": "第二条通知"},
+            {"level": "success", "source": "API Key", "body": "第三条通知"}
+        ]);
+        let f = UiFixture::from_json(&value.to_string()).unwrap();
+        let model = f.build_model(FixtureScreen::Overview);
+        assert!(model.frp.loaded);
+        assert!(model.frp.running);
+        assert_eq!(model.frp.active_tab, super::super::FrpTabs::Config);
+        assert_eq!(model.frp.one_time_token.as_deref(), Some("egofrp_fixture_token"));
+        assert_eq!(model.frp.error_field.as_deref(), Some("listen_port"));
+        let banner = model.frp.display_error().unwrap();
+        assert!(banner.contains("address already in use"));
+        assert!(!banner.contains("frp_apply_failed"));
+        assert_eq!(model.frp.metrics.online_clients, 2);
+        assert_eq!(model.notifications.items.len(), 3);
+        assert_eq!(model.notifications.toasts(model.now_unix_ms()).len(), 3);
     }
 
 }

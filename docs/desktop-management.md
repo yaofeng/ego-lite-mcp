@@ -171,7 +171,7 @@ EGOMCP_EGO_BROWSER_PATH="$PWD/bin/fakeego" \
 
 对应需求 PPY-44，按已确认的需求方案与 UI/UX 设计实现：
 
-- **统一通知与消息中心**：用户操作反馈、复制 URL、Key 操作、监听失败、sidecar 生命周期与实时请求完成统一进入 `AppModel.notifications`（`desktop/src/notifications.rs`）。成功/信息 Toast 4s、警告/错误 8s，进行中任务为 sticky 直至完成/失败；顶部最多 3 条 Toast 且可逐条关闭；页头铃铛打开右侧消息中心抽屉，保留最近 100 条并永久保存到 `desktop-notifications.json`（与 `desktop-ui.json` 同目录，支持按级别过滤、全部标记已读、清空历史；损坏/缺失文件回退为空历史）。页面顶部不再渲染常驻全局横幅。
+- **统一通知与消息中心**：用户操作反馈、复制 URL、Key 操作、监听失败、sidecar 生命周期与实时请求完成统一进入 `AppModel.notifications`（`desktop/src/notifications.rs`）。成功/信息 Toast 4s、警告/错误 8s，进行中任务为 sticky 直至完成/失败；最多 3 条 Toast 显示在页头下方、工作区上方并占用文档流布局空间（窄窗自动换行，可逐条关闭，不悬浮覆盖 Token 提示、错误横幅或指标卡）；页头铃铛打开右侧消息中心抽屉，保留最近 100 条并永久保存到 `desktop-notifications.json`（与 `desktop-ui.json` 同目录，支持按级别过滤、全部标记已读、清空历史；损坏/缺失文件回退为空历史）。页面顶部不再渲染常驻全局横幅。
 - **监听模式与接入配置**：设置页合并为单一「监听模式与接入配置」面板。四种模式以卡片 + 约束摘要呈现；选中模式立即改写草稿中的监听 IP、`dev_allow_plaintext_remote`、`external_url`、`allowed_hosts`、`allowed_origins`，并展示字段新旧值摘要。面板提供本机服务地址/实际接入 URL、外部接入 URL 输入、Host/Origin 建议写入、前端预校验与配置链路预览（保存时 sidecar 仍做最终校验）。通配监听（`0.0.0.0` / `::`）未填外部接入 URL 或 `reverse_proxy` 未填 `external_url` 时显示「未设置可复制的外部接入 URL」，不再伪造 `127.0.0.1`。
 - **接入 URL 与监听模式联动**：sidecar 持久化 `settings.external_url`（`reverse_proxy` 更新必填 HTTPS，启动时兼容旧版缺失字段）；`settings.get` / `settings.update` / `system.status` 同时返回客户端接入 `url` 与 sidecar 本机绑定 `local_url`。
 - **最近活动与请求记录实时刷新**：`audit.updated` 在审计记录进入终态（HTTP 请求完成或本地 IPC 审计事件写入）时发出；桌面端收到事件后后台刷新已应用筛选的请求列表、统计与概览最近活动（不覆盖筛选草稿、选中行或最近用户反馈），并保留每 8 次状态轮询（约 12s）的低频兜底刷新。新增记录短暂高亮。概览最近活动展示时间、工具/方法、会话标题、Key 名、状态、耗时与错误摘要；请求记录行展示时间、工具、请求 ID、状态、耗时、Key、会话、远端地址、协议/传输与错误码，详情在列表行内展开。
@@ -183,7 +183,7 @@ EGOMCP_EGO_BROWSER_PATH="$PWD/bin/fakeego" \
 
 - **D-01**：会话/审批面板重排为宽度受约束的紧凑布局（`w_full + min_w(0) + truncate`，无独立滚动），修复右侧面板横向溢出裁剪；`audit-list` 通过非滚动 wrapper 记录真实 bounds。
 - **D-02**：历史页在 720–1000px 宽度下无横向裁剪：统计行改为 4 个可收缩卡片 + 独立状态分布行，工具栏/行内容自动换行，侧栏宽度在 760–900px 自适应收窄（≥桌面宽度恢复 300px）；<760px 方案 A 下 720×720 仍保证请求列表可滚动且会话/审批全部在窗口内。概览页同步支持窄窗折行/堆叠。
-- **D-03**：消息中心遮罩层增加 GPUI `.occlude()`，打开时阻止点击穿透到底层控件（Toast 仅在关闭按钮处阻断点击，避免遮挡下方操作按钮）。
+- **D-03**：消息中心遮罩层增加 GPUI `.occlude()`，打开时阻止点击穿透到底层控件；Toast 位于 `content_area` 工作区上方的文档流中（不再使用右上角绝对定位覆盖页面），仅在关闭按钮处阻断点击。
 - **D-04**：配置链路预览空 URL 使用「待配置」占位（`SettingsForm::chain_preview_text()`），复制按钮空态文案不再拼入链路。
 - **T-01**：`acceptance` 驱动宽度下限由 800 调整为 600；`ui-theme-acceptance.py` 新增 PPY-44 功能用例（通知 TTL/持久化/抽屉阻断、模式联动/external_url、多选筛选/500、`audit.updated` 后台刷新）与 720/759/760/900/1000 响应式布局用例。
 - **T-02**：`audit-list`、审计下拉/查询/清除/选项、模式卡片、抽屉按钮/chips、toast 关闭、设置建议按钮/快捷地址/勾选框、审批按钮、会话选择等控件均记录 bounds。
@@ -281,3 +281,9 @@ EGOMCP_EGO_BROWSER_PATH="$PWD/bin/fakeego" \
 - [ ] 用返回的 `config_toml` 启动 frpc 连接并注册一个 TCP 代理：接入服务 tab 显示服务名/协议/访问入口（标注业务可达性未检测）/所属客户端/客户端连接/代理状态；客户端 tab 显示连接状态与上线时间，frps 重启后离线记录清空。
 - [ ] 停止/重启/应用时出现确认框，取消不发送请求；确认后状态与结果提示正确。
 - [ ] 活动历史中 `frp_access_info` 记录的参数/结果摘要与错误文本均不含 `egofrp_` 明文；桌面日志/事件/状态响应中同样不含明文。
+### PPY-49 验收修复（F-01 / F-02 / O-01，2026-12-21）
+
+- **F-01（客户端归属）**：`internal/frp/manager.go::clientCacheKey` 对未配置 `clientID` 的 frpc（frps 以 `runID` 作为有效 `ClientID`）改用 `runID` 缓存身份，不再回退到主机名；同一主机多个未配置 `clientID` 的 frpc 不再互相覆盖，断开其中一个后保留该客户端及其离线代理的归属（「所属客户端」显示名称、「客户端连接」显示已断开），其他客户端保持在线。新增真实内嵌 frps/frpc 回归 `TestEmbeddedFrpsSameHostClientsWithoutClientID`。
+- **F-02（通知不遮挡）**：现有通知组件 `desktop/src/views/notifications.rs` 的 Toast 从右上角绝对定位改为 `desktop/src/app.rs` 中页头下方、工作区上方的全宽文档流堆叠（最多 3 条，卡片宽度自适应并换行）；窄窗和多条通知叠放时不再覆盖一次性 Token 提示、FRP 错误横幅、FRP 指标卡或历史页「平均耗时」指标。`fixture.rs` 支持可选 `frp`/`notifications` 种子，新增 `frp-token-panel`、`frp-error-banner`、`frp-metric-*` 与 `history-stat-avg` 布局记录；`scripts/ui-theme-acceptance.py::run_notification_layout_regression` 在 720×800 与 1280×800 下验证三条通知不覆盖工作区、Token/错误/指标可完整阅读；依赖固定坐标或高度的既有滚动断言同步改为按当前滚动视口中心定位。
+- **O-01（错误去重）**：FRP 请求失败的展示文案去掉内部 IPC 错误码前缀（`frp_apply_failed:` 等），保留字段定位（`frp.error_field` 内联错误）和底层原因；`FrpState::display_error()` 将操作错误与 `frps 最近错误` 合并为单条横幅（已有相同原因时不重复追加，存在额外原因时以「；最近错误：…」补充）。相关 Rust 单测：`test_frp_error_hides_internal_code_and_keeps_field_and_reason`、`test_display_error_merges_duplicate_state_error`。
+- **验证**：`go test ./...`；`cargo test`（134 单测 + 外观/真实 sidecar 集成）；`cargo check --all-targets` 与 `--features acceptance --all-targets`；`ui-theme-acceptance.py` 全量 1766/1767 通过（仅未传 `--egomcp/--ego-browser` 的真实 sidecar 主题切换用例按预期跳过）。

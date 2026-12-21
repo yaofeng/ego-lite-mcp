@@ -1,5 +1,6 @@
-//! Notification toasts (top-right, max 3) and the right-side message center
-//! drawer. All state lives in `AppModel.notifications` / `AppView` UI flags.
+//! Notification toasts (in-flow above the workspace, max 3, never covering
+//! page content) and the right-side message center drawer. All state lives in
+//! `AppModel.notifications` / `AppView` UI flags.
 
 use gpui::{AnyElement, Context, FontWeight, IntoElement, div, prelude::*, px, rgb};
 
@@ -35,7 +36,9 @@ fn toast_card(
     let (fg, bg) = level_colors(theme, item.level);
     div()
         .id(named_id("toast", &id.to_string()))
-        .p(px(10.0))
+        .w_full()
+        .min_w(px(0.0))
+        .p(px(9.0))
         .bg(rgb(theme.surface))
         .border_1()
         .border_color(rgb(fg))
@@ -113,19 +116,25 @@ pub(crate) fn render_toasts(
     if toasts.is_empty() {
         return div().into_any_element();
     }
+    // Reserve layout space above the workspace body instead of floating over
+    // it: narrow windows and stacked toasts must never cover the one-time
+    // Token notice, error banners or metric cards.
     let mut stack = div()
         .id("notification-toasts")
-        .absolute()
-        .top(px(74.0))
-        .right(px(18.0))
-        .w(px(340.0))
+        .w_full()
+        .min_w(px(0.0))
         .flex()
         .flex_col()
-        .gap(px(8.0));
+        .gap(px(6.0));
     for item in toasts {
         stack = stack.child(toast_card(view, item, offset, theme, cx));
     }
-    stack.into_any_element()
+    view.record_control_in_wrapper(
+        "notification-toasts",
+        div().flex_none().w_full().min_w(px(0.0)).px(px(22.0)).pt(px(10.0)).pb(px(2.0)),
+        stack,
+    )
+    .into_any_element()
 }
 
 pub(crate) fn render_drawer(

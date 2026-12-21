@@ -9,7 +9,7 @@
   1. **frps 本机监听配置**（`listen_host` / `listen_port`、`proxy_bind_host`、`token`、`tls_force`、`allowed_ports`、`http_port` / `https_port`）；
   2. **frpc 对外接入地址**（`external_addresses[]`，可添加多条，人工填写主机名/IP 与端口、可选名称与启用开关）。
 - 配置分为**草稿（draft）**与**已生效（applied）**：保存草稿不会重启正在运行的 frps；`校验并应用` 先做本机地址/端口范围/端口占用/地址冲突校验，失败时保留草稿与上次可用配置，界面字段级定位错误；运行中的 frps 应用新配置会重启（需确认）。
-- 服务状态（`未启用/启动中/运行中/已停止/启动失败`）、客户端（`已连接/已断开/未知`）与代理（`已注册/已下线/注册失败/未知`）由 loopback admin API 快照 + 事件缓存得出；只展示**本次运行**观察到的客户端与离线代理记录，重启后离线记录清空。代理业务可达性统一标为「未检测」，不把注册状态误报为业务可用。
+- 服务状态（`未启用/启动中/运行中/已停止/启动失败`）、客户端（`已连接/已断开/未知`）与代理（`已注册/已下线/注册失败/未知`）由 loopback admin API 快照 + 事件缓存得出；只展示**本次运行**观察到的客户端与离线代理记录，重启后离线记录清空。未配置 `clientID` 的 frpc 以 frps 分配的 `runID` 作为缓存身份（不回退主机名），同一主机上多个此类客户端互不覆盖，断开一个后保留其离线记录和代理归属。代理业务可达性统一标为「未检测」，不把注册状态误报为业务可用。
 - Token 与 MCP API Key 完全独立：桌面端生成后只在一次性面板显示一次（写入草稿，可复制并清除显示）；状态/事件/日志/活动历史不出现明文。
 
 ## 2. 桌面端「内网穿透」工作区
@@ -24,7 +24,7 @@
   - 仅允许 TLS 客户端连接（`tls_force`，默认开启；frpc 侧恒生成 `transport.tls.enable = true`）。
   - 接入令牌：生成/重新生成 Token（仅显示一次）；状态只显示 `token_configured`/`token_masked`。
   - frpc 对外接入地址：可添加/移除多行，每行含启用勾选、可选名称、主机名/IP、端口；行级与字段级错误内联显示；草稿同步已生效配置，编辑后标 dirty。
-  - 操作：保存草稿 / 还原草稿 / 校验并应用（未运行时可选「应用后立即启动 frps」；运行时应用会确认重启）；启动失败时提供「恢复上次可用配置并启动」确认。
+  - 操作：保存草稿 / 还原草稿 / 校验并应用（未运行时可选「应用后立即启动 frps」；运行时应用会确认重启）；启动失败时提供「恢复上次可用配置并启动」确认。失败横幅不显示内部 IPC 错误码前缀，保留字段级定位与底层原因；操作错误与 `last_error`（frps 最近错误）相同原因合并为单条提示，额外原因以「最近错误」补充。
 
 ### 桌面端 IPC 方法（`frp.*`）
 
@@ -101,6 +101,6 @@
 
 ## 5. 验证
 
-- Go 单测/集成：`internal/frp`（配置校验、多外部地址、Token 生成/脱敏、真实内嵌 frps + frpc TCP 代理、离线代理记录与重启清理、恢复上次可用配置、admin 快照）、`internal/app`（IPC `frp.*` 全链路与字段错误、状态无明文 Token、`frp.updated` 事件脱敏）、`internal/audit`（`egofrp_` 参数/错误/结果摘要脱敏与白名单）、`internal/tools` 与 `internal/mcpapi`/`internal/policy`（19 核心/23 总工具、`frp_credentials` 授权/撤销、默认 Key 返回 `null`/`<restricted>`、授权 Key 返回完整配置）。
-- Rust：`desktop/src/model/frp.rs` 单测（状态解析与标签、表单/外部地址校验字段定位、Token 仅保留一次不持久化、多地址编辑与错误匹配）；`desktop/src/model/app.rs` 请求构造/应用/后台刷新/一次性 Token 迟到响应回归；`desktop/tests/real_sidecar_workspaces.rs` 启动真实 `bin/egomcp` 跑通 `frp.get/save_draft/generate_token/apply(start)/stop`、状态无明文 Token、本地与服务端字段级端口冲突；`cargo check --all-targets`、`cargo check --features acceptance --all-targets` 与 `cargo test`。
+- Go 单测/集成：`internal/frp`（配置校验、多外部地址、Token 生成/脱敏、真实内嵌 frps + frpc TCP 代理、同主机未配置 clientID 双 frpc 断开后的客户端/代理归属回归 `TestEmbeddedFrpsSameHostClientsWithoutClientID`、离线代理记录与重启清理、恢复上次可用配置、admin 快照）、`internal/app`（IPC `frp.*` 全链路与字段错误、状态无明文 Token、`frp.updated` 事件脱敏）、`internal/audit`（`egofrp_` 参数/错误/结果摘要脱敏与白名单）、`internal/tools` 与 `internal/mcpapi`/`internal/policy`（19 核心/23 总工具、`frp_credentials` 授权/撤销、默认 Key 返回 `null`/`<restricted>`、授权 Key 返回完整配置）。
+- Rust：`desktop/src/model/frp.rs` 单测（状态解析与标签、表单/外部地址校验字段定位、Token 仅保留一次不持久化、多地址编辑与错误匹配）；`desktop/src/model/app.rs` 请求构造/应用/后台刷新/一次性 Token 迟到响应回归；`desktop/tests/real_sidecar_workspaces.rs` 启动真实 `bin/egomcp` 跑通 `frp.get/save_draft/generate_token/apply(start)/stop`、状态无明文 Token、本地与服务端字段级端口冲突；`scripts/ui-theme-acceptance.py` 的 `run_notification_layout_regression` 验证窄窗/多条通知下 Token 提示、错误横幅与指标不被遮挡；`cargo check --all-targets`、`cargo check --features acceptance --all-targets` 与 `cargo test`。
 - 手动验收见 `docs/desktop-management.md` 的「内网穿透」清单。
