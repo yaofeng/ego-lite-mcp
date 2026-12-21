@@ -1,11 +1,11 @@
 package ipc
 
 import (
-	"sync"
-	"context"
 	"bytes"
+	"context"
 	"encoding/json"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -135,5 +135,26 @@ func TestServerEmitConcurrentOrdered(t *testing.T) {
 	}
 	if last != n {
 		t.Errorf("last seq = %d, want %d", last, n)
+	}
+}
+
+func TestServerPreservesErrorField(t *testing.T) {
+	var buf bytes.Buffer
+	srv := NewServer(func(ctx context.Context, method string, params json.RawMessage) (any, *Error) {
+		return nil, &Error{Code: "frp_port_in_use", Message: "listen port busy", Field: "listen_port"}
+	}, &buf)
+	input := `{"v":1,"id":5,"method":"frp.apply","params":{}}` + "\n"
+	if err := srv.Serve(context.Background(), strings.NewReader(input)); err != nil {
+		t.Fatalf("Serve: %v", err)
+	}
+	var resp Response
+	if err := json.Unmarshal(bytes.TrimSpace(buf.Bytes()), &resp); err != nil {
+		t.Fatalf("unmarshal response %q: %v", buf.String(), err)
+	}
+	if resp.OK || resp.Error == nil {
+		t.Fatalf("expected error response, got %+v", resp)
+	}
+	if resp.Error.Code != "frp_port_in_use" || resp.Error.Field != "listen_port" {
+		t.Fatalf("field not preserved over IPC: %+v", resp.Error)
 	}
 }

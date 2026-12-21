@@ -10,12 +10,13 @@
 | `internal/config` | `Settings`、默认值、R-NET 监听模式校验、数据目录解析 |
 | `internal/store` | SQLite `state.db`（modernc.org/sqlite，CGO 关闭）：迁移、`FinalizeRequest` 单次终态、`MarkInterrupted`、审计分页/统计、截图元数据 |
 | `internal/auth` | `egomcp_<12位id>_<43位secret>` 令牌、SHA-256 摘要、恒定时比较、Bearer 中间件（忽略 URL query token，401/403 映射） |
-| `internal/policy` | 22 工具目录与严格 JSON Schema（`additionalProperties:false`）、scopes/advanced 过滤、域名匹配（IDNA/通配）、9 项 CDP 白名单（选择器参数）、上传/下载路径纯规则 |
+| `internal/policy` | 23 工具目录与严格 JSON Schema（`additionalProperties:false`）、scopes/advanced 过滤（5 项高级能力，含 `frp_credentials`）、域名匹配（IDNA/通配）、9 项 CDP 白名单（选择器参数）、上传/下载路径纯规则 |
 | `internal/audit` | 参数/结果脱敏（fill 长度、page_evaluate hash+长度、URL query/fragment 计数、CDP 键、文件 basename、token 清除、8 KiB 上限）、保留期清理、截图三模式（session_cache 内存 32 MiB/单张 10 MiB、persistent、none） |
 | `internal/ego` | `ExecRunner`（进程组/Job Object、超时/取消/KillAll）、`RenderScript`（JSON 字面量转义 + 唯一 marker）、`ParseResult`、`Adapter`、`Doctor` |
 | `internal/session` | 会话状态机、按会话串行锁（可取消）、队列中调用重新鉴权、`handoff`/`requestResume`/`DecideApproval`、`Recover`、域名阻断、撤销/暂停取消在途与排队调用 |
 | `internal/files` | 上传每请求暂存（0600）、下载暂存/原子交付/冲突命名/延迟清理 |
-| `internal/tools` | 22 工具 handler（核心 18、batch、4 项高级默认关闭）；批量逐步重新校验权限；截图会话缓存随会话关闭清理 |
+| `internal/tools` | 23 工具 handler（核心 19，含 `frp_access_info`；batch；4 项高级工具默认关闭；`frp_credentials` 控制 `frp_access_info` 凭据字段）；批量逐步重新校验权限；截图会话缓存随会话关闭清理 |
+| `internal/frp` | 内嵌官方 frps（`fatedier/frp v0.72.1`）管理器：草稿/已生效配置、多 frpc 外部接入地址、Token 生成/脱敏、本机监听与端口范围校验、loopback admin 快照、客户端/代理/离线记录、`frp_access_info` 访问信息生成与 `frpc` TOML |
 | `internal/mcpapi` | `/mcp` Streamable HTTP：2026-07-28 stateless + 2025-03-26/06-18/11-25 stateful；Host/Origin/鉴权/暂停/体积/批请求校验；每 HTTP 请求恰一条审计；`tools/list` 按当前 Key 权限动态过滤（JSON 与 SSE 均支持）；跨 Key 传输会话隔离与过期 404 |
 | `internal/ipc` | NDJSON 控制协议 v1 服务端（请求并发处理、事件序号、stdin EOF/shutdown 清理） |
 | `internal/app` | 单实例文件锁、配置持久化与监听原子切换、全部 IPC 方法、暂停/撤销取消、关停清理（停止监听、取消调用、杀子进程树、会话置 `interrupted`） |
@@ -141,7 +142,7 @@ curl -sS http://127.0.0.1:38471/mcp \
 
 针对 Intel Mac 独立复测（`f8d537d`）的失败项：
 
-- **审计结果摘要按工具白名单**：`audit.RedactResultSummary` 不再复制任意结构化结果，而是按 22 个工具列出允许保存的元数据（session/snapshot/evaluate/extract/tabs/batch 等仅存 ID、长度、计数、哈希、下载交付状态等）。快照仅 `snapshot_id`+`snapshot_len`；`page_evaluate` 仅 `result_sha256`+`result_bytes`；`extract` 仅 `item_count`+`next_cursor`；`batch_steps` 仅计数与 `error_code`（不存 `steps`/`message`）；click/cdp/navigate/page_info 等不存 `result`/页面标题/正文；错误路径只保留白名单标量（`error_code` 及下载的 `request_canceled/underlying_transfer/delivered`），绝不保存 `message` 或页面正文；未知工具输出 `{}`。`batch_steps` 请求参数改为按每步工具分别脱敏（fill 值、page_evaluate 表达式 hash 等），不再复制嵌套原始参数。新增单元测试 `TestRedactResultSummaryPerToolAllowlistNoPageContent`、`TestRedactParamsBatchStepsRedactsNestedToolArgs` 与 MCP 集成测试 `TestAuditResultSummariesNeverStorePageContent`（使用唯一哨兵值覆盖 snapshot/page_evaluate/extract/batch_steps/click 错误路径及 batch 步骤审计）。
+- **审计结果摘要按工具白名单**：`audit.RedactResultSummary` 不再复制任意结构化结果，而是按 23 个工具列出允许保存的元数据（session/snapshot/evaluate/extract/tabs/batch 等仅存 ID、长度、计数、哈希、下载交付状态等；`frp_access_info` 仅存 ok/code/状态/计数/凭据标志等安全标量）。快照仅 `snapshot_id`+`snapshot_len`；`page_evaluate` 仅 `result_sha256`+`result_bytes`；`extract` 仅 `item_count`+`next_cursor`；`batch_steps` 仅计数与 `error_code`（不存 `steps`/`message`）；click/cdp/navigate/page_info 等不存 `result`/页面标题/正文；错误路径只保留白名单标量（`error_code` 及下载的 `request_canceled/underlying_transfer/delivered`），绝不保存 `message` 或页面正文；未知工具输出 `{}`。`batch_steps` 请求参数改为按每步工具分别脱敏（fill 值、page_evaluate 表达式 hash 等），不再复制嵌套原始参数。新增单元测试 `TestRedactResultSummaryPerToolAllowlistNoPageContent`、`TestRedactParamsBatchStepsRedactsNestedToolArgs` 与 MCP 集成测试 `TestAuditResultSummariesNeverStorePageContent`（使用唯一哨兵值覆盖 snapshot/page_evaluate/extract/batch_steps/click 错误路径及 batch 步骤审计）。
 - **多标签按实测接口**：
   - 运行时多标签模型：`tabs_list` 返回 `{active,label,openedBy,page,targetId,title,url}`；选择/读写目标通过 `task.page(label)` 获取对应页面，不再依赖 `task.pages()[0]`。
   - `tab_new(url)` 调用无参 `task.newPage()`，再对返回页面 `goto(url)`；按新建前后 `tabs()` 差集识别新标签并保存为会话选中目标。

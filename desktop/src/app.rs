@@ -36,7 +36,10 @@ use tray_icon::TrayIconBuilder;
 
 use crate::instance::SingleInstance;
 use crate::ipc::Event;
-use crate::model::{AdvancedCap, AppModel, ProfileField, RequestSpec, TextFieldId, Workspace};
+use crate::model::{
+    AdvancedCap, AppModel, FrpAddressField, FrpConfirm, FrpFormError, FrpTabs, ProfileField,
+    RequestSpec, TextFieldId, Workspace,
+};
 use crate::notifications::{NotificationCenter, NotificationLevel};
 use crate::sidecar::{Sidecar, SidecarConfig, SidecarError, SidecarState};
 use crate::sidecar_slot::SidecarSlot;
@@ -51,7 +54,7 @@ const SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
 
 pub(crate) type SharedAppModel = Rc<RefCell<AppModel>>;
 
-const TEXT_FIELDS: [TextFieldId; 19] = [
+const TEXT_FIELDS: [TextFieldId; 25] = [
     TextFieldId::KeyName,
     TextFieldId::KeyProfile,
     TextFieldId::KeyDomains,
@@ -71,6 +74,12 @@ const TEXT_FIELDS: [TextFieldId; 19] = [
     TextFieldId::AuditTool,
     TextFieldId::AuditKeyId,
     TextFieldId::AuditSessionId,
+    TextFieldId::FrpListenHost,
+    TextFieldId::FrpListenPort,
+    TextFieldId::FrpProxyBindHost,
+    TextFieldId::FrpAllowedPorts,
+    TextFieldId::FrpHttpPort,
+    TextFieldId::FrpHttpsPort,
 ];
 
 struct AppState {
@@ -160,6 +169,8 @@ pub(crate) struct AppView {
     pub(crate) model: SharedAppModel,
     pub(crate) slot: Arc<SidecarSlot>,
     pub(crate) focused_field: Option<TextFieldId>,
+    pub(crate) frp_address_focused: Option<(usize, FrpAddressField)>,
+    frp_address_focus_handles: HashMap<FrpAddressField, FocusHandle>,
     root_focus: FocusHandle,
     profile_dialog_return_focus: Option<TextFieldId>,
     profile_field_bounds: Rc<RefCell<HashMap<ProfileField, Bounds<gpui::Pixels>>>>,
@@ -236,10 +247,16 @@ impl AppView {
         for id in TEXT_FIELDS {
             field_focus.insert(id, cx.focus_handle());
         }
+        let mut frp_address_focus_handles = HashMap::new();
+        for field in FrpAddressField::ALL {
+            frp_address_focus_handles.insert(field, cx.focus_handle());
+        }
         Self {
             model,
             slot,
             focused_field: None,
+            frp_address_focused: None,
+            frp_address_focus_handles,
             root_focus: cx.focus_handle(),
             profile_dialog_return_focus: None,
             profile_field_bounds: Rc::new(RefCell::new(HashMap::new())),
@@ -830,6 +847,13 @@ impl AppView {
             self.session_overlay = None;
             handled = true;
         }
+        if !handled {
+            let had_frp_confirm = self.model.borrow().frp.pending_confirm.is_some();
+            if had_frp_confirm {
+                self.model.borrow_mut().frp.pending_confirm = None;
+                handled = true;
+            }
+        }
         if !handled
             && (self.audit_filter_panel_open
                 || self.audit_status_menu_open
@@ -968,6 +992,8 @@ impl AppView {
         self.model.borrow_mut().select_workspace(workspace);
         if changed {
             self.reset_workspace_scroll();
+            self.frp_address_focused = None;
+            self.focused_field = None;
         }
         cx.notify();
     }
@@ -1222,6 +1248,193 @@ impl AppView {
     pub(crate) fn toggle_edit_ack(&mut self, cx: &mut Context<Self>, checked: bool) {
         self.model.borrow_mut().keys.edit.advanced_ack = checked;
         cx.notify();
+    }
+
+    // ---- 内网穿透 (frp) actions ---------------------------------------------
+
+    fn fail_frp_form(&mut self, cx: &mut Context<Self>, err: FrpFormError) {
+        self.model.borrow_mut().record_local_failure_field(
+            Workspace::Tunnel,
+            Some(err.field),
+            err.message,
+        );
+        self.persist_notifications_if_needed();
+        cx.notify();
+    }
+
+    pub(crate) fn frp_refresh(&mut self, cx: &mut Context<Self>) {
+        self.send_spec(cx, AppModel::frp_refresh_request());
+    }
+
+    pub(crate) fn frp_set_tab(&mut self, cx: &mut Context<Self>, tab: FrpTabs) {
+        self.model.borrow_mut().frp.active_tab = tab;
+        self.frp_address_focused = None;
+        cx.notify();
+    }
+
+    pub(crate) fn frp_open_config(&mut self, cx: &mut Context<Self>) {
+        self.model.borrow_mut().frp.active_tab = FrpTabs::Config;
+        cx.notify();
+    }
+
+    pub(crate) fn frp_toggle_tls_force(&mut self, cx: &mut Context<Self>) {
+        self.model.borrow_mut().frp.toggle_tls_force();
+        cx.notify();
+    }
+
+    pub(crate) fn frp_toggle_apply_start(&mut self, cx: &mut Context<Self>) {
+        let mut m = self.model.borrow_mut();
+        m.frp.apply_start = !m.frp.apply_start;
+        cx.notify();
+    }
+
+    pub(crate) fn frp_add_address(&mut self, cx: &mut Context<Self>) {
+        self.model.borrow_mut().frp.add_address();
+        cx.notify();
+    }
+
+    pub(crate) fn frp_remove_address(&mut self, cx: &mut Context<Self>, index: usize) {
+        self.model.borrow_mut().frp.remove_address(index);
+        if let Some((focused_index, field)) = self.frp_address_focused {
+            if focused_index == index {
+                self.frp_address_focused = None;
+            } else if focused_index > index {
+                self.frp_address_focused = Some((focused_index - 1, field));
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn frp_toggle_address_enabled(&mut self, cx: &mut Context<Self>, index: usize) {
+        self.model.borrow_mut().frp.toggle_address_enabled(index);
+        cx.notify();
+    }
+
+    pub(crate) fn frp_address_focus(&self, field: FrpAddressField) -> FocusHandle {
+        self.frp_address_focus_handles
+            .get(&field)
+            .cloned()
+            .unwrap_or_else(|| self.root_focus.clone())
+    }
+
+    pub(crate) fn focus_frp_address(
+        &mut self,
+        index: usize,
+        field: FrpAddressField,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.focused_field = None;
+        self.frp_address_focused = Some((index, field));
+        if let Some(handle) = self.frp_address_focus_handles.get(&field).cloned() {
+            window.focus(&handle, cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn on_frp_address_key(
+        &mut self,
+        event: &KeyDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((index, field)) = self.frp_address_focused else {
+            return;
+        };
+        let key = event.keystroke.key.as_str();
+        if key == "escape" {
+            self.frp_address_focused = None;
+            cx.notify();
+            return;
+        }
+        let key_char = event.keystroke.key_char.as_deref();
+        let changed = self
+            .model
+            .borrow_mut()
+            .frp
+            .apply_address_key(index, field, key, key_char);
+        if changed {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn frp_save_draft(&mut self, cx: &mut Context<Self>) {
+        let result = self.model.borrow().frp_save_draft_request();
+        match result {
+            Ok(spec) => self.send_spec(cx, spec),
+            Err(err) => self.fail_frp_form(cx, err),
+        }
+    }
+
+    pub(crate) fn frp_discard_draft(&mut self, cx: &mut Context<Self>) {
+        self.send_spec(cx, AppModel::frp_discard_draft_request());
+    }
+
+    pub(crate) fn frp_generate_token(&mut self, cx: &mut Context<Self>) {
+        self.send_spec(cx, AppModel::frp_generate_token_request());
+    }
+
+    pub(crate) fn frp_copy_token(&mut self, cx: &mut Context<Self>) {
+        let token = self.model.borrow_mut().frp.take_one_time_token();
+        if let Some(token) = token {
+            cx.write_to_clipboard(ClipboardItem::new_string(token));
+            self.model
+                .borrow_mut()
+                .note_clipboard("已复制 frpc 接入令牌并清除界面显示，请妥善保存。");
+        }
+        self.persist_notifications_if_needed();
+        cx.notify();
+    }
+
+    pub(crate) fn frp_clear_token(&mut self, cx: &mut Context<Self>) {
+        self.model.borrow_mut().frp.clear_one_time_token();
+        cx.notify();
+    }
+
+    pub(crate) fn frp_begin_apply(&mut self, cx: &mut Context<Self>) {
+        let validation = self.model.borrow().frp.validate(true);
+        if let Err(err) = validation {
+            self.fail_frp_form(cx, err);
+            return;
+        }
+        let start = {
+            let m = self.model.borrow();
+            if m.frp.running { false } else { m.frp.apply_start }
+        };
+        self.model.borrow_mut().frp.pending_confirm = Some(FrpConfirm::Apply { start });
+        cx.notify();
+    }
+
+    pub(crate) fn frp_request_confirm(&mut self, cx: &mut Context<Self>, confirm: FrpConfirm) {
+        self.model.borrow_mut().frp.pending_confirm = Some(confirm);
+        cx.notify();
+    }
+
+    pub(crate) fn frp_cancel_confirm(&mut self, cx: &mut Context<Self>) {
+        self.model.borrow_mut().frp.pending_confirm = None;
+        cx.notify();
+    }
+
+    pub(crate) fn frp_confirm_primary(&mut self, cx: &mut Context<Self>) {
+        let some_confirm = self.model.borrow_mut().frp.pending_confirm.take();
+        let Some(confirm) = some_confirm else {
+            return;
+        };
+        let spec_result = match confirm {
+            FrpConfirm::Apply { start } => self.model.borrow().frp_apply_request(start),
+            FrpConfirm::Restart => Ok(AppModel::frp_restart_request()),
+            FrpConfirm::Stop => Ok(AppModel::frp_stop_request()),
+            FrpConfirm::RestoreAndStart => Ok(AppModel::frp_restore_and_start_request()),
+        };
+        match spec_result {
+            Ok(spec) => self.send_spec(cx, spec),
+            Err(err) => self.fail_frp_form(cx, err),
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn frp_start(&mut self, cx: &mut Context<Self>) {
+        self.send_spec(cx, AppModel::frp_start_request());
     }
 
     // ---- settings actions ---------------------------------------------------
@@ -1802,6 +2015,14 @@ impl Render for AppView {
         } else {
             None
         };
+        let frp_modal = if model.frp.pending_confirm.is_some() {
+            Some(
+                views::frp::render_confirm_dialog(self, &model, &theme, cx)
+                    .into_any_element(),
+            )
+        } else {
+            None
+        };
 
         let root_focus = self.root_focus.clone();
         div()
@@ -1831,6 +2052,7 @@ impl Render for AppView {
             .when_some(profile_dropdown_overlay, |el, overlay| el.child(overlay))
             .when_some(approval_modal, |el, modal| el.child(modal))
             .when_some(profile_modal, |el, modal| el.child(modal))
+            .when_some(frp_modal, |el, modal| el.child(modal))
             .when(stopped, |el| el)
     }
 }

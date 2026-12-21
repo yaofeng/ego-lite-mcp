@@ -177,8 +177,8 @@ func runSmoke(opts options) error {
 			}
 		}
 	}
-	if len(names) != 18 {
-		return fmt.Errorf("mcp tools/list = %d tools, want 18 core tools: %v", len(names), names)
+	if len(names) != 19 {
+		return fmt.Errorf("mcp tools/list = %d tools, want 19 core tools: %v", len(names), names)
 	}
 	required := []string{"session_create", "session_list", "navigate", "snapshot", "click", "fill", "screenshot", "handoff", "resume_request"}
 	have := map[string]bool{}

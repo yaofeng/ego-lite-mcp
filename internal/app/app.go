@@ -22,6 +22,7 @@ import (
 	"github.com/yaofeng/ego-lite-mcp/internal/buildinfo"
 	"github.com/yaofeng/ego-lite-mcp/internal/config"
 	"github.com/yaofeng/ego-lite-mcp/internal/ego"
+	"github.com/yaofeng/ego-lite-mcp/internal/frp"
 	"github.com/yaofeng/ego-lite-mcp/internal/ipc"
 	"github.com/yaofeng/ego-lite-mcp/internal/mcpapi"
 	"github.com/yaofeng/ego-lite-mcp/internal/session"
@@ -65,6 +66,7 @@ type App struct {
 	registry    *tools.Registry
 	authn       *auth.Authenticator
 	mcp         *mcpapi.Server
+	frp         *frp.Manager
 
 	started       time.Time
 	retentionStop context.CancelFunc
@@ -189,8 +191,15 @@ func Open(opts Options) (*App, error) {
 		OnEvent:     func(name string, data any) { a.emitEvent(name, data) },
 	})
 	a.sessions.OnSessionClosed = func(id string) { a.screenshots.RemoveSession(id) }
+	a.frp = frp.NewManager(frp.Options{
+		DataDir: opts.DataDir, Store: st, Now: opts.Now,
+		Emit: func(name string, data any) { a.emitEvent(name, data) },
+		RecordEvent: func(eventName, paramsJSON string) {
+			_ = a.recorder.RecordEvent(eventName, "", "", "allow", "", paramsJSON)
+		},
+	})
 	a.registry = tools.NewRegistry(tools.Deps{
-		Sessions: a.sessions, Audit: a.recorder, Screenshots: a.screenshots,
+		Sessions: a.sessions, FRP: a.frp, Audit: a.recorder, Screenshots: a.screenshots,
 		DataDir: opts.DataDir, UploadRoots: settings.UploadRoots, DownloadRoot: settings.DownloadRoot,
 		MaxUploadBytes: settings.MaxUploadBytes, MaxDownloadFileBytes: settings.MaxDownloadFileBytes,
 		MaxDownloadSessionBytes: settings.MaxDownloadSessionBytes, Now: opts.Now,
@@ -330,6 +339,9 @@ func (a *App) Screenshots() *audit.ScreenshotStore { return a.screenshots }
 // Sessions exposes the session manager (tests).
 func (a *App) Sessions() *session.Manager { return a.sessions }
 
+// FRP exposes the embedded frps manager (tests).
+func (a *App) FRP() *frp.Manager { return a.frp }
+
 // SetPaused toggles global pause; pausing cancels in-flight and queued calls.
 func (a *App) SetPaused(paused bool) {
 	a.mu.Lock()
@@ -380,6 +392,9 @@ func (a *App) Shutdown(ctx context.Context) {
 			_ = ln.Close()
 		}
 		a.CancelRunning()
+		if a.frp != nil {
+			a.frp.Close()
+		}
 		if a.st != nil {
 			now := a.now()
 			if sessions, err := a.st.ListSessions(); err == nil {

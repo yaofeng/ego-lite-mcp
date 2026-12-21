@@ -19,10 +19,12 @@ import (
 // Version is the IPC envelope version.
 const Version = 1
 
-// Error is a structured IPC error.
+// Error is a structured IPC error. Field optionally names the form field a
+// validation error applies to (e.g. "listen_port").
 type Error struct {
 	Code    string `json:"code"`
 	Message string `json:"message"`
+	Field   string `json:"field,omitempty"`
 }
 
 func (e *Error) Error() string {

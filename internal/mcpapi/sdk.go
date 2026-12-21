@@ -104,6 +104,9 @@ func describeTool(spec policy.ToolSpec) string {
 	if spec.Advanced {
 		return fmt.Sprintf("Advanced capability (%s, default disabled, per-key opt-in)", spec.Capability)
 	}
+	if spec.Name == "frp_access_info" {
+		return "Return the effective frps remote-access endpoints, auth method, TLS requirement and ready-to-use frpc TOML configs needed to connect an frpc client; auth.token/auth_token and the token line are only included for keys with the frp_credentials advanced capability, otherwise they are null."
+	}
 	return fmt.Sprintf("EgoLite %s tool (%s)", spec.Kind, spec.Name)
 }
 

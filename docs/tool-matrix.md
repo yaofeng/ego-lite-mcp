@@ -1,8 +1,8 @@
-# 工具矩阵（22 个 MCP 工具）
+# 工具矩阵（23 个 MCP 工具）
 
-默认 Key（核心 scopes 全开、四项高级能力关闭）暴露 18 个核心工具；开启对应高级能力后 `tools/list` 增加相应工具，全开为 22 个。`tools/call` 前按最新 Key 权限校验（批量步骤逐步重校验）。
+默认 Key（核心 scopes 全开、五项高级能力关闭）暴露 19 个核心工具；开启对应高级能力后 `tools/list` 增加相应工具/凭据字段，全开为 23 个。`tools/call` 前按最新 Key 权限校验（批量步骤逐步重校验）。
 
-## 核心工具（18）
+## 核心工具（19）
 
 | 工具 | Scope | 类型 | 说明 / 主要参数与结果 |
 | --- | --- | --- | --- |
@@ -24,8 +24,8 @@
 | `batch_steps` | `batch` | batch | 1..20 步核心工具批处理，仅允许 `navigate`/`click`/`fill`/`wait_for`/`extract`/`screenshot`；每步逐步鉴权，记录 `audit_steps`；`stop_on_error` 默认 true，后续步记 `skipped` |
 | `handoff` | `handoff` | action | 把控制权交给用户（会话 `waiting_user`），阻断 Agent 工具调用；重复调用幂等 |
 | `resume_request` | `handoff` | action | 在 `waiting_user` 创建/返回待处理恢复审批；**永不接管**；用户需在管理端显式批准 |
-
-## 高级工具（4，默认关闭，需 `advanced_ack` 开启）
+| `frp_access_info` | `read` | read | 返回已生效（applied，不含草稿）的内嵌 frps 接入信息：`frps_status`/`frps_running`、全部启用的对外接入地址与端口（`access_addresses[]`：`id`/`label`/`host`/`port`/`address`）、`auth.method`/`auth.token`、`tls.{enabled,force}`、`listen_host`/`listen_port`、`proxy_bind_host`、`allowed_ports`、`http_port`/`https_port`，以及每个接入地址可直接使用的 `frpc.configs[]`（`server_addr`/`server_port`/`auth_token`/`tls_enable`/`config_toml`）。Token 与完整 TOML 仅在 Key 具备高级能力 `frp_credentials` 时返回；否则 `auth.token`/`auth_token` 为 `null`、TOML 中为 `<restricted>`，并标 `credential_access=false`/`token_restricted=true`。尚未应用配置时返回 `ok=false`、`code=frp_not_configured` |
+## 高级能力与工具（5，默认关闭，需 `advanced_ack` 开启）
 
 | 工具 | 高级能力 | 说明 / 限制 |
 | --- | --- | --- |
@@ -33,7 +33,7 @@
 | `cdp_command` | `cdp` | 调用白名单 CDP 方法；`params` 仅允许该方法声明的字段（`selector` 1..512 字符、`depth` 0..10；`pierce`/`nodeId` 禁止），参数 ≤16 KiB，结果 ≤256 KiB；节点查询使用 `selector`，适配器在同一次调用内按需启用 DOM/CSS/Performance 并重新解析节点 |
 | `file_upload` | `file_upload` | 将 `local_path`（必须位于 `upload_roots` 内的普通文件）经独立暂存副本交给页面文件输入（`selector`/`ref`）；受 `max_upload_bytes` 限制；禁止目录/符号链接逃逸/越界路径 |
 | `file_download` | `file_download` | 触发浏览器下载（`url` 或 `selector`/`ref`），写入 `download_root/<session_id>/`；每请求独立暂存，成功且未取消且交付前权限仍有效才原子交付；受 `max_download_file_bytes`、`max_download_session_bytes` 限制；失败/取消返回 `delivered=false`、`underlying_transfer`、`request_canceled` |
-
+| `frp_access_info`（凭据字段） | `frp_credentials` | 此工具本身是 `read` 核心工具（默认可见）；`frp_credentials` 仅决定是否返回明文接入 Token 与完整 `config_toml`。未授予时仍返回地址/端口/TLS/认证方式等可生成配置的元数据，Token 为 `null`，TOML 中 `auth.token = "<restricted>"`。权限变更下次调用立即生效 |
 ## CDP 白名单（9 个方法；`Network.getCookies` 已移除）
 
 | 方法 | 允许参数 | 说明 |

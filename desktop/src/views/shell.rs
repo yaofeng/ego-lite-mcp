@@ -70,6 +70,7 @@ fn nav_icon(ws: Workspace) -> &'static str {
         Workspace::Overview => "▦",
         Workspace::Keys => "◇",
         Workspace::Settings => "☰",
+        Workspace::Tunnel => "⇄",
         Workspace::History => "◔",
     }
 }
@@ -432,6 +433,19 @@ pub(crate) fn page_header(
                         theme,
                     )
                     .on_click(cx.listener(|view, _, _, cx| view.toggle_key_wizard(cx))),
+                ));
+        }
+        Workspace::Tunnel => {
+            actions = actions
+                .child(view.record_control_flex_none(
+                    "frp-refresh",
+                    secondary_button("frp-refresh", "刷新状态", theme)
+                        .on_click(cx.listener(|view, _, _, cx| view.frp_refresh(cx))),
+                ))
+                .child(view.record_control_flex_none(
+                    "frp-header-config",
+                    secondary_button("frp-header-config", "服务端配置", theme)
+                        .on_click(cx.listener(|view, _, _, cx| view.frp_open_config(cx))),
                 ));
         }
         Workspace::Settings => {

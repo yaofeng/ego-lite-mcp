@@ -17,12 +17,15 @@ const (
 	ScopeHandoff = "handoff"
 )
 
-// Advanced capability names (one per gated tool).
+// Advanced capability names. The first four gate one advanced tool each;
+// frp_credentials allows callers of the read-scope frp_access_info tool to
+// receive the frps auth token (credential) instead of null.
 const (
-	CapPageScript   = "page_script"
-	CapCDP          = "cdp"
-	CapFileUpload   = "file_upload"
-	CapFileDownload = "file_download"
+	CapPageScript     = "page_script"
+	CapCDP            = "cdp"
+	CapFileUpload     = "file_upload"
+	CapFileDownload   = "file_download"
+	CapFRPCredentials = "frp_credentials"
 )
 
 // ToolError is a structured tool-level error returned as MCP isError result.
@@ -43,13 +46,13 @@ func ToolErr(code, message string) *ToolError {
 	return &ToolError{Code: code, Message: message}
 }
 
-// Advanced holds the four per-key advanced capability switches (all default
-// off).
+// Advanced holds the per-key advanced capability switches (all default off).
 type Advanced struct {
-	PageScript   bool `json:"page_script"`
-	CDP          bool `json:"cdp"`
-	FileUpload   bool `json:"file_upload"`
-	FileDownload bool `json:"file_download"`
+	PageScript     bool `json:"page_script"`
+	CDP            bool `json:"cdp"`
+	FileUpload     bool `json:"file_upload"`
+	FileDownload   bool `json:"file_download"`
+	FRPCredentials bool `json:"frp_credentials"`
 }
 
 // Permission is the effective permission for a key.
@@ -95,6 +98,8 @@ func capabilityEnabled(a Advanced, capability string) bool {
 		return a.FileUpload
 	case CapFileDownload:
 		return a.FileDownload
+	case CapFRPCredentials:
+		return a.FRPCredentials
 	default:
 		return false
 	}

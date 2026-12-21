@@ -11,7 +11,7 @@ CGO_ENABLED=0 go build -trimpath -o bin/egomcp ./cmd/egomcp
 CGO_ENABLED=0 go build -trimpath -o bin/testpage ./cmd/testpage
 CGO_ENABLED=0 go build -trimpath -o bin/fakeego ./testdata/fakeego
 
-# Rust 单元测试（任意主机）+ 真实 Go sidecar 四工作区集成测试
+# Rust 单元测试（任意主机）+ 真实 Go sidecar 多工作区集成测试
 cargo test --manifest-path desktop/Cargo.toml
 # 说明：tests/real_sidecar_workspaces.rs 需要 bin/egomcp 与 bin/fakeego；
 # verify-s1.sh 会先构建它们。环境无 curl 时该用例会显式打印 SKIP 行。
@@ -40,18 +40,19 @@ EGOMCP_EGO_BROWSER_PATH="$PWD/bin/fakeego" \
 | --- | --- |
 | `desktop/src/instance.rs` | PID 锁文件单实例保护（存活 PID 拒绝第二实例；死 PID/损坏锁自动回收；退出清理） |
 | `desktop/src/sidecar.rs` / `sidecar_slot.rs` | NDJSON IPC 客户端、进程生命周期、可替换 `SidecarSlot`（重启失败保留旧实例） |
-| `desktop/src/model/{app,keys,settings,audit,sessions}.rs` | 平台无关状态模型：四个工作区、请求构造（与真实 Go IPC 参数一致）、结果解析、错误展示、审批倒计时 |
-| `desktop/src/views/{overview,keys,settings,history,sessions,approval,profile_picker}.rs` | GPUI 四个工作区、审批确认框与共享 Profile 选择/新建确认弹窗 |
+| `desktop/src/model/{app,keys,settings,frp,audit,sessions}.rs` | 平台无关状态模型：五个工作区（含内网穿透）、请求构造（与真实 Go IPC 参数一致）、结果解析、错误展示、审批倒计时、frp 表单/外部地址校验与一次性 Token |
+| `desktop/src/views/{overview,keys,settings,frp,history,sessions,approval,profile_picker}.rs` | GPUI 五个工作区（内网穿透含服务/客户端/配置 tab 与确认框）、审批确认框与共享 Profile 选择/新建确认弹窗 |
 | `desktop/src/app.rs` | 窗口/托盘、单实例锁、状态轮询、事件转发（按 seq 去重排序）、操作请求派发与“执行结果”横幅、sidecar 崩溃提示与“重新启动服务” |
 | `desktop/src/brand.rs` | 确认后的 Remote Window 应用图标内嵌 PNG（侧栏 32px、托盘 32px）与解码辅助；`packaging/icons/` 存 `.icns`/`.ico` 与说明，`design/app-icon*.svg` 为源文件 |
-| `desktop/tests/real_sidecar_workspaces.rs` | 启动真实 `bin/egomcp`，用界面同一套模型请求/应用函数跑完四个工作区 |
+| `desktop/tests/real_sidecar_workspaces.rs` | 启动真实 `bin/egomcp`，用界面同一套模型请求/应用函数跑完主要工作区 |
 
-### 四个工作区与真实 IPC 方法
+### 五个工作区与真实 IPC 方法
 
 1. **概览**：`system.status`、`system.doctor`、`system.pause`；显示版本/pid/活跃子进程/ego-browser 路径、Doctor 版本与问题、接入 URL（复制到剪贴板）、全局暂停/恢复、最近事件（按 seq 严格递增、重复丢弃）。
 2. **API Key**：`profiles.list`、`profiles.create`、`keys.list`、`keys.create`、`keys.update`、`keys.rotate`、`keys.revoke`；Profile 为可输入下拉（聚焦展示已有 Profile，默认置顶、名称排序、重名附带 ID 消歧、按名称/ID 过滤，提交始终使用 Profile ID）；输入不存在的 Profile 时先确认「新建 Profile」，调用 `profiles.create`（运行时 `createProfile(name)`）成功后刷新列表并自动继续 Key 创建/保存，失败可重试；旧运行时（< 0.6.4.22）无 `createProfile` 时提示升级或手动创建后刷新；新 Profile 创建成功而后续 Key 保存失败时保留 Profile。四项高级开关默认全关、每项带风险说明；任一高级开关开启后必须勾选 `advanced_ack` 才能提交（本地+服务端双重限制）；创建/轮换的 secret 仅显示一次，复制或关闭即从模型清除；支持禁用/启用、轮换、撤销、权限编辑（Profile/域名/高级能力）。
 3. **监听与数据**：`settings.get`、`settings.update`；监听地址/端口、四种 `network_mode` 风险提示（精确文案与等级）、dev 明文确认、保留期、截图策略（session_cache/persistent/none）、上传根目录、下载根目录、大小上限、Host/Origin 白名单；显示实际 URL 与保存结果；校验/绑定错误在界面以红色错误框展示并保留旧配置。
-4. **活动历史与会话**：`audit.query`（工具/Key/会话/状态/决策筛选与游标分页）、`audit.stats`、`screenshots.get`、`sessions.list`、`sessions.get`、`audit.session`、`sessions.cancel`、`sessions.close`、`sessions.recover`、`approvals.list`、`approvals.decide`；统计卡片、请求行（脱敏参数/结果摘要）、截图预览、会话详情与审计、`waiting_user` 高亮、显式授权确认框与倒计时（任何事件都不会自动批准/拒绝；过期不可提交）。
+4. **内网穿透**：`frp.get`、`frp.refresh`、`frp.save_draft`、`frp.discard_draft`、`frp.generate_token`、`frp.apply`、`frp.start`、`frp.stop`、`frp.restart`、`frp.restore_and_start`；状态卡（状态/版本/运行计数/启动时间/错误/stale）、接入服务/客户端/服务端配置三个 tab、草稿与已生效配置、多 frpc 对外接入地址增删启停与字段级校验、Token 一次性显示、停止/重启/应用/恢复确认框；详见 `docs/frp-server.md` 与下方 PPY-49 清单。
+5. **活动历史与会话**：`audit.query`（工具/Key/会话/状态/决策筛选与游标分页）、`audit.stats`、`screenshots.get`、`sessions.list`、`sessions.get`、`audit.session`、`sessions.cancel`、`sessions.close`、`sessions.recover`、`approvals.list`、`approvals.decide`；统计卡片、请求行（脱敏参数/结果摘要）、截图预览、会话详情与审计、`waiting_user` 高亮、显式授权确认框与倒计时（任何事件都不会自动批准/拒绝；过期不可提交）。
 
 ## 3. G2 界面验收清单（Intel Mac）
 
@@ -59,7 +60,7 @@ EGOMCP_EGO_BROWSER_PATH="$PWD/bin/fakeego" \
 
 - [ ] **单实例锁**：启动实例 A 后，用相同 `EGOMCP_*` 环境再启动实例 B：B 打印 `another EgoLite MCP desktop instance is already running (pid …)` 并退出，不产生第二个 sidecar；A 的 `pgrep -P <GUI>` 仍只有 1 个 sidecar。
 - [ ] **关窗驻留/托盘**：点击窗口关闭按钮：窗口消失，GUI 与 sidecar 存活；轮询可继续；托盘“显示窗口”重新打开同一实时状态（非初始占位）；托盘“退出”后 GUI 退出码 0，无 `egomcp`/`fakeego`/GUI 残留。
-- [ ] **sidecar 崩溃提示与重新启动服务**：从 shell `kill <sidecar pid>`；窗口显示 `sidecar: 已停止（…）` 并在页头/概览出现“重新启动服务”；点击后出现新 sidecar pid，状态恢复“sidecar: 运行中”，事件区重新出现 `#1 service.started`，四个工作区自动重新加载；旧事件日志已按新流重置。
+- [ ] **sidecar 崩溃提示与重新启动服务**：从 shell `kill <sidecar pid>`；窗口显示 `sidecar: 已停止（…）` 并在页头/概览出现“重新启动服务”；点击后出现新 sidecar pid，状态恢复“sidecar: 运行中”，事件区重新出现 `#1 service.started`，五个工作区自动重新加载；旧事件日志已按新流重置。
 - [ ] **强杀 GUI**：`kill -9 <GUI pid>` 后 sidecar 在 2s 内退出（stdin EOF），无残留；下一次启动能回收死 PID 锁文件。
 - [ ] **粘贴/复制**：概览“复制 URL”与 key secret “复制并清除显示”写入系统剪贴板。
 
@@ -74,7 +75,7 @@ EGOMCP_EGO_BROWSER_PATH="$PWD/bin/fakeego" \
 ### C. API Key
 
 - [ ] 列表显示名称、id、profile、状态（启用/已禁用/已撤销）、scopes、高级能力摘要、允许域名、更新时间；点击 Key 行高亮并显示权限编辑区。
-- [ ] “新建 Key”：名称/profile/允许域名可输入（点击输入框聚焦后键盘输入/退格）；四个高级开关默认全部关闭；每个开关旁显示风险说明；打开任一开关后出现“我已阅读并确认…”勾选框，未勾选点“创建 Key”显示 `advanced_ack_required` 错误且不创建；勾选后创建成功。
+- [ ] “新建 Key”：名称/profile/允许域名可输入（点击输入框聚焦后键盘输入/退格）；五个高级开关默认全部关闭；每个开关旁显示风险说明；打开任一开关后出现“我已阅读并确认…”勾选框，未勾选点“创建 Key”显示 `advanced_ack_required` 错误且不创建；勾选后创建成功。
 - [ ] 创建成功后黄色面板显示一次性 secret 与提示“仅显示一次”；“复制并清除显示”后 secret 面板消失、剪贴板含 token，刷新列表不再出现该 secret。
 - [ ] 对选中 Key 执行“禁用 Key”→“启用 Key”：列表状态随之变化；执行“轮换 secret”：出现新的一次性 secret；“撤销 Key”：状态变为已撤销（后续可新建另一 Key 验证，勿撤销测试用主 Key 前先完成 MCP 场景）。
 - [ ] 权限编辑：开启原未启用的高级开关时，未勾选风险确认点“保存权限”显示 `advanced_ack_required`；勾选后保存成功并更新列表摘要；关闭高级开关无需 ack。
@@ -153,7 +154,7 @@ EGOMCP_EGO_BROWSER_PATH="$PWD/bin/fakeego" \
 
 ## 界面改版（方案 1 + 亮暗主题）
 
-桌面端已按定稿方案 1 改版：208px 侧栏 + 66px 页头 + 概览/API Key 与接入端/监听与权限/活动历史与会话四工作区、会话详情子页、620px 居中授权模态框；支持“跟随系统 / 浅色 / 深色”三态并持久化到 `desktop-ui.json`（默认跟随系统）。语义主题令牌、对比度门槛、外观观察者、审批框事件处理（主题切换保留草稿/焦点/倒计时；远程关闭会话或撤销 Key 取消审批时自动关框并清除等待提示）与验收工具见 `docs/desktop-theme.md` 与 `docs/acceptance/desktop-theme.md`。
+桌面端已按定稿方案 1 改版：208px 侧栏 + 66px 页头 + 概览/API Key 与接入端/监听与权限/内网穿透/活动历史与会话五工作区、会话详情子页、620px 居中授权模态框；支持“跟随系统 / 浅色 / 深色”三态并持久化到 `desktop-ui.json`（默认跟随系统）。语义主题令牌、对比度门槛、外观观察者、审批框事件处理（主题切换保留草稿/焦点/倒计时；远程关闭会话或撤销 Key 取消审批时自动关框并清除等待提示）与验收工具见 `docs/desktop-theme.md` 与 `docs/acceptance/desktop-theme.md`。
 
 
 ## 应用图标与品牌标识（2026-12-20）
@@ -258,3 +259,25 @@ EGOMCP_EGO_BROWSER_PATH="$PWD/bin/fakeego" \
 - **R-09**：请求记录展开详情的只读内容区域阻止点击冒泡（根节点 `stop_propagation`），点击键值区/参数摘要文本不再误收起当前行。
 - **R-10**：详情「展开全文/收起」包在 `flex_row` 记录容器内恢复内容宽度（实测 44px，不再整宽拉伸）；键值区改为 `min_w(150) + flex_wrap` 响应式列数（1280 为 4 列、720 为 2 列），键值文本全部带悬浮完整值 tooltip，Key/会话摘要含完整 Key ID 与会话 ID。
 - **文档/验收**：`docs/desktop-management.md` 右侧栏宽度口径修正为 `≥1000px` 300px、`760–999px` 240px；`run_row_and_detail_redesign` 增加会话详情 760/800/900/999/1000（普通与压力夹具）宽度矩阵、操作栏按钮 x 轴 bounds 与点击可达断言、760px 关闭态恢复按钮断言、工具名可见性、键值响应式列数/tooltip 与只读内容点击不折叠断言，并新增 760/800px 截图。
+
+
+## PPY-49 内网穿透（2026-12-21）
+
+- **侧栏与页头**：新增「内网穿透」工作区（位于「监听与权限」与「活动历史与会话」之间），页头提供「刷新状态」「服务端配置」；`frp.updated` 事件触发后台 `frp.get` 刷新，不覆盖最近用户操作反馈。
+- **状态与监控**：状态 `未启用/启动中/运行中/已停止/启动失败`；展示 frps 版本、本次启动时间、在线客户端/已注册服务/已下线代理（本次运行）计数、draft 同步状态、表单未保存提示、最近错误与快照 stale 提示；首次启用显示引导卡；启动失败提供「恢复上次可用配置并启动」。
+- **接入服务 tab**：列为 服务名/协议/访问入口/所属客户端/客户端连接/代理状态；访问入口明确标注「业务可达性：未检测」；空态区分 frps 未启动与运行中无服务；下方为已脱敏最近运行记录。
+- **客户端 tab**：列为 客户端/连接状态/来源地址/上线·断开/已注册全部/关联服务；显示本次运行连接过的客户端（含已断开），frps 重启后清空。
+- **服务端配置 tab**：frps 本地监听地址/端口、代理监听地址、允许端口范围、HTTP/HTTPS 入口、仅 TLS 客户端、Token 一次性面板（复制/关闭均清除界面显示）、多条 frpc 对外接入地址（启用/名称/主机/端口，可添加/移除）、保存草稿/还原草稿/校验并应用（未运行时可选应用后启动）、字段级错误内联、失败回滚恢复。停止/重启/应用/恢复均弹出确认模态框。
+- **Token 安全**：接入 Token 与 MCP API Key 独立；`frp.generate_token` 仅在当次响应返回明文（迟到响应也不落盘）；状态/事件/日志/活动历史仅见脱敏占位；MCP `frp_access_info` 仅对具备 `frp_credentials` 高级能力的 Key 返回明文，默认 Key 得到 `null` 与 `<restricted>` TOML。
+- **测试**：`desktop/src/model/frp.rs` 单测覆盖状态解析/标签/表单与外部地址字段级校验/Token 一次性；`desktop/src/model/app.rs` 覆盖 frp 请求构造、字段错误、后台刷新、一次性 Token 与 `frp.credentials` Key 校验；`desktop/src/model/keys.rs` 覆盖第五项高级能力默认关闭与 ack 要求；真实 Go sidecar 集成测试 `four_workspaces_drive_real_go_sidecar` 新增「PASS workspace.tunnel」段（`frp.get` → `frp.save_draft` → `frp.generate_token` 一次性/脱敏 → 本地与服务端字段级端口冲突 → `frp.apply` 并启动 → `frp.stop`），同时验证 IPC 错误 `field` 保留。
+
+### 手动验收清单（内网穿透）
+
+- [ ] 首次进入显示「未启用」与首次启用引导；侧栏顺序为 概览/API Key 与接入端/监听与权限/内网穿透/活动历史与会话。
+- [ ] 服务端配置 tab：生成 Token 后一次性面板显示 `egofrp_…`；复制或关闭后面板消失，仅显示脱敏状态；重新进入/刷新页面不再出现明文。
+- [ ] 填写本机监听地址（如 `127.0.0.1`）、端口、允许端口范围，添加两条启用的外部接入地址（不同 host/port），点击「校验并应用」并确认；状态变为「运行中」。
+- [ ] 分别输入通配监听地址、非法端口、越界端口范围、空主机的外部地址、与监听冲突的外部地址：错误定位到对应字段且不改变已生效配置；保存草稿不重启运行中的 frps。
+- [ ] 使用 MCP 客户端分别以默认 Key 与开启 `frp_credentials` 的 Key 调用 `frp_access_info`：默认 Key 返回全部生效地址与端口/TLS/认证方式但 token 为 `null`、TOML 为 `<restricted>`；授权 Key 返回明文 token 与每个地址可直接使用的 `config_toml`；撤销 `frp_credentials` 后下一次调用立即不再返回明文。
+- [ ] 用返回的 `config_toml` 启动 frpc 连接并注册一个 TCP 代理：接入服务 tab 显示服务名/协议/访问入口（标注业务可达性未检测）/所属客户端/客户端连接/代理状态；客户端 tab 显示连接状态与上线时间，frps 重启后离线记录清空。
+- [ ] 停止/重启/应用时出现确认框，取消不发送请求；确认后状态与结果提示正确。
+- [ ] 活动历史中 `frp_access_info` 记录的参数/结果摘要与错误文本均不含 `egofrp_` 明文；桌面日志/事件/状态响应中同样不含明文。

@@ -49,7 +49,7 @@ const schemaFileUpload = `{"type":"object","additionalProperties":false,"propert
 const schemaFileDownload = `{"type":"object","additionalProperties":false,"properties":{"browser_session_id":{"type":"string","minLength":1},"url":{"type":"string"},"selector":{"type":"string"},"ref":{"type":"string"},"snapshot_id":{"type":"string"},"timeout_ms":{"type":"integer","minimum":0,"maximum":120000}},"required":["browser_session_id"]}`
 
 var allTools = []ToolSpec{
-	// Core 18
+	// Core 19
 	{Name: "session_create", Kind: "session", Scope: ScopeSession, InputSchema: json.RawMessage(schemaEmpty)},
 	{Name: "session_list", Kind: "session", Scope: ScopeSession, InputSchema: json.RawMessage(schemaEmpty)},
 	{Name: "session_close", Kind: "session", Scope: ScopeSession, InputSchema: json.RawMessage(schemaSessionRef)},
@@ -68,6 +68,9 @@ var allTools = []ToolSpec{
 	{Name: "batch_steps", Kind: "batch", Scope: ScopeBatch, InputSchema: json.RawMessage(schemaBatchSteps)},
 	{Name: "handoff", Kind: "handoff", Scope: ScopeHandoff, InputSchema: json.RawMessage(schemaHandoff)},
 	{Name: "resume_request", Kind: "handoff", Scope: ScopeHandoff, InputSchema: json.RawMessage(schemaHandoff)},
+	// Remote access (frps) info; the auth token is only included for keys with
+	// the frp_credentials advanced capability.
+	{Name: "frp_access_info", Kind: "read", Scope: ScopeRead, InputSchema: json.RawMessage(schemaEmpty)},
 	// Advanced 4 (default disabled, per-key opt-in)
 	{Name: "page_evaluate", Kind: "advanced", Capability: CapPageScript, Advanced: true, InputSchema: json.RawMessage(schemaPageEvaluate)},
 	{Name: "cdp_command", Kind: "advanced", Capability: CapCDP, Advanced: true, InputSchema: json.RawMessage(schemaCDPCommand)},
@@ -75,7 +78,7 @@ var allTools = []ToolSpec{
 	{Name: "file_download", Kind: "advanced", Capability: CapFileDownload, Advanced: true, InputSchema: json.RawMessage(schemaFileDownload)},
 }
 
-// AllTools returns the 22-tool catalog in canonical order.
+// AllTools returns the 23-tool catalog in canonical order.
 func AllTools() []ToolSpec {
 	out := make([]ToolSpec, len(allTools))
 	copy(out, allTools)
@@ -92,7 +95,7 @@ func ToolByName(name string) (ToolSpec, bool) {
 	return ToolSpec{}, false
 }
 
-// CoreToolNames returns the 18 core tool names.
+// CoreToolNames returns the 19 core tool names.
 func CoreToolNames() []string {
 	var out []string
 	for _, t := range allTools {

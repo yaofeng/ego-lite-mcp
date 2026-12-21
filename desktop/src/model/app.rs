@@ -16,6 +16,7 @@ use super::keys::{
     ProfileDropdownState, ProfileField, ProfileLoadState, ProfileMatch, PROFILE_AMBIGUOUS_HINT,
     PROFILE_CREATED_KEY_FAILED_TEXT,
 };
+use super::frp::{FrpFormError, FrpState};
 use super::sessions::{ApprovalDialogView, SessionsState};
 use super::settings::SettingsState;
 
@@ -24,14 +25,16 @@ pub enum Workspace {
     Overview,
     Keys,
     Settings,
+    Tunnel,
     History,
 }
 
 impl Workspace {
-    pub const ALL: [Workspace; 4] = [
+    pub const ALL: [Workspace; 5] = [
         Workspace::Overview,
         Workspace::Keys,
         Workspace::Settings,
+        Workspace::Tunnel,
         Workspace::History,
     ];
 
@@ -40,6 +43,7 @@ impl Workspace {
             Workspace::Overview => "概览",
             Workspace::Keys => "API Key 与接入端",
             Workspace::Settings => "监听与权限",
+            Workspace::Tunnel => "内网穿透",
             Workspace::History => "活动历史与会话",
         }
     }
@@ -49,6 +53,7 @@ impl Workspace {
             Workspace::Overview => "overview",
             Workspace::Keys => "keys",
             Workspace::Settings => "settings",
+            Workspace::Tunnel => "tunnel",
             Workspace::History => "history",
         }
     }
@@ -75,6 +80,12 @@ pub enum TextFieldId {
     AuditTool,
     AuditKeyId,
     AuditSessionId,
+    FrpListenHost,
+    FrpListenPort,
+    FrpProxyBindHost,
+    FrpAllowedPorts,
+    FrpHttpPort,
+    FrpHttpsPort,
 }
 
 impl TextFieldId {
@@ -99,6 +110,12 @@ impl TextFieldId {
             TextFieldId::AuditTool => "audit-tool",
             TextFieldId::AuditKeyId => "audit-key-id",
             TextFieldId::AuditSessionId => "audit-session-id",
+            TextFieldId::FrpListenHost => "frp-listen-host",
+            TextFieldId::FrpListenPort => "frp-listen-port",
+            TextFieldId::FrpProxyBindHost => "frp-proxy-bind-host",
+            TextFieldId::FrpAllowedPorts => "frp-allowed-ports",
+            TextFieldId::FrpHttpPort => "frp-http-port",
+            TextFieldId::FrpHttpsPort => "frp-https-port",
         }
     }
 }
@@ -136,6 +153,15 @@ pub enum ActionId {
     ApprovalApprove,
     ApprovalReject,
     ApprovalClose,
+    FrpRefresh,
+    FrpSaveDraft,
+    FrpDiscardDraft,
+    FrpGenerateToken,
+    FrpApply,
+    FrpStart,
+    FrpStop,
+    FrpRestart,
+    FrpRestoreAndStart,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -170,6 +196,16 @@ pub enum RequestKind {
     SessionCancel { id: String },
     SessionClose { id: String },
     SessionRecover { id: String },
+    FrpGet,
+    FrpRefresh,
+    FrpSaveDraft,
+    FrpDiscardDraft,
+    FrpGenerateToken,
+    FrpApply { start: bool },
+    FrpStart,
+    FrpStop,
+    FrpRestart,
+    FrpRestoreAndStart,
 }
 
 impl RequestKind {
@@ -206,6 +242,16 @@ impl RequestKind {
             RequestKind::SessionCancel { .. } => "SessionCancel",
             RequestKind::SessionClose { .. } => "SessionClose",
             RequestKind::SessionRecover { .. } => "SessionRecover",
+            RequestKind::FrpGet => "FrpGet",
+            RequestKind::FrpRefresh => "FrpRefresh",
+            RequestKind::FrpSaveDraft => "FrpSaveDraft",
+            RequestKind::FrpDiscardDraft => "FrpDiscardDraft",
+            RequestKind::FrpGenerateToken => "FrpGenerateToken",
+            RequestKind::FrpApply { .. } => "FrpApply",
+            RequestKind::FrpStart => "FrpStart",
+            RequestKind::FrpStop => "FrpStop",
+            RequestKind::FrpRestart => "FrpRestart",
+            RequestKind::FrpRestoreAndStart => "FrpRestoreAndStart",
         }
     }
 }
@@ -476,6 +522,9 @@ struct FeedbackSnapshot {
     audit_error: Option<String>,
     sessions_last_result: Option<String>,
     sessions_error: Option<String>,
+    frp_last_result: Option<String>,
+    frp_error: Option<String>,
+    frp_error_field: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -490,6 +539,7 @@ pub struct AppModel {
     pub overview: OverviewState,
     pub keys: KeysState,
     pub settings: SettingsState,
+    pub frp: FrpState,
     pub audit: AuditState,
     pub sessions: SessionsState,
     pub connection_url: String,
@@ -551,6 +601,7 @@ impl AppModel {
             overview: OverviewState::default(),
             keys: KeysState::new(),
             settings: SettingsState::new(),
+            frp: FrpState::new(),
             audit: AuditState::new(),
             sessions: SessionsState::new(),
             connection_url: String::new(),
@@ -601,6 +652,7 @@ impl AppModel {
             Workspace::Overview => "概览",
             Workspace::Keys => "API Key",
             Workspace::Settings => "监听与权限",
+            Workspace::Tunnel => "内网穿透",
             Workspace::History => "活动历史",
         }
     }
@@ -622,6 +674,16 @@ impl AppModel {
             | RequestKind::KeyUpdate
             | RequestKind::KeyRevoke { .. } => "API Key",
             RequestKind::SettingsGet | RequestKind::SettingsUpdate => "监听与权限",
+            RequestKind::FrpGet
+            | RequestKind::FrpRefresh
+            | RequestKind::FrpSaveDraft
+            | RequestKind::FrpDiscardDraft
+            | RequestKind::FrpGenerateToken
+            | RequestKind::FrpApply { .. }
+            | RequestKind::FrpStart
+            | RequestKind::FrpStop
+            | RequestKind::FrpRestart
+            | RequestKind::FrpRestoreAndStart => "内网穿透",
             RequestKind::AuditQuery
             | RequestKind::AuditNextPage
             | RequestKind::AuditPrevPage
@@ -859,6 +921,12 @@ impl AppModel {
             TextFieldId::AuditTool => self.audit.filter_form.tool.clone(),
             TextFieldId::AuditKeyId => self.audit.filter_form.key_id.clone(),
             TextFieldId::AuditSessionId => self.audit.filter_form.session_id.clone(),
+            TextFieldId::FrpListenHost => self.frp.form.listen_host.clone(),
+            TextFieldId::FrpListenPort => self.frp.form.listen_port.clone(),
+            TextFieldId::FrpProxyBindHost => self.frp.form.proxy_bind_host.clone(),
+            TextFieldId::FrpAllowedPorts => self.frp.form.allowed_ports.clone(),
+            TextFieldId::FrpHttpPort => self.frp.form.http_port.clone(),
+            TextFieldId::FrpHttpsPort => self.frp.form.https_port.clone(),
         }
     }
 
@@ -885,8 +953,25 @@ impl AppModel {
             TextFieldId::AuditTool => &mut self.audit.filter_form.tool,
             TextFieldId::AuditKeyId => &mut self.audit.filter_form.key_id,
             TextFieldId::AuditSessionId => &mut self.audit.filter_form.session_id,
+            TextFieldId::FrpListenHost => &mut self.frp.form.listen_host,
+            TextFieldId::FrpListenPort => &mut self.frp.form.listen_port,
+            TextFieldId::FrpProxyBindHost => &mut self.frp.form.proxy_bind_host,
+            TextFieldId::FrpAllowedPorts => &mut self.frp.form.allowed_ports,
+            TextFieldId::FrpHttpPort => &mut self.frp.form.http_port,
+            TextFieldId::FrpHttpsPort => &mut self.frp.form.https_port,
         };
         edit(buffer);
+        if matches!(
+            id,
+            TextFieldId::FrpListenHost
+                | TextFieldId::FrpListenPort
+                | TextFieldId::FrpProxyBindHost
+                | TextFieldId::FrpAllowedPorts
+                | TextFieldId::FrpHttpPort
+                | TextFieldId::FrpHttpsPort
+        ) {
+            self.frp.on_form_edited();
+        }
     }
 
     /// Apply one key event to a text buffer; returns true when the text changed.
@@ -1480,6 +1565,127 @@ impl AppModel {
         })
     }
 
+    pub fn frp_get_request() -> RequestSpec {
+        RequestSpec {
+            method: "frp.get",
+            origin: RequestOrigin::User,
+            seq: 0,
+            params: json!({}),
+            kind: RequestKind::FrpGet,
+        }
+    }
+
+    pub fn frp_refresh_request() -> RequestSpec {
+        RequestSpec {
+            method: "frp.refresh",
+            origin: RequestOrigin::User,
+            seq: 0,
+            params: json!({}),
+            kind: RequestKind::FrpRefresh,
+        }
+    }
+
+    pub fn frp_save_draft_request(&self) -> Result<RequestSpec, FrpFormError> {
+        self.frp.validate(false)?;
+        let params = self.frp.form_params()?;
+        Ok(RequestSpec {
+            method: "frp.save_draft",
+            origin: RequestOrigin::User,
+            seq: 0,
+            params,
+            kind: RequestKind::FrpSaveDraft,
+        })
+    }
+
+    pub fn frp_discard_draft_request() -> RequestSpec {
+        RequestSpec {
+            method: "frp.discard_draft",
+            origin: RequestOrigin::User,
+            seq: 0,
+            params: json!({}),
+            kind: RequestKind::FrpDiscardDraft,
+        }
+    }
+
+    pub fn frp_generate_token_request() -> RequestSpec {
+        RequestSpec {
+            method: "frp.generate_token",
+            origin: RequestOrigin::User,
+            seq: 0,
+            params: json!({}),
+            kind: RequestKind::FrpGenerateToken,
+        }
+    }
+
+    pub fn frp_apply_request(&self, start: bool) -> Result<RequestSpec, FrpFormError> {
+        self.frp.validate(true)?;
+        let params = self.frp.form_params()?;
+        let mut params = params;
+        if let Some(obj) = params.as_object_mut() {
+            obj.insert("start".to_string(), json!(start));
+        }
+        Ok(RequestSpec {
+            method: "frp.apply",
+            origin: RequestOrigin::User,
+            seq: 0,
+            params,
+            kind: RequestKind::FrpApply { start },
+        })
+    }
+
+    pub fn frp_start_request() -> RequestSpec {
+        RequestSpec {
+            method: "frp.start",
+            origin: RequestOrigin::User,
+            seq: 0,
+            params: json!({}),
+            kind: RequestKind::FrpStart,
+        }
+    }
+
+    pub fn frp_stop_request() -> RequestSpec {
+        RequestSpec {
+            method: "frp.stop",
+            origin: RequestOrigin::User,
+            seq: 0,
+            params: json!({}),
+            kind: RequestKind::FrpStop,
+        }
+    }
+
+    pub fn frp_restart_request() -> RequestSpec {
+        RequestSpec {
+            method: "frp.restart",
+            origin: RequestOrigin::User,
+            seq: 0,
+            params: json!({}),
+            kind: RequestKind::FrpRestart,
+        }
+    }
+
+    pub fn frp_restore_and_start_request() -> RequestSpec {
+        RequestSpec {
+            method: "frp.restore_and_start",
+            origin: RequestOrigin::User,
+            seq: 0,
+            params: json!({}),
+            kind: RequestKind::FrpRestoreAndStart,
+        }
+    }
+
+    fn frp_apply_feedback(value: &Value) -> String {
+        let state = value.get("state").unwrap_or(value);
+        let status = state.get("status").and_then(Value::as_str).unwrap_or("");
+        let running = state.get("running").and_then(Value::as_bool).unwrap_or(false);
+        if running || status == "running" {
+            "已校验并应用配置，frps 运行中".to_string()
+        } else if status == "disabled" {
+            "已校验并应用配置".to_string()
+        } else {
+            "已校验并应用配置（frps 已停止，可点击启动服务）".to_string()
+        }
+    }
+
     pub fn initial_refresh_requests(&mut self) -> Vec<RequestSpec> {
         let mut out = vec![
             Self::doctor_request().background(),
@@ -1488,6 +1694,7 @@ impl AppModel {
             Self::profiles_request().background(),
             Self::sessions_list_request().background(),
             Self::approvals_list_request().background(),
+            Self::frp_get_request().background(),
         ];
         out.push(self.audit_query_request().background());
         out.push(self.audit_stats_request().background());
@@ -1549,6 +1756,8 @@ impl AppModel {
             }
         } else if event.event == "keys.updated" {
             specs.push(Self::keys_list_request().background());
+        } else if event.event == "frp.updated" {
+            specs.push(Self::frp_get_request().background());
         } else if event.event == "settings.updated" || event.event == "service.updated" {
             specs.push(Self::status_request().background());
             specs.push(Self::settings_get_request().background());
@@ -1685,6 +1894,7 @@ impl AppModel {
             Workspace::Overview => self.overview.error.as_deref(),
             Workspace::Keys => self.keys.error.as_deref(),
             Workspace::Settings => self.settings.error.as_deref(),
+            Workspace::Tunnel => self.frp.error.as_deref(),
             Workspace::History => self
                 .sessions
                 .error
@@ -1717,6 +1927,17 @@ impl AppModel {
     /// Bumps the sequence guard so late responses from earlier requests cannot
     /// overwrite it.
     pub fn record_local_failure(&mut self, workspace: Workspace, message: impl Into<String>) {
+        self.record_local_failure_field(workspace, None, message);
+    }
+
+    /// Record a local validation/error failure with an optional localized
+    /// field id (used by the 内网穿透 form and server field errors).
+    pub fn record_local_failure_field(
+        &mut self,
+        workspace: Workspace,
+        field: Option<String>,
+        message: impl Into<String>,
+    ) {
         self.next_request_seq += 1;
         let seq = self.next_request_seq;
         self.last_feedback_seq = seq;
@@ -1733,6 +1954,7 @@ impl AppModel {
             Workspace::Overview => self.overview.set_error(message),
             Workspace::Keys => self.keys.set_error(message),
             Workspace::Settings => self.settings.set_error(message),
+            Workspace::Tunnel => self.frp.set_error_with_field(field, message),
             Workspace::History => {
                 self.audit.set_error(message.clone());
                 self.sessions.set_error(message);
@@ -1742,7 +1964,7 @@ impl AppModel {
 
     // ---- result application -------------------------------------------------
 
-    fn fail(&mut self, kind: &RequestKind, message: String) {
+    fn fail(&mut self, kind: &RequestKind, message: String, field: Option<String>) {
         self.last_error = Some(message.clone());
         self.last_action = Some(format!("操作失败：{message}"));
         self.last_action_is_error = true;
@@ -1771,6 +1993,18 @@ impl AppModel {
             }
             RequestKind::SettingsGet | RequestKind::SettingsUpdate => {
                 self.settings.set_error(message)
+            }
+            RequestKind::FrpGet
+            | RequestKind::FrpRefresh
+            | RequestKind::FrpSaveDraft
+            | RequestKind::FrpDiscardDraft
+            | RequestKind::FrpGenerateToken
+            | RequestKind::FrpApply { .. }
+            | RequestKind::FrpStart
+            | RequestKind::FrpStop
+            | RequestKind::FrpRestart
+            | RequestKind::FrpRestoreAndStart => {
+                self.frp.set_error_with_field(field, message)
             }
             RequestKind::AuditQuery
             | RequestKind::AuditNextPage
@@ -2018,6 +2252,82 @@ impl AppModel {
                 self.sessions.apply_recover_result(value)?;
                 Ok(self.sessions.last_result.clone())
             }
+            RequestKind::FrpGet => {
+                self.frp.apply_state_value(value, false)?;
+                Ok(None)
+            }
+            RequestKind::FrpRefresh => {
+                self.frp.apply_state_value(value, false)?;
+                self.frp.error = None;
+                self.frp.error_field = None;
+                let msg = format!("已刷新内网穿透状态：{}", self.frp.status_label());
+                self.frp.last_result = Some(msg.clone());
+                Ok(Some(msg))
+            }
+            RequestKind::FrpSaveDraft => {
+                self.frp.apply_state_value(value, true)?;
+                self.frp.error = None;
+                self.frp.error_field = None;
+                let msg = "已保存配置草稿（运行配置不变）".to_string();
+                self.frp.last_result = Some(msg.clone());
+                Ok(Some(msg))
+            }
+            RequestKind::FrpDiscardDraft => {
+                self.frp.apply_state_value(value, true)?;
+                self.frp.error = None;
+                self.frp.error_field = None;
+                let msg = "已还原配置草稿".to_string();
+                self.frp.last_result = Some(msg.clone());
+                Ok(Some(msg))
+            }
+            RequestKind::FrpGenerateToken => {
+                self.frp.apply_generate_token_result(value)?;
+                self.frp.error = None;
+                self.frp.error_field = None;
+                let msg = "已生成 frpc 接入令牌（仅显示一次，已写入配置草稿）".to_string();
+                self.frp.last_result = Some(msg.clone());
+                Ok(Some(msg))
+            }
+            RequestKind::FrpApply { .. } => {
+                self.frp.apply_state_value(value, true)?;
+                self.frp.error = None;
+                self.frp.error_field = None;
+                let msg = Self::frp_apply_feedback(value);
+                self.frp.last_result = Some(msg.clone());
+                Ok(Some(msg))
+            }
+            RequestKind::FrpStart => {
+                self.frp.apply_state_value(value, false)?;
+                self.frp.error = None;
+                self.frp.error_field = None;
+                let msg = "frps 已启动".to_string();
+                self.frp.last_result = Some(msg.clone());
+                Ok(Some(msg))
+            }
+            RequestKind::FrpStop => {
+                self.frp.apply_state_value(value, false)?;
+                self.frp.error = None;
+                self.frp.error_field = None;
+                let msg = "frps 已停止，客户端无法接入".to_string();
+                self.frp.last_result = Some(msg.clone());
+                Ok(Some(msg))
+            }
+            RequestKind::FrpRestart => {
+                self.frp.apply_state_value(value, false)?;
+                self.frp.error = None;
+                self.frp.error_field = None;
+                let msg = "frps 已按当前配置重启".to_string();
+                self.frp.last_result = Some(msg.clone());
+                Ok(Some(msg))
+            }
+            RequestKind::FrpRestoreAndStart => {
+                self.frp.apply_state_value(value, true)?;
+                self.frp.error = None;
+                self.frp.error_field = None;
+                let msg = "已恢复上次可用配置并启动 frps".to_string();
+                self.frp.last_result = Some(msg.clone());
+                Ok(Some(msg))
+            }
         }
     }
 
@@ -2037,6 +2347,9 @@ impl AppModel {
             audit_error: self.audit.error.clone(),
             sessions_last_result: self.sessions.last_result.clone(),
             sessions_error: self.sessions.error.clone(),
+            frp_last_result: self.frp.last_result.clone(),
+            frp_error: self.frp.error.clone(),
+            frp_error_field: self.frp.error_field.clone(),
         }
     }
 
@@ -2055,6 +2368,9 @@ impl AppModel {
         self.audit.error = snap.audit_error;
         self.sessions.last_result = snap.sessions_last_result;
         self.sessions.error = snap.sessions_error;
+        self.frp.last_result = snap.frp_last_result;
+        self.frp.error = snap.frp_error;
+        self.frp.error_field = snap.frp_error_field;
     }
 
     fn domains_for(kind: &RequestKind) -> Vec<&'static str> {
@@ -2073,6 +2389,16 @@ impl AppModel {
             RequestKind::ProfilesList => vec!["keys_profiles"],
             RequestKind::ProfileCreate { .. } => vec!["profile_create"],
             RequestKind::SettingsGet | RequestKind::SettingsUpdate => vec!["settings"],
+            RequestKind::FrpGet
+            | RequestKind::FrpRefresh
+            | RequestKind::FrpSaveDraft
+            | RequestKind::FrpDiscardDraft
+            | RequestKind::FrpGenerateToken
+            | RequestKind::FrpApply { .. }
+            | RequestKind::FrpStart
+            | RequestKind::FrpStop
+            | RequestKind::FrpRestart
+            | RequestKind::FrpRestoreAndStart => vec!["frp"],
             RequestKind::AuditQuery
             | RequestKind::AuditNextPage
             | RequestKind::AuditPrevPage
@@ -2240,6 +2566,16 @@ impl AppModel {
                 let state = sess.get("state").and_then(Value::as_str).unwrap_or("unknown");
                 Some(format!("已恢复会话 {id}（state={state}）"))
             }
+            RequestKind::FrpGet => None,
+            RequestKind::FrpRefresh => Some("已刷新内网穿透状态".into()),
+            RequestKind::FrpSaveDraft => Some("已保存配置草稿（运行配置不变）".into()),
+            RequestKind::FrpDiscardDraft => Some("已还原配置草稿".into()),
+            RequestKind::FrpGenerateToken => Some("已生成 frpc 接入令牌（仅显示一次）".into()),
+            RequestKind::FrpApply { .. } => Some(Self::frp_apply_feedback(value)),
+            RequestKind::FrpStart => Some("frps 已启动".into()),
+            RequestKind::FrpStop => Some("frps 已停止".into()),
+            RequestKind::FrpRestart => Some("frps 已按当前配置重启".into()),
+            RequestKind::FrpRestoreAndStart => Some("已恢复上次可用配置并启动 frps".into()),
         }
     }
 
@@ -2302,9 +2638,21 @@ impl AppModel {
                                     Ok(message) => message.or_else(|| self.derive_feedback(&kind, &value)),
                                     Err(err) => {
                                         self.restore_feedback(before);
-                                        self.fail(&kind, err);
+                                        self.fail(&kind, err, None);
                                         Some(String::new())
                                     }
+                                }
+                            }
+                            RequestKind::FrpGenerateToken => {
+                                if let Some(token) = value
+                                    .get("token")
+                                    .and_then(Value::as_str)
+                                    .filter(|t| !t.trim().is_empty())
+                                {
+                                    self.frp.one_time_token = Some(token.to_string());
+                                    Some("已生成 frpc 接入令牌（仅显示一次）".into())
+                                } else {
+                                    self.derive_feedback(&kind, &value)
                                 }
                             }
                             _ => self.derive_feedback(&kind, &value),
@@ -2342,7 +2690,7 @@ impl AppModel {
                         }
                         Err(err) => {
                             if feedback_allowed {
-                                self.fail(&kind, err);
+                                self.fail(&kind, err, None);
                                 if seq > 0 {
                                     self.last_feedback_seq = seq;
                                 }
@@ -2362,6 +2710,10 @@ impl AppModel {
                 }
             }
             Err(err) => {
+                let error_field = match &err {
+                    SidecarError::Remote(e) => e.field.clone(),
+                    _ => None,
+                };
                 if matches!(kind, RequestKind::ProfileCreate { .. }) {
                     let (unsupported, reason) = match &err {
                         SidecarError::Remote(e) => {
@@ -2406,7 +2758,7 @@ impl AppModel {
                             }
                         }
                         if !handled {
-                            self.fail(&kind, err.to_string());
+                            self.fail(&kind, err.to_string(), error_field);
                         }
                         if seq > 0 {
                             self.last_feedback_seq = seq;
@@ -2590,6 +2942,7 @@ mod tests {
         model.apply_result(
             RequestKind::SettingsUpdate,
             Err(SidecarError::Remote(crate::ipc::IpcError {
+                field: None,
                 code: "listen_failed".into(),
                 message: "address already in use".into(),
             })),
@@ -2648,6 +3001,7 @@ mod tests {
         model.apply_response(
             &detail_fail,
             Err(SidecarError::Remote(crate::ipc::IpcError {
+                field: None,
                 code: "sidecar_unavailable".into(),
                 message: "sidecar is not running".into(),
             })),
@@ -2675,6 +3029,7 @@ mod tests {
         clean.apply_response(
             &failed,
             Err(SidecarError::Remote(crate::ipc::IpcError {
+                field: None,
                 code: "sidecar_unavailable".into(),
                 message: "sidecar is not running".into(),
             })),
@@ -2695,6 +3050,7 @@ mod tests {
         clean.apply_response(
             &audit,
             Err(SidecarError::Remote(crate::ipc::IpcError {
+                field: None,
                 code: "sidecar_unavailable".into(),
                 message: "sidecar is not running".into(),
             })),
@@ -2789,6 +3145,7 @@ mod tests {
         model.apply_response(
             &save_err,
             Err(SidecarError::Remote(crate::ipc::IpcError {
+                field: None,
                 code: "listen_failed".into(),
                 message: "late failure".into(),
             })),
@@ -2846,6 +3203,7 @@ mod tests {
         model.apply_response(
             &bg_get3,
             Err(SidecarError::Remote(crate::ipc::IpcError {
+                field: None,
                 code: "store_unavailable".into(),
                 message: "background failure".into(),
             })),
@@ -3076,7 +3434,7 @@ mod tests {
 
         // A background failure does not clobber user feedback either.
         let bad = model.issue_request(AppModel::overview_recent_request().background());
-        model.apply_response(&bad, Err(SidecarError::Remote(crate::ipc::IpcError { code: "x".into(), message: "y".into() })));
+        model.apply_response(&bad, Err(SidecarError::Remote(crate::ipc::IpcError { field: None, code: "x".into(), message: "y".into() })));
         assert_eq!(model.last_action, last_action);
         assert_eq!(model.last_error, last_error);
     }
@@ -3169,6 +3527,7 @@ mod tests {
         model.apply_response(
             &failing,
             Err(SidecarError::Remote(crate::ipc::IpcError {
+                field: None,
                 code: "listen_failed".into(),
                 message: "address already in use".into(),
             })),
@@ -3431,7 +3790,7 @@ mod tests {
     }
 
     fn remote_error(code: &str, message: &str) -> SidecarError {
-        SidecarError::Remote(crate::ipc::IpcError { code: code.into(), message: message.into() })
+        SidecarError::Remote(crate::ipc::IpcError { field: None, code: code.into(), message: message.into() })
     }
 
     #[test]
@@ -4096,4 +4455,140 @@ mod tests {
         let dlg = model.keys.profile_dialog.as_ref().expect("empty runtime list still offers create");
         assert_eq!(dlg.input, "Blank");
     }
+
+    fn frp_state_json(status: &str, applied: Value) -> Value {
+        json!({
+            "state": {
+                "status": status,
+                "running": status == "running",
+                "dirty": false,
+                "applied": applied,
+                "draft": {
+                    "listen_host": "127.0.0.1", "listen_port": 7000,
+                    "proxy_bind_host": "127.0.0.1", "tls_force": true,
+                    "allowed_ports": "6000-6100", "http_port": 0, "https_port": 0,
+                    "external_addresses": [
+                        {"id": "addr_1", "label": "公网入口", "host": "frp.example.com", "port": 7000, "enabled": true}
+                    ]
+                },
+                "token_configured": true,
+                "token_masked": "••••••••••••",
+                "version": "0.72.1",
+                "proxies": [],
+                "clients": [],
+                "metrics": {"online_clients": 0, "registered_proxies": 0, "offline_proxies": 0},
+                "events": []
+            }
+        })
+    }
+
+    #[test]
+    fn test_frp_workspace_request_builders_and_field_errors() {
+        let mut model = AppModel::default();
+        assert_eq!(Workspace::ALL.len(), 5);
+        assert_eq!(Workspace::Tunnel.label(), "内网穿透");
+        assert_eq!(Workspace::Tunnel.id(), "tunnel");
+        let initial = model.initial_refresh_requests();
+        assert!(initial.iter().any(|s| s.method == "frp.get"));
+        let ev = Event { v: IPC_VERSION, event: "frp.updated".into(), seq: 9, data: Some(json!({"action": "apply"})) };
+        let specs = model.background_specs_for_event(&ev);
+        assert_eq!(specs.len(), 1);
+        assert_eq!(specs[0].method, "frp.get");
+        assert_eq!(specs[0].origin, RequestOrigin::Background);
+
+        // Local validation localizes fields before any IPC request.
+        model.frp.form.listen_host = "0.0.0.0".into();
+        let err = model.frp_save_draft_request().expect_err("wildcard rejected");
+        assert_eq!(err.field, "listen_host");
+        model.workspace = Workspace::Tunnel;
+        model.record_local_failure_field(Workspace::Tunnel, Some(err.field.clone()), err.message.clone());
+        assert_eq!(model.frp.error_field.as_deref(), Some("listen_host"));
+        assert!(model.workspace_error().unwrap().contains("通配"));
+        assert!(model.global_error_banner().is_none(), "inline error not duplicated");
+
+        // Restore valid form, add external address and build draft/apply specs.
+        model.frp.form.listen_host = "127.0.0.1".into();
+        model.frp.form.listen_port = "7000".into();
+        model.frp.form.proxy_bind_host = "127.0.0.1".into();
+        model.frp.form.allowed_ports = "6000-6100".into();
+        model.frp.add_address();
+        model.frp.form.external_addresses[0].host = "frp.example.com".into();
+        model.frp.form.external_addresses[0].port = "7000".into();
+        model.frp.form.external_addresses[0].label = "公网".into();
+        let draft = model.frp_save_draft_request().expect("draft spec");
+        assert_eq!(draft.method, "frp.save_draft");
+        assert_eq!(draft.params["external_addresses"][0]["host"], "frp.example.com");
+
+        // Apply requires a generated token.
+        let err = model.frp_apply_request(true).expect_err("token required");
+        assert_eq!(err.field, "token");
+
+        // Simulate generated token + state response, then build apply request.
+        let state = frp_state_json("stopped", json!(null));
+        model.frp.apply_state_value(&state, true).expect("state");
+        model.frp.apply_generate_token_result(&json!({"state": state["state"], "token": "egofrp_secret_once"})).expect("token");
+        assert_eq!(model.frp.one_time_token.as_deref(), Some("egofrp_secret_once"));
+        assert!(model.frp.token_configured);
+        model.frp.on_form_edited();
+        let apply = model.frp_apply_request(true).expect("apply spec");
+        assert_eq!(apply.method, "frp.apply");
+        assert_eq!(apply.params["start"], true);
+        assert_eq!(apply.params["external_addresses"][0]["port"], 7000);
+
+        // Apply error carries field localization and keeps the draft/form.
+        let req = model.issue_request(apply);
+        model.apply_response(
+            &req,
+            Err(SidecarError::Remote(crate::ipc::IpcError {
+                field: Some("listen_port".into()),
+                code: "frp_port_conflict".into(),
+                message: "监听端口冲突".into(),
+            })),
+        );
+        assert_eq!(model.frp.error_field.as_deref(), Some("listen_port"));
+        assert!(model.frp.error.as_deref().unwrap().contains("端口冲突"));
+        assert_eq!(model.frp.form.listen_port, "7000");
+        assert!(model.frp.form_dirty);
+
+        // Background state refresh updates status/metrics without clobbering
+        // the unsaved local form draft.
+        let failed = frp_state_json("failed", json!({
+            "listen_host": "127.0.0.1", "listen_port": 7000, "proxy_bind_host": "127.0.0.1",
+            "token_configured": true, "tls_force": true, "allowed_ports": "6000-6100",
+            "http_port": 0, "https_port": 0, "external_addresses": []
+        }));
+        let bg = model.issue_request(AppModel::frp_get_request().background());
+        model.frp.form.listen_port = "7001".into();
+        model.frp.on_form_edited();
+        model.apply_response(&bg, Ok(failed));
+        assert_eq!(model.frp.status_label(), "启动失败");
+        assert_eq!(model.frp.form.listen_port, "7001");
+        assert!(model.frp.form_dirty);
+
+        // Successful apply syncs the form from the server draft and emits
+        // normal success feedback.
+        let ok = frp_state_json("running", json!({
+            "listen_host": "127.0.0.1", "listen_port": 7000, "proxy_bind_host": "127.0.0.1",
+            "token_configured": true, "tls_force": true, "allowed_ports": "6000-6100",
+            "http_port": 0, "https_port": 0, "external_addresses": [
+                {"id": "addr_1", "label": "公网入口", "host": "frp.example.com", "port": 7000, "enabled": true}
+            ]
+        }));
+        let apply2 = model.issue_request(model.frp_apply_request(true).expect("apply2"));
+        model.apply_response(&apply2, Ok(ok));
+        assert_eq!(model.frp.status_label(), "运行中");
+        assert!(!model.frp.form_dirty);
+        assert_eq!(model.frp.form.external_addresses.len(), 1);
+        assert!(model.last_action.as_deref().unwrap().contains("已校验并应用配置"));
+        assert!(model.frp.error.is_none());
+
+        // Late background refresh cannot clear one-time token side effect.
+        let token_req = model.issue_request(AppModel::frp_generate_token_request());
+        let bg2 = model.issue_request(AppModel::frp_get_request().background());
+        model.apply_response(&bg2, Ok(frp_state_json("running", json!(null))));
+        model.apply_response(&token_req, Ok(json!({"state": frp_state_json("running", json!(null))["state"], "token": "egofrp_late_secret"})));
+        assert_eq!(model.frp.one_time_token.as_deref(), Some("egofrp_late_secret"));
+        assert!(model.last_action.as_deref().unwrap().contains("接入令牌"));
+    }
+
 }

@@ -32,6 +32,7 @@
 | --- | --- |
 | MCP Streamable HTTP 2026-07-28（无状态） | 已实现并通过 fakeego e2e 与真机 MCP 12 步验收；需要 `Mcp-Method`/`Mcp-Name`/`_meta` |
 | MCP 2025-11-25 / 2025-06-18 / 2025-03-26（有状态 `Mcp-Session-Id`） | 已实现；2025-06-18 状态流在 e2e 中验证 |
+| 内嵌 frps / frpc 接入（PPY-49） | 已实现：官方 `fatedier/frp v0.72.1` 以 Go 库内嵌，默认关闭；桌面端「内网穿透」工作区（草稿/已生效、多 frpc 对外接入地址、状态/客户端/代理、Token 一次性）；MCP `frp_access_info` 返回生效地址/端口/认证/TLS/完整 frpc 配置，`frp_credentials` 高级能力控制 Token 可见性；审计/日志/事件/IPC 脱敏。当前 19 核心/23 总工具。验证见 `docs/frp-server.md` §5 |
 | Claude Code | **2.1.347 已实测全链路通过（`75b0a04` 32/32）**：HTTP 直连与回环 HTTPS 反向代理均通过；隔离 `CLAUDE_CONFIG_DIR`；HTTPS 自定义 CA 经 **`NODE_EXTRA_CA_CERTS`** 注入（未注入报 `UNABLE_TO_VERIFY_LEAF_SIGNATURE`，注入后 Connected）；GPUI History 页**显式审批点击**恢复（非 IPC 自动批准，审计 `session.resumed` `actor=local_user`）；审计 2026-07-28/stateless；详见 `docs/clients.md` §3、`docs/acceptance/clients.md` |
 | Codex | **0.148.0-alpha.9 自带 app-server 客户端直连通过（33/33）**：`codex mcp add --url ... --bearer-token-env-var EGOLITE_TOKEN`（`config.toml` 用 `bearer_token_env_var`），`mcpServerStatus/list` 列出 18 核心工具、`mcpServer/tool/call` 完成 17 步全链路（审计 2025-06-18/stateful，管理 IPC 批准）；**模型驱动在隔离无登录环境为 `blocked_missing_openai_login`（401）**，需已登录 OpenAI 环境补测；详见 `docs/clients.md` §4、`docs/acceptance/clients.md` |
 | 本机 HTTPS 反向代理 | **回环自签 CA 代理已实测**：`reverse_proxy` + `allowed_hosts/allowed_origins`；curl/Python MCP、Claude Code（`NODE_EXTRA_CA_CERTS`）+ GPUI 审批、坏 Host/Origin 403、暂停 403/恢复 200、停止后直连拒绝/代理 502；审计 stateless 2026-07-28 成功；**真实跨主机/VPN 未覆盖**（双主机复测步骤见 `docs/clients.md` §3.4） |

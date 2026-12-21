@@ -145,6 +145,12 @@ pub fn parse_text_field(key: &str) -> Option<TextFieldId> {
         "audit-tool" => TextFieldId::AuditTool,
         "audit-key-id" => TextFieldId::AuditKeyId,
         "audit-session-id" => TextFieldId::AuditSessionId,
+        "frp-listen-host" => TextFieldId::FrpListenHost,
+        "frp-listen-port" => TextFieldId::FrpListenPort,
+        "frp-proxy-bind-host" => TextFieldId::FrpProxyBindHost,
+        "frp-allowed-ports" => TextFieldId::FrpAllowedPorts,
+        "frp-http-port" => TextFieldId::FrpHttpPort,
+        "frp-https-port" => TextFieldId::FrpHttpsPort,
         _ => return None,
     })
 }

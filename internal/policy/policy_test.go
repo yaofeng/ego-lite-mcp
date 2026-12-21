@@ -16,11 +16,11 @@ func names(tools []ToolSpec) []string {
 	return out
 }
 
-func TestDefaultKeySurfaceIs18Core0Advanced(t *testing.T) {
+func TestDefaultKeySurfaceIs19Core0Advanced(t *testing.T) {
 	p := DefaultPermission("Default")
 	tools := EffectiveTools(p)
-	if len(tools) != 18 {
-		t.Fatalf("effective tools = %d, want 18: %v", len(tools), names(tools))
+	if len(tools) != 19 {
+		t.Fatalf("effective tools = %d, want 19: %v", len(tools), names(tools))
 	}
 	adv := map[string]bool{}
 	for _, n := range AdvancedToolNames() {
@@ -31,8 +31,8 @@ func TestDefaultKeySurfaceIs18Core0Advanced(t *testing.T) {
 			t.Errorf("advanced tool %s must not be visible by default", tool.Name)
 		}
 	}
-	if len(AllTools()) != 22 {
-		t.Errorf("catalog size = %d, want 22", len(AllTools()))
+	if len(AllTools()) != 23 {
+		t.Errorf("catalog size = %d, want 23", len(AllTools()))
 	}
 	if got := len(StandardScopes()); got != 5 {
 		t.Errorf("standard scopes = %d, want 5", got)
@@ -48,7 +48,7 @@ func TestScopeMatrix(t *testing.T) {
 		want  []string
 	}{
 		{ScopeSession, []string{"session_close", "session_create", "session_list"}},
-		{ScopeRead, []string{"extract", "page_info", "screenshot", "snapshot", "tabs_list", "wait_for"}},
+		{ScopeRead, []string{"extract", "frp_access_info", "page_info", "screenshot", "snapshot", "tabs_list", "wait_for"}},
 		{ScopeAction, []string{"click", "fill", "navigate", "tab_close", "tab_new", "tab_select"}},
 		{ScopeBatch, []string{"batch_steps"}},
 		{ScopeHandoff, []string{"handoff", "resume_request"}},
@@ -94,8 +94,8 @@ func TestAdvancedMatrix(t *testing.T) {
 		if !reflect.DeepEqual(gotAdv, want) {
 			t.Errorf("mask %04b: advanced tools = %v, want %v", mask, gotAdv, want)
 		}
-		if len(tools) != 18+len(want) {
-			t.Errorf("mask %04b: total tools = %d, want %d", mask, len(tools), 18+len(want))
+		if len(tools) != 19+len(want) {
+			t.Errorf("mask %04b: total tools = %d, want %d", mask, len(tools), 19+len(want))
 		}
 	}
 }
@@ -142,7 +142,7 @@ func TestParseStoredPermissionDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse: %v", err)
 	}
-	if len(p.Scopes) != 0 || p.Advanced.PageScript || p.Advanced.CDP || p.Advanced.FileUpload || p.Advanced.FileDownload {
+	if len(p.Scopes) != 0 || p.Advanced.PageScript || p.Advanced.CDP || p.Advanced.FileUpload || p.Advanced.FileDownload || p.Advanced.FRPCredentials {
 		t.Errorf("empty stored permission must default to no scopes and all advanced false: %+v", p)
 	}
 	scopes, adv, domains, err := MarshalPermission(DefaultPermission("P1"))

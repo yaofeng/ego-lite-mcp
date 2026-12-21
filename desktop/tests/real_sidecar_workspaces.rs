@@ -424,7 +424,91 @@ fn four_workspaces_drive_real_go_sidecar() {
     assert_eq!(model.settings.effective_url(), format!("http://127.0.0.1:{port}/mcp"));
     eprintln!("PASS workspace.settings: get/update/risk/error display/rollback/external_url: {}", model.settings.risk().title);
 
-    // ---- workspace 4: 活动历史与会话 (MCP session + approvals + audit) -----
+    // ---- workspace 4: 内网穿透 (draft/apply/token once/start/stop) ----------
+    model.workspace = Workspace::Tunnel;
+    run_spec(&sidecar, &mut model, AppModel::frp_get_request()).expect("frp.get");
+    assert_eq!(model.frp.status_label(), "未启用");
+    let frp_listen_port = free_port();
+    let external_port = if frp_listen_port == 17000 { 17001 } else { 17000 };
+    {
+        let frp = &mut model.frp;
+        frp.form.listen_host = "127.0.0.1".into();
+        frp.form.listen_port = frp_listen_port.to_string();
+        frp.form.proxy_bind_host = "127.0.0.1".into();
+        frp.form.allowed_ports = "6100-6110".into();
+        frp.form.http_port.clear();
+        frp.form.https_port.clear();
+        frp.form.tls_force = true;
+        frp.add_address();
+        frp.form.external_addresses[0].label = "主入口".into();
+        frp.form.external_addresses[0].host = "frp.example.com".into();
+        frp.form.external_addresses[0].port = external_port.to_string();
+        frp.form.external_addresses[0].enabled = true;
+        frp.on_form_edited();
+    }
+    let save_spec = model.frp_save_draft_request().expect("frp.save_draft spec");
+    let saved = run_spec(&sidecar, &mut model, save_spec).expect("frp.save_draft");
+    assert!(!saved.to_string().contains("egofrp_"), "state must not expose token plaintext");
+    assert!(!model.frp.token_configured);
+    assert!(model.frp.applied.is_none());
+    assert_eq!(model.frp.form.external_addresses.len(), 1);
+
+    let gen_spec = model.issue_request(AppModel::frp_generate_token_request());
+    let gen_res = sidecar
+        .request(gen_spec.method, gen_spec.params.clone())
+        .expect("frp.generate_token");
+    let generated_token = gen_res["token"].as_str().expect("one-time token").to_string();
+    assert!(generated_token.starts_with("egofrp_"));
+    assert!(!gen_res["state"].to_string().contains(&generated_token), "state payload must be redacted");
+    model.apply_response(&gen_spec, Ok(gen_res));
+    assert_eq!(model.frp.one_time_token.as_deref(), Some(generated_token.as_str()));
+    assert!(model.frp.token_configured);
+    assert!(model.frp.token_masked.contains('•'));
+    assert!(model.frp.take_one_time_token().is_some());
+    assert!(model.frp.one_time_token.is_none());
+
+    // Local validation rejects duplicate ports and localizes the field.
+    model.frp.form.http_port = frp_listen_port.to_string();
+    model.frp.on_form_edited();
+    let local_conflict = model.frp_apply_request(false).expect_err("duplicate port rejected locally");
+    assert_eq!(local_conflict.field, "http_port");
+    model.frp.form.http_port.clear();
+    model.frp.on_form_edited();
+
+    // Server-side bind conflict (port occupied by another process) keeps the
+    // draft/form and comes back with a field-localized sidecar error.
+    let busy = TcpListener::bind("127.0.0.1:0").expect("busy listener");
+    let busy_port = busy.local_addr().unwrap().port();
+    if busy_port == 17000 || busy_port == 17001 || (6100..=6110).contains(&busy_port) {
+        drop(busy);
+    } else {
+        model.frp.form.listen_port = busy_port.to_string();
+        model.frp.on_form_edited();
+        let busy_spec = model.frp_apply_request(true).expect("busy spec");
+        let busy_err = run_spec(&sidecar, &mut model, busy_spec).expect_err("busy port must fail");
+        assert!(busy_err.contains("frp_port_in_use") || busy_err.contains("已被占用"), "{busy_err}");
+        assert_eq!(model.frp.error_field.as_deref(), Some("listen_port"));
+        assert_eq!(model.frp.form.listen_port, busy_port.to_string());
+        assert!(model.frp.applied.is_none());
+        drop(busy);
+        model.frp.form.listen_port = frp_listen_port.to_string();
+        model.frp.on_form_edited();
+    }
+
+    let apply_spec = model.frp_apply_request(true).expect("frp.apply spec");
+    let applied = run_spec(&sidecar, &mut model, apply_spec).expect("frp.apply start");
+    assert_eq!(applied["state"]["running"], true, "frps should start: {applied}");
+    assert_eq!(model.frp.status_label(), "运行中");
+    assert_eq!(model.frp.applied.as_ref().map(|c| c.external_addresses.len()), Some(1));
+    assert!(model.frp.state_last_error.is_empty());
+    let stop_spec = AppModel::frp_stop_request();
+    let stopped = run_spec(&sidecar, &mut model, stop_spec).expect("frp.stop");
+    assert_eq!(stopped["state"]["running"], false);
+    assert!(!model.frp.running);
+    assert_eq!(model.frp.status_label(), "已停止");
+    eprintln!("PASS workspace.tunnel: frp.get/save_draft/token once/field error/apply+start/stop");
+
+    // ---- workspace 5: 活动历史与会话 (MCP session + approvals + audit) -----
     model.workspace = Workspace::History;
     let created = mcp_tool(port, &token, "session_create", json!({})).expect("MCP session_create");
     let sid = created["session_id"].as_str().expect("session id").to_string();
@@ -572,6 +656,7 @@ fn four_workspaces_drive_real_go_sidecar() {
     model.apply_response(
         &failed_detail,
         Err(SidecarError::Remote(IpcError {
+            field: None,
             code: "sidecar_unavailable".into(),
             message: "sidecar is not running".into(),
         })),

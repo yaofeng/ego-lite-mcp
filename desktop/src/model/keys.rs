@@ -15,6 +15,7 @@ pub struct AdvancedCaps {
     pub cdp: bool,
     pub file_upload: bool,
     pub file_download: bool,
+    pub frp_credentials: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -23,6 +24,7 @@ pub enum AdvancedCap {
     CDP,
     FileUpload,
     FileDownload,
+    FrpCredentials,
 }
 
 pub struct AdvancedCapInfo {
@@ -32,7 +34,7 @@ pub struct AdvancedCapInfo {
     pub risk: &'static str,
 }
 
-pub const ADVANCED_CAPS: [AdvancedCapInfo; 4] = [
+pub const ADVANCED_CAPS: [AdvancedCapInfo; 5] = [
     AdvancedCapInfo {
         cap: AdvancedCap::PageScript,
         key: "page_script",
@@ -57,11 +59,21 @@ pub const ADVANCED_CAPS: [AdvancedCapInfo; 4] = [
         title: "文件下载 file_download",
         risk: "允许触发浏览器下载并将下载内容交付到配置的下载根目录。",
     },
+    AdvancedCapInfo {
+        cap: AdvancedCap::FrpCredentials,
+        key: "frp_credentials",
+        title: "内网穿透凭据 frp_credentials",
+        risk: "允许通过 frp_access_info 读取 frps 接入 Token 并生成完整 frpc 配置；仅授予需要配置内网穿透客户端的调用方。",
+    },
 ];
 
 impl AdvancedCaps {
     pub fn any(&self) -> bool {
-        self.page_script || self.cdp || self.file_upload || self.file_download
+        self.page_script
+            || self.cdp
+            || self.file_upload
+            || self.file_download
+            || self.frp_credentials
     }
 
     pub fn get(&self, cap: AdvancedCap) -> bool {
@@ -70,6 +82,7 @@ impl AdvancedCaps {
             AdvancedCap::CDP => self.cdp,
             AdvancedCap::FileUpload => self.file_upload,
             AdvancedCap::FileDownload => self.file_download,
+            AdvancedCap::FrpCredentials => self.frp_credentials,
         }
     }
 
@@ -79,6 +92,7 @@ impl AdvancedCaps {
             AdvancedCap::CDP => self.cdp = enabled,
             AdvancedCap::FileUpload => self.file_upload = enabled,
             AdvancedCap::FileDownload => self.file_download = enabled,
+            AdvancedCap::FrpCredentials => self.frp_credentials = enabled,
         }
     }
 
@@ -88,6 +102,7 @@ impl AdvancedCaps {
             || (self.cdp && !previous.cdp)
             || (self.file_upload && !previous.file_upload)
             || (self.file_download && !previous.file_download)
+            || (self.frp_credentials && !previous.frp_credentials)
     }
 
     pub fn summary(&self) -> String {
@@ -1446,6 +1461,7 @@ mod tests {
         assert!(!wizard.advanced.cdp);
         assert!(!wizard.advanced.file_upload);
         assert!(!wizard.advanced.file_download);
+        assert!(!wizard.advanced.frp_credentials);
         assert!(!wizard.advanced_ack, "risk acknowledgement defaults unchecked");
 
         let mut state = KeysState::new();
