@@ -68,7 +68,7 @@ class Suite:
         )
         return ok
 
-    def start(self, tag, width=1280, height=800, screen="overview", driver=None):
+    def start(self, tag, width=1280, height=800, screen="overview", driver=None, frp=None):
         tmp = tempfile.mkdtemp(prefix="ppy52-" + tag + "-")
         self.tmp_dirs.append(tmp)
         data = os.path.join(tmp, "data")
@@ -78,9 +78,15 @@ class Suite:
             "TMPDIR": tmp,
             "EGOMCP_DESKTOP_LOCK": os.path.join(tmp, "desktop.lock"),
         }
+        fixture = self.fixture
+        if frp is not None:
+            fx = copy.deepcopy(self.fx)
+            fx["frp"] = frp
+            fixture = Path(tmp) / "fixture.json"
+            fixture.write_text(json.dumps(fx, ensure_ascii=False), encoding="utf-8")
         return uite.Driver(
             driver or self.driver,
-            fixture=str(self.fixture),
+            fixture=str(fixture),
             screen=screen,
             env_extra=env,
             log_path=str(self.logs / (tag + ".stderr.log")),
@@ -95,12 +101,28 @@ class Suite:
             raise AssertionError("missing control bounds: " + key)
         return b
 
+    def check_columns_aligned(self, name, cb, header_prefix, row_prefix, columns=6, tol=0.6):
+        header = [self.rect(cb, "%s-col-%d" % (header_prefix, i)) for i in range(columns)]
+        row = [self.rect(cb, "%s-col-%d" % (row_prefix, i)) for i in range(columns)]
+        ok = all(
+            abs(h["x0"] - r["x0"]) <= tol and abs(h["x1"] - r["x1"]) <= tol
+            for h, r in zip(header, row)
+        )
+        self.check(
+            name,
+            ok,
+            {
+                "header": [[round(b["x0"], 2), round(b["x1"], 2)] for b in header],
+                "row": [[round(b["x0"], 2), round(b["x1"], 2)] for b in row],
+            },
+        )
+
     def click_ctrl(self, d, key):
         cb = d.layout()["control_bounds"]
         b = self.rect(cb, key)
         d.click((b["x0"] + b["x1"]) / 2, (b["y0"] + b["y1"]) / 2)
 
-    def enter_tunnel(self, d):
+    def enter_tunnel(self, d, frp=None):
         """Navigate to Tunnel and settle the page-entry background refresh
         issued by main's auto-refresh, so later event refreshes are not
         deduplicated against a never-answered fixture request."""
@@ -112,7 +134,10 @@ class Suite:
                 r for r in st["model_meta"]["requests"] if r["kind"] == "FrpGet"
             ]
             if reqs:
-                d.respond(reqs[-1]["seq"], self.clean_frp(self.frp_fixture))
+                d.respond(
+                    reqs[-1]["seq"],
+                    self.clean_frp(self.frp_fixture if frp is None else frp),
+                )
 
     def measure_tunnel_layout(self, driver, width, height, tag, shot_name=None):
         """Measure status panel, tab bar, and services card geometry from the
@@ -273,9 +298,15 @@ class Suite:
                 {"drag": cb["drag-header"], "restart": cb["frp-restart"]},
             )
             self.check(
-                "history_only.toggle_visible_collapsed_table_absent",
+                "history_only.services_current_header_with_empty_state",
                 "frp-history-services-toggle" in cb
-                and "frp-services-current-table" not in cb
+                and "frp-services-current-table" in cb
+                and "frp-services-current-header" in cb
+                and "frp-services-current-empty" in cb
+                and "frp-services-current-row-0" not in cb
+                and all(
+                    "frp-services-current-header-col-%d" % i in cb for i in range(6)
+                )
                 and "frp-services-history-table" not in cb,
                 list(cb.keys()),
             )
@@ -298,9 +329,16 @@ class Suite:
             )
             cb = d.layout()["control_bounds"]
             self.check(
-                "history_only.clients_toggle_only",
+                "history_only.clients_current_header_with_empty_state",
                 "frp-history-clients-toggle" in cb
-                and "frp-clients-current-table" not in cb
+                and "frp-clients-current-table" in cb
+                and "frp-clients-current-header" in cb
+                and "frp-clients-current-empty" in cb
+                and "frp-clients-current-row-0" not in cb
+                and all(
+                    "frp-clients-current-header-col-%d" % i in cb for i in range(6)
+                )
+                and "frp-clients-history-table" not in cb
                 and "frp-history-services-toggle" not in cb,
                 list(cb.keys()),
             )
@@ -318,8 +356,14 @@ class Suite:
             )
             cb = d.layout()["control_bounds"]
             self.check(
-                "history_only.clients_history_table_visible",
-                "frp-clients-history-table" in cb,
+                "history_only.clients_history_rows_without_header",
+                "frp-clients-current-header" in cb
+                and "frp-clients-history-table" in cb
+                and "frp-clients-history-row-0" in cb
+                and "frp-clients-history-row-0-col-0" in cb
+                and "frp-clients-history-header" not in cb
+                and self.rect(cb, "frp-clients-history-row-0")["y0"]
+                <= self.rect(cb, "frp-clients-history-table")["y0"] + 1.0,
                 list(cb.keys()),
             )
             d.shot(str(self.shots / "s1-1280-clients-expanded.png"))
@@ -364,6 +408,18 @@ class Suite:
                 "history_only.keyboard_enter_expands",
                 st["frp"]["services_history_expanded"] is True,
                 st["frp"],
+            )
+            cb = d.layout()["control_bounds"]
+            self.check(
+                "history_only.services_history_rows_without_header",
+                "frp-services-current-header" in cb
+                and "frp-services-history-table" in cb
+                and "frp-services-history-row-0" in cb
+                and "frp-services-history-row-0-col-0" in cb
+                and "frp-services-history-header" not in cb
+                and self.rect(cb, "frp-services-history-row-0")["y0"]
+                <= self.rect(cb, "frp-services-history-table")["y0"] + 1.0,
+                list(cb.keys()),
             )
             d.shot(str(self.shots / "s1-1280-services-expanded.png"))
             d.cmd("key shift-tab")
@@ -703,6 +759,16 @@ class Suite:
                 toggle["x0"] >= 230 and toggle["x1"] <= 698 and abs(toggle["h"] - 36.0) < 1.0,
                 toggle,
             )
+            self.check(
+                "narrow.services_current_header_and_empty_visible",
+                "frp-services-current-header" in cb
+                and "frp-services-current-empty" in cb
+                and "frp-services-current-row-0" not in cb
+                and self.rect(cb, "frp-services-current-empty")["x0"] >= 230
+                and self.rect(cb, "frp-services-current-empty")["x1"] <= 698,
+                {"controls": sorted(cb.keys()),
+                 "empty": cb.get("frp-services-current-empty")},
+            )
             d.shot(str(self.shots / "s3-720-services-collapsed.png"))
 
             self.click_ctrl(d, "frp-history-services-toggle")
@@ -719,6 +785,18 @@ class Suite:
                 table2["x0"] >= 230 and table2["x1"] <= 698 and table2["w"] > 300,
                 table2,
             )
+            self.check(
+                "narrow.services_history_rows_without_header",
+                "frp-services-history-row-0" in cb
+                and "frp-services-history-header" not in cb,
+                list(cb.keys()),
+            )
+            self.check_columns_aligned(
+                "narrow.services_history_columns_align_current_header",
+                cb,
+                "frp-services-current-header",
+                "frp-services-history-row-0",
+            )
             d.shot(str(self.shots / "s3-720-services-expanded.png"))
 
             self.click_ctrl(d, "frp-tab-clients")
@@ -729,7 +807,33 @@ class Suite:
                 toggle["x0"] >= 230 and toggle["x1"] <= 698,
                 toggle,
             )
+            self.check(
+                "narrow.clients_current_header_and_empty_visible",
+                "frp-clients-current-header" in cb
+                and "frp-clients-current-empty" in cb
+                and "frp-clients-current-row-0" not in cb
+                and self.rect(cb, "frp-clients-current-empty")["x0"] >= 230
+                and self.rect(cb, "frp-clients-current-empty")["x1"] <= 698,
+                {"controls": sorted(cb.keys()),
+                 "empty": cb.get("frp-clients-current-empty")},
+            )
             d.shot(str(self.shots / "s3-720-clients-collapsed.png"))
+
+            self.click_ctrl(d, "frp-history-clients-toggle")
+            cb = d.layout()["control_bounds"]
+            self.check(
+                "narrow.clients_history_rows_without_header",
+                "frp-clients-history-row-0" in cb
+                and "frp-clients-history-header" not in cb,
+                list(cb.keys()),
+            )
+            self.check_columns_aligned(
+                "narrow.clients_history_columns_align_current_header",
+                cb,
+                "frp-clients-current-header",
+                "frp-clients-history-row-0",
+            )
+            d.shot(str(self.shots / "s3-720-clients-expanded.png"))
 
             self.click_ctrl(d, "frp-stop")
             st = d.state()
@@ -739,6 +843,198 @@ class Suite:
                 st["frp"]["pending_confirm"],
             )
             d.cmd("key escape")
+        finally:
+            d.quit()
+
+    def run_table_header_states(self):
+        """Header and empty-state handling when both groups are empty and when
+        current and history rows both exist; also checks narrow-window column
+        alignment of history rows against the current table header."""
+        base = copy.deepcopy(self.frp_fixture)
+
+        empty = copy.deepcopy(base)
+        empty.update(
+            {
+                "running": True,
+                "status": "running",
+                "proxies": [],
+                "clients": [],
+                "metrics": {"online_clients": 0, "registered_proxies": 0, "offline_proxies": 0},
+                "events": [],
+                "active_tab": "services",
+            }
+        )
+        d = self.start("h-empty", frp=empty)
+        try:
+            d.theme("light")
+            self.enter_tunnel(d, frp=empty)
+            st = d.state()
+            self.check(
+                "headers_both_empty.services_state_empty",
+                st["frp"]["proxies_count"] == 0
+                and st["frp"]["clients_count"] == 0
+                and st["frp"]["services_current"] == []
+                and st["frp"]["services_history"] == []
+                and st["frp"]["clients_current"] == []
+                and st["frp"]["clients_history"] == [],
+                st["frp"],
+            )
+            cb = d.layout()["control_bounds"]
+            self.check(
+                "headers_both_empty.services_header_and_empty_copy",
+                "frp-services-current-table" in cb
+                and "frp-services-current-header" in cb
+                and "frp-services-current-empty" in cb
+                and "frp-services-current-row-0" not in cb
+                and all(
+                    "frp-services-current-header-col-%d" % i in cb for i in range(6)
+                )
+                and "frp-history-services-toggle" not in cb
+                and "frp-services-history-table" not in cb
+                and "frp-services-history-header" not in cb,
+                list(cb.keys()),
+            )
+            d.shot(str(self.shots / "h-720-empty-services.png"))
+
+            self.click_ctrl(d, "frp-tab-clients")
+            cb = d.layout()["control_bounds"]
+            self.check(
+                "headers_both_empty.clients_header_and_empty_copy",
+                "frp-clients-current-table" in cb
+                and "frp-clients-current-header" in cb
+                and "frp-clients-current-empty" in cb
+                and "frp-clients-current-row-0" not in cb
+                and all(
+                    "frp-clients-current-header-col-%d" % i in cb for i in range(6)
+                )
+                and "frp-history-clients-toggle" not in cb
+                and "frp-clients-history-table" not in cb
+                and "frp-clients-history-header" not in cb,
+                list(cb.keys()),
+            )
+            d.shot(str(self.shots / "h-720-empty-clients.png"))
+        finally:
+            d.quit()
+
+        mixed = copy.deepcopy(base)
+        mixed["proxies"][0].update(
+            {
+                "state": "online",
+                "entry": "127.0.0.1:6001",
+                "entry_available": True,
+                "registered": True,
+                "client_online": True,
+                "conns": 1,
+            }
+        )
+        mixed["clients"][0].update(
+            {
+                "online": True,
+                "disconnected_at": 0,
+                "last_connected_at": 1797606000,
+                "registered": 1,
+                "total": 2,
+            }
+        )
+        history_client = copy.deepcopy(mixed["clients"][0])
+        history_client.update(
+            {
+                "key": "c2",
+                "name": "home-pc",
+                "client_id": "cli-2",
+                "run_id": "run-2",
+                "hostname": "home-pc",
+                "online": False,
+                "first_connected_at": 1797604800,
+                "last_connected_at": 1797604800,
+                "disconnected_at": 1797605700,
+                "registered": 0,
+                "total": 0,
+            }
+        )
+        mixed["clients"].append(history_client)
+        mixed["metrics"] = {
+            "online_clients": 1,
+            "registered_proxies": 1,
+            "offline_proxies": 1,
+        }
+        mixed["events"] = []
+        mixed["active_tab"] = "services"
+        d = self.start("h-mixed", width=720, height=900, frp=mixed)
+        try:
+            d.theme("light")
+            self.enter_tunnel(d, frp=mixed)
+            st = d.state()
+            self.check(
+                "headers_mixed.groups",
+                [p["name"] for p in st["frp"]["services_current"]] == ["legacy-ssh"]
+                and [p["name"] for p in st["frp"]["services_history"]] == ["legacy-web"]
+                and [c["name"] for c in st["frp"]["clients_current"]] == ["office-mac"]
+                and [c["name"] for c in st["frp"]["clients_history"]] == ["home-pc"],
+                st["frp"],
+            )
+            cb = d.layout()["control_bounds"]
+            self.check(
+                "headers_mixed.services_current_header_with_rows",
+                "frp-services-current-table" in cb
+                and "frp-services-current-header" in cb
+                and "frp-services-current-row-0" in cb
+                and "frp-services-current-empty" not in cb
+                and "frp-history-services-toggle" in cb
+                and all(
+                    "frp-services-current-header-col-%d" % i in cb for i in range(6)
+                ),
+                list(cb.keys()),
+            )
+            self.click_ctrl(d, "frp-history-services-toggle")
+            cb = d.layout()["control_bounds"]
+            self.check(
+                "headers_mixed.services_history_rows_without_header",
+                "frp-services-current-header" in cb
+                and "frp-services-history-table" in cb
+                and "frp-services-history-row-0" in cb
+                and "frp-services-history-header" not in cb,
+                list(cb.keys()),
+            )
+            self.check_columns_aligned(
+                "headers_mixed.services_history_columns_align_current_header",
+                cb,
+                "frp-services-current-header",
+                "frp-services-history-row-0",
+            )
+            d.shot(str(self.shots / "h-720-mixed-services.png"))
+
+            self.click_ctrl(d, "frp-tab-clients")
+            cb = d.layout()["control_bounds"]
+            self.check(
+                "headers_mixed.clients_current_header_with_rows",
+                "frp-clients-current-table" in cb
+                and "frp-clients-current-header" in cb
+                and "frp-clients-current-row-0" in cb
+                and "frp-clients-current-empty" not in cb
+                and "frp-history-clients-toggle" in cb
+                and all(
+                    "frp-clients-current-header-col-%d" % i in cb for i in range(6)
+                ),
+                list(cb.keys()),
+            )
+            self.click_ctrl(d, "frp-history-clients-toggle")
+            cb = d.layout()["control_bounds"]
+            self.check(
+                "headers_mixed.clients_history_rows_without_header",
+                "frp-clients-current-header" in cb
+                and "frp-clients-history-table" in cb
+                and "frp-clients-history-row-0" in cb
+                and "frp-clients-history-header" not in cb,
+                list(cb.keys()),
+            )
+            self.check_columns_aligned(
+                "headers_mixed.clients_history_columns_align_current_header",
+                cb,
+                "frp-clients-current-header",
+                "frp-clients-history-row-0",
+            )
+            d.shot(str(self.shots / "h-720-mixed-clients.png"))
         finally:
             d.quit()
 
@@ -783,8 +1079,11 @@ class Suite:
                 cb.get("frp-start"),
             )
             self.check(
-                "extra.stopped.original_empty_state",
-                "frp-services-current-table" not in cb
+                "extra.stopped.current_header_with_empty_state",
+                "frp-services-current-table" in cb
+                and "frp-services-current-header" in cb
+                and "frp-services-current-empty" in cb
+                and "frp-services-current-row-0" not in cb
                 and "frp-history-services-toggle" not in cb,
                 list(cb.keys()),
             )
@@ -1123,6 +1422,7 @@ def main():
         suite.run_history_only()
         suite.run_refresh_reonline()
         suite.run_narrow()
+        suite.run_table_header_states()
         suite.run_extra_states()
         suite.run_metric_layout_regression()
         if args.baseline_driver:

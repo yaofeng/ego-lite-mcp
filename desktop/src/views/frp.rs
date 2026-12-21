@@ -585,25 +585,72 @@ fn history_toggle(
     .into_any_element()
 }
 
-fn services_table_header(theme: &Theme) -> Div {
-    div()
+/// Record the painted horizontal bounds of a row/header's direct children in
+/// acceptance builds so table column alignment can be measured without
+/// altering the production layout tree.
+fn record_child_columns(view: &AppView, prefix: &str, element: Div) -> Div {
+    #[cfg(feature = "acceptance")]
+    {
+        let controls = view.control_bounds.clone();
+        let prefix = prefix.to_string();
+        element.on_children_prepainted(move |children, _window, _cx| {
+            let mut controls = controls.borrow_mut();
+            for (index, bounds) in children.iter().enumerate() {
+                controls.insert(format!("{prefix}-{index}"), *bounds);
+            }
+        })
+    }
+    #[cfg(not(feature = "acceptance"))]
+    {
+        let _ = (view, prefix);
+        element
+    }
+}
+
+fn table_empty_state(title: &str, hint: Option<&str>, theme: &Theme) -> Div {
+    let mut empty = div()
+        .w_full()
+        .py(px(18.0))
+        .flex()
+        .flex_col()
+        .gap(px(4.0))
+        .items_center()
+        .child(muted(title, theme));
+    if let Some(hint) = hint {
+        empty = empty.child(faint(hint, theme));
+    }
+    empty
+}
+
+fn services_table_header(view: &AppView, column_prefix: &str, theme: &Theme) -> Div {
+    let header = div()
+        .w_full()
         .flex()
         .flex_row()
         .items_center()
         .gap(px(8.0))
         .px(px(10.0))
-        .py(px(6.0))
+        .py(px(5.0))
         .bg(rgb(theme.surface_alt))
+        .border_1()
+        .border_color(rgb(theme.surface_alt))
         .rounded(px(8.0))
         .child(faint("服务名", theme).flex_1().min_w(px(120.0)))
         .child(faint("协议", theme).w(px(52.0)).flex_none())
         .child(faint("访问入口", theme).flex_1().min_w(px(170.0)))
         .child(faint("所属客户端", theme).flex_1().min_w(px(110.0)))
         .child(faint("客户端连接", theme).w(px(78.0)).flex_none())
-        .child(faint("代理状态", theme).w(px(72.0)).flex_none())
+        .child(faint("代理状态", theme).w(px(72.0)).flex_none());
+    record_child_columns(view, column_prefix, header)
 }
 
-fn service_row(frp: &FrpState, proxy: &FrpProxyView, theme: &Theme) -> Div {
+fn service_row(
+    view: &AppView,
+    frp: &FrpState,
+    proxy: &FrpProxyView,
+    column_prefix: &str,
+    theme: &Theme,
+) -> Div {
     let protocol = proxy_protocol_label(proxy);
     let entry = if proxy.entry.trim().is_empty() {
         "—".to_string()
@@ -629,6 +676,64 @@ fn service_row(frp: &FrpState, proxy: &FrpProxyView, theme: &Theme) -> Div {
     };
     let proxy_state = proxy_state_label(proxy);
     let proxy_tone = proxy_state_tone(proxy);
+    let columns = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(8.0))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(120.0))
+                .truncate()
+                .text_size(px(12.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(theme.text))
+                .child(proxy.name.clone()),
+        )
+        .child(
+            div()
+                .w(px(52.0))
+                .flex_none()
+                .text_size(px(12.0))
+                .text_color(rgb(theme.text))
+                .child(protocol),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(170.0))
+                .flex()
+                .flex_col()
+                .gap(px(1.0))
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(rgb(theme.text))
+                        .truncate()
+                        .child(entry),
+                )
+                .child(faint(entry_note, theme)),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(110.0))
+                .truncate()
+                .text_size(px(12.0))
+                .text_color(rgb(theme.text))
+                .child(client_name),
+        )
+        .child(
+            status_pill(conn_label, conn_tone, theme)
+                .flex_none()
+                .w(px(78.0)),
+        )
+        .child(
+            status_pill(proxy_state, proxy_tone, theme)
+                .flex_none()
+                .w(px(72.0)),
+        );
     let mut row = div()
         .p(px(10.0))
         .bg(rgb(theme.surface))
@@ -638,66 +743,7 @@ fn service_row(frp: &FrpState, proxy: &FrpProxyView, theme: &Theme) -> Div {
         .flex()
         .flex_col()
         .gap(px(5.0))
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(8.0))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(120.0))
-                        .truncate()
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(theme.text))
-                        .child(proxy.name.clone()),
-                )
-                .child(
-                    div()
-                        .w(px(52.0))
-                        .flex_none()
-                        .text_size(px(12.0))
-                        .text_color(rgb(theme.text))
-                        .child(protocol),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(170.0))
-                        .flex()
-                        .flex_col()
-                        .gap(px(1.0))
-                        .child(
-                            div()
-                                .text_size(px(12.0))
-                                .text_color(rgb(theme.text))
-                                .truncate()
-                                .child(entry),
-                        )
-                        .child(faint(entry_note, theme)),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(110.0))
-                        .truncate()
-                        .text_size(px(12.0))
-                        .text_color(rgb(theme.text))
-                        .child(client_name),
-                )
-                .child(
-                    status_pill(conn_label, conn_tone, theme)
-                        .flex_none()
-                        .w(px(78.0)),
-                )
-                .child(
-                    status_pill(proxy_state, proxy_tone, theme)
-                        .flex_none()
-                        .w(px(72.0)),
-                ),
-        )
+        .child(record_child_columns(view, column_prefix, columns))
         .child(faint(
             format!(
                 "当前连接 {} · 今日流量 入 {} B / 出 {} B · 最近启动 {} · 最近关闭 {}",
@@ -715,41 +761,34 @@ fn service_row(frp: &FrpState, proxy: &FrpProxyView, theme: &Theme) -> Div {
     row
 }
 
-fn services_table(frp: &FrpState, proxies: &[&FrpProxyView], theme: &Theme) -> Div {
-    let mut table = div()
-        .min_w(px(FRP_TABLE_MIN_WIDTH))
-        .flex()
-        .flex_col()
-        .gap(px(8.0))
-        .child(services_table_header(theme));
-    for proxy in proxies {
-        table = table.child(service_row(frp, proxy, theme));
-    }
-    table
-}
-
-fn clients_table_header(theme: &Theme) -> Div {
-    div()
+fn clients_table_header(view: &AppView, column_prefix: &str, theme: &Theme) -> Div {
+    let header = div()
+        .w_full()
         .flex()
         .flex_row()
         .items_center()
         .gap(px(8.0))
         .px(px(10.0))
-        .py(px(6.0))
+        .py(px(5.0))
         .bg(rgb(theme.surface_alt))
+        .border_1()
+        .border_color(rgb(theme.surface_alt))
         .rounded(px(8.0))
         .child(faint("客户端", theme).flex_1().min_w(px(150.0)))
         .child(faint("连接状态", theme).w(px(76.0)).flex_none())
         .child(faint("来源地址", theme).flex_1().min_w(px(110.0)))
         .child(faint("上线 / 断开", theme).flex_1().min_w(px(150.0)))
         .child(faint("已注册 / 全部", theme).w(px(92.0)).flex_none())
-        .child(faint("关联服务", theme).flex_1().min_w(px(130.0)))
+        .child(faint("关联服务", theme).flex_1().min_w(px(130.0)));
+    record_child_columns(view, column_prefix, header)
 }
 
 fn client_row(
+    view: &AppView,
     frp: &FrpState,
     client: &FrpClientView,
     offset: i64,
+    column_prefix: &str,
     theme: &Theme,
 ) -> Div {
     let state_label = client_state_label(client);
@@ -801,7 +840,7 @@ fn client_row(
     } else {
         services.join("、")
     };
-    div()
+    let row = div()
         .p(px(10.0))
         .bg(rgb(theme.surface))
         .border_1()
@@ -846,20 +885,8 @@ fn client_row(
                 .text_color(rgb(theme.text_muted))
                 .truncate()
                 .child(services_text),
-        )
-}
-
-fn clients_table(frp: &FrpState, clients: &[&FrpClientView], offset: i64, theme: &Theme) -> Div {
-    let mut table = div()
-        .min_w(px(FRP_TABLE_MIN_WIDTH))
-        .flex()
-        .flex_col()
-        .gap(px(8.0))
-        .child(clients_table_header(theme));
-    for client in clients {
-        table = table.child(client_row(frp, client, offset, theme));
-    }
-    table
+        );
+    record_child_columns(view, column_prefix, row)
 }
 
 fn section_divider(theme: &Theme) -> Div {
@@ -889,43 +916,61 @@ fn services_tab(
                 .child(subheading("接入服务", theme))
                 .child(faint(format!("当前 {}", current.len()), theme)),
         );
-    if frp.proxies.is_empty() {
-        let hint = if !frp.running {
-            "尚未启动 frps 或暂无服务。启动服务后，frpc 客户端注册的代理会显示在这里。"
+    let empty_copy = if frp.proxies.is_empty() {
+        if !frp.running {
+            (
+                "暂无接入服务",
+                Some("尚未启动 frps 或暂无服务。启动服务后，frpc 客户端注册的代理会显示在这里。"),
+            )
         } else {
-            "暂无已注册服务。请使用桌面端“服务端配置”或 MCP frp_access_info 生成 frpc 配置并启动客户端。"
-        };
-        return card.child(
-            div()
-                .py(px(18.0))
-                .flex()
-                .flex_col()
-                .gap(px(4.0))
-                .items_center()
-                .child(muted("暂无接入服务", theme))
-                .child(faint(hint, theme)),
-        );
-    }
-    if current.is_empty() {
-        card = card.child(
-            div()
-                .w_full()
-                .py(px(18.0))
-                .flex()
-                .flex_col()
-                .items_center()
-                .child(muted("当前暂无已注册服务", theme)),
-        );
+            (
+                "暂无接入服务",
+                Some("暂无已注册服务。请使用桌面端“服务端配置”或 MCP frp_access_info 生成 frpc 配置并启动客户端。"),
+            )
+        }
     } else {
-        card = card.child(view.record_control_in_wrapper(
-            "frp-services-current-table",
+        ("当前暂无已注册服务", None)
+    };
+    let mut current_list = div()
+        .min_w(px(FRP_TABLE_MIN_WIDTH))
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .child(view.record_control_in_wrapper(
+            "frp-services-current-header",
             div().w_full().min_w(px(0.0)).flex().flex_col(),
-            table_scroll(
-                "frp-services-current-scroll",
-                services_table(frp, &current, theme),
-            ),
+            services_table_header(view, "frp-services-current-header-col", theme),
+        ));
+    if !current.is_empty() {
+        for (index, proxy) in current.iter().enumerate() {
+            let prefix = format!("frp-services-current-row-{index}");
+            let row = service_row(view, frp, proxy, &format!("{prefix}-col"), theme);
+            current_list = current_list.child(view.record_control_in_wrapper(
+                prefix,
+                div().w_full().min_w(px(0.0)).flex().flex_col(),
+                row,
+            ));
+        }
+    }
+    let mut current_section = div()
+        .w_full()
+        .min_w(px(0.0))
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .child(table_scroll("frp-services-current-scroll", current_list));
+    if current.is_empty() {
+        current_section = current_section.child(view.record_control_in_wrapper(
+            "frp-services-current-empty",
+            div().w_full().min_w(px(0.0)).flex().flex_col(),
+            table_empty_state(empty_copy.0, empty_copy.1, theme),
         ));
     }
+    card = card.child(view.record_control_in_wrapper(
+        "frp-services-current-table",
+        div().w_full().min_w(px(0.0)).flex().flex_col(),
+        current_section,
+    ));
     if !history.is_empty() {
         let expanded = frp.services_history_expanded;
         card = card
@@ -940,13 +985,24 @@ fn services_tab(
                 cx,
             ));
         if expanded {
+            let mut history_table = div()
+                .min_w(px(FRP_TABLE_MIN_WIDTH))
+                .flex()
+                .flex_col()
+                .gap(px(8.0));
+            for (index, proxy) in history.iter().enumerate() {
+                let prefix = format!("frp-services-history-row-{index}");
+                let row = service_row(view, frp, proxy, &format!("{prefix}-col"), theme);
+                history_table = history_table.child(view.record_control_in_wrapper(
+                    prefix,
+                    div().w_full().min_w(px(0.0)).flex().flex_col(),
+                    row,
+                ));
+            }
             card = card.child(view.record_control_in_wrapper(
                 "frp-services-history-table",
                 div().w_full().min_w(px(0.0)).flex().flex_col(),
-                table_scroll(
-                    "frp-services-history-scroll",
-                    services_table(frp, &history, theme),
-                ),
+                table_scroll("frp-services-history-scroll", history_table),
             ));
         }
     }
@@ -1010,41 +1066,61 @@ fn clients_tab(
                 .child(subheading("frpc 客户端", theme))
                 .child(faint(format!("当前 {}", current.len()), theme)),
         );
-    if frp.clients.is_empty() {
-        return card.child(
-            div()
-                .py(px(18.0))
-                .flex()
-                .flex_col()
-                .gap(px(4.0))
-                .items_center()
-                .child(muted("暂无客户端记录", theme))
-                .child(faint(
-                    "frps 停止时客户端列表不保留；运行期间连接过的客户端（含已断开）会显示在这里，直到下次重启 frps。",
-                    theme,
-                )),
-        );
-    }
-    if current.is_empty() {
-        card = card.child(
-            div()
-                .w_full()
-                .py(px(18.0))
-                .flex()
-                .flex_col()
-                .items_center()
-                .child(muted("当前暂无已连接客户端", theme)),
-        );
+    let empty_copy = if frp.clients.is_empty() {
+        (
+            "暂无客户端记录",
+            Some("frps 停止时客户端列表不保留；运行期间连接过的客户端（含已断开）会显示在这里，直到下次重启 frps。"),
+        )
     } else {
-        card = card.child(view.record_control_in_wrapper(
-            "frp-clients-current-table",
+        ("当前暂无已连接客户端", None)
+    };
+    let mut current_list = div()
+        .min_w(px(FRP_TABLE_MIN_WIDTH))
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .child(view.record_control_in_wrapper(
+            "frp-clients-current-header",
             div().w_full().min_w(px(0.0)).flex().flex_col(),
-            table_scroll(
-                "frp-clients-current-scroll",
-                clients_table(frp, &current, offset, theme),
-            ),
+            clients_table_header(view, "frp-clients-current-header-col", theme),
+        ));
+    if !current.is_empty() {
+        for (index, client) in current.iter().enumerate() {
+            let prefix = format!("frp-clients-current-row-{index}");
+            let row = client_row(
+                view,
+                frp,
+                client,
+                offset,
+                &format!("{prefix}-col"),
+                theme,
+            );
+            current_list = current_list.child(view.record_control_in_wrapper(
+                prefix,
+                div().w_full().min_w(px(0.0)).flex().flex_col(),
+                row,
+            ));
+        }
+    }
+    let mut current_section = div()
+        .w_full()
+        .min_w(px(0.0))
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .child(table_scroll("frp-clients-current-scroll", current_list));
+    if current.is_empty() {
+        current_section = current_section.child(view.record_control_in_wrapper(
+            "frp-clients-current-empty",
+            div().w_full().min_w(px(0.0)).flex().flex_col(),
+            table_empty_state(empty_copy.0, empty_copy.1, theme),
         ));
     }
+    card = card.child(view.record_control_in_wrapper(
+        "frp-clients-current-table",
+        div().w_full().min_w(px(0.0)).flex().flex_col(),
+        current_section,
+    ));
     if !history.is_empty() {
         let expanded = frp.clients_history_expanded;
         card = card
@@ -1059,13 +1135,31 @@ fn clients_tab(
                 cx,
             ));
         if expanded {
+            let mut history_table = div()
+                .min_w(px(FRP_TABLE_MIN_WIDTH))
+                .flex()
+                .flex_col()
+                .gap(px(8.0));
+            for (index, client) in history.iter().enumerate() {
+                let prefix = format!("frp-clients-history-row-{index}");
+                let row = client_row(
+                    view,
+                    frp,
+                    client,
+                    offset,
+                    &format!("{prefix}-col"),
+                    theme,
+                );
+                history_table = history_table.child(view.record_control_in_wrapper(
+                    prefix,
+                    div().w_full().min_w(px(0.0)).flex().flex_col(),
+                    row,
+                ));
+            }
             card = card.child(view.record_control_in_wrapper(
                 "frp-clients-history-table",
                 div().w_full().min_w(px(0.0)).flex().flex_col(),
-                table_scroll(
-                    "frp-clients-history-scroll",
-                    clients_table(frp, &history, offset, theme),
-                ),
+                table_scroll("frp-clients-history-scroll", history_table),
             ));
         }
     }
