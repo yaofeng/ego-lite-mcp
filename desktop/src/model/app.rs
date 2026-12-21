@@ -4135,7 +4135,90 @@ mod tests {
         assert_eq!(after_refresh.bytes, png);
         assert_eq!(model.audit.page.items[0].screenshot_id, "shot_missing");
 
-        // Malformed screenshot responses also stay inline, never as a banner.
+        // If the opened original is deleted and the user reloads it, the
+        // matching screenshot_not_found clears that old preview and leaves only
+        // the inline error on the record; no toast or banner is raised.
+        let notifications_before_reload = model.notifications.items.len();
+        let action_before_reload = model.last_action.clone();
+        let reload = model.issue_request(AppModel::screenshot_request("shot_missing"));
+        model.apply_response(
+            &reload,
+            Err(remote_error("screenshot_not_found", "screenshot not found")),
+        );
+        assert!(
+            model.audit.screenshot.is_none(),
+            "reloading a deleted original must clear the old preview"
+        );
+        assert!(model
+            .audit
+            .screenshot_error_for("shot_missing")
+            .is_some_and(|m| m.contains("截图原图已不存在")));
+        assert!(model.audit.error.is_none());
+        assert_eq!(model.last_error, None);
+        assert_eq!(model.notifications.items.len(), notifications_before_reload);
+        assert_eq!(model.last_action, action_before_reload);
+
+        // Retrying once the original is available restores the preview.
+        let retry = model.issue_request(AppModel::screenshot_request("shot_missing"));
+        model.apply_response(
+            &retry,
+            Ok(json!({
+                "id": "shot_missing", "mime": "image/png",
+                "size_bytes": png.len(), "data_base64": encoded
+            })),
+        );
+        let preview = model.audit.screenshot.clone().expect("preview restored");
+        assert_eq!(preview.id, "shot_missing");
+        assert!(model.audit.screenshot_error_for("shot_missing").is_none());
+
+        // A newer preview for shot_missing is opened while an earlier request
+        // for shot_late is still in flight. When that late failure arrives it
+        // must not clear the other opened screenshot.
+        let late = model.issue_request(AppModel::screenshot_request("shot_late"));
+        let newer = model.issue_request(AppModel::screenshot_request("shot_missing"));
+        model.apply_response(
+            &newer,
+            Ok(json!({
+                "id": "shot_missing", "mime": "image/png",
+                "size_bytes": png.len(), "data_base64": encoded
+            })),
+        );
+        let notifications_before_late = model.notifications.items.len();
+        let action_before_late = model.last_action.clone();
+        model.apply_response(
+            &late,
+            Err(remote_error("screenshot_not_found", "screenshot not found")),
+        );
+        assert_eq!(
+            model.audit.screenshot.as_ref().map(|p| p.id.as_str()),
+            Some("shot_missing"),
+            "late failure must not clear another opened preview"
+        );
+        assert!(model.audit.screenshot_error_for("shot_late").is_none());
+        assert!(model.audit.error.is_none());
+        assert_eq!(model.notifications.items.len(), notifications_before_late);
+        assert_eq!(model.last_action, action_before_late);
+
+        // A current failure for a different record surfaces inline on that
+        // record only and still preserves the other opened preview.
+        let other_missing = model.issue_request(AppModel::screenshot_request("shot_other"));
+        model.apply_response(
+            &other_missing,
+            Err(remote_error("screenshot_not_found", "screenshot not found")),
+        );
+        assert_eq!(
+            model.audit.screenshot.as_ref().map(|p| p.id.as_str()),
+            Some("shot_missing")
+        );
+        assert!(model
+            .audit
+            .screenshot_error_for("shot_other")
+            .is_some_and(|m| m.contains("截图原图已不存在")));
+        assert_eq!(model.notifications.items.len(), notifications_before_late);
+        assert_eq!(model.last_action, action_before_late);
+
+        // Malformed screenshot responses also stay inline, never as a banner,
+        // and do not clear a preview opened for another record.
         let notifications_before = model.notifications.items.len();
         let bad = model.issue_request(AppModel::screenshot_request("shot_bad"));
         model.apply_response(&bad, Ok(json!({"id": "shot_bad"})));
@@ -4143,6 +4226,10 @@ mod tests {
             .audit
             .screenshot_error_for("shot_bad")
             .is_some_and(|m| m.contains("加载截图失败")));
+        assert_eq!(
+            model.audit.screenshot.as_ref().map(|p| p.id.as_str()),
+            Some("shot_missing")
+        );
         assert!(model.audit.error.is_none());
         assert_eq!(model.notifications.items.len(), notifications_before);
         let _ = std::fs::remove_file(preview.path);

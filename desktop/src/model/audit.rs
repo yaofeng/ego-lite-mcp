@@ -628,6 +628,16 @@ impl AuditState {
     }
 
     pub fn set_screenshot_error(&mut self, id: &str, message: impl Into<String>) {
+        // Reloading a record whose original disappeared must drop that
+        // record's stale preview, while leaving a preview opened for another
+        // record untouched.
+        if self
+            .screenshot
+            .as_ref()
+            .is_some_and(|preview| preview.id == id)
+        {
+            self.screenshot = None;
+        }
         self.screenshot_error = Some(ScreenshotError {
             id: id.to_string(),
             message: message.into(),
@@ -836,6 +846,57 @@ mod tests {
         assert_eq!(audit.screenshot.as_ref().unwrap().id, "shot_1");
         let _ = std::fs::remove_file(preview_path);
         let _ = std::fs::remove_file(&audit.screenshot.as_ref().unwrap().path);
+    }
+
+    #[test]
+    fn screenshot_error_clears_matching_preview_only() {
+        let mut audit = AuditState::new();
+        let png = b"\x89PNG\r\n\x1a\nshared-preview";
+        let encoded = base64::engine::general_purpose::STANDARD.encode(png);
+        let mut temp_paths = Vec::new();
+
+        audit
+            .apply_screenshot_result(
+                "shot_a",
+                &json!({"id": "shot_a", "mime": "image/png", "size_bytes": png.len(), "data_base64": encoded}),
+            )
+            .expect("preview shot_a");
+        temp_paths.push(audit.screenshot.as_ref().unwrap().path.clone());
+        assert_eq!(audit.screenshot.as_ref().unwrap().id, "shot_a");
+
+        // A failure for the record whose preview is open clears that preview
+        // and leaves only the inline missing-original error.
+        audit.set_screenshot_error("shot_a", "截图原图已不存在");
+        assert!(
+            audit.screenshot.is_none(),
+            "matching screenshot failure must clear the old preview"
+        );
+        assert_eq!(audit.screenshot_error_for("shot_a"), Some("截图原图已不存在"));
+        assert_eq!(audit.screenshot_error_for("shot_b"), None);
+
+        // Another record's preview is shared state (activity history and
+        // session detail both render AuditState.screenshot) and must survive a
+        // failure for shot_a.
+        audit
+            .apply_screenshot_result(
+                "shot_b",
+                &json!({"id": "shot_b", "mime": "image/png", "size_bytes": png.len(), "data_base64": encoded}),
+            )
+            .expect("preview shot_b");
+        temp_paths.push(audit.screenshot.as_ref().unwrap().path.clone());
+        audit.set_screenshot_error("shot_a", "截图原图已不存在");
+        assert_eq!(audit.screenshot.as_ref().unwrap().id, "shot_b");
+        assert_eq!(audit.screenshot_error_for("shot_a"), Some("截图原图已不存在"));
+        assert_eq!(audit.screenshot_error_for("shot_b"), None);
+
+        // The failure clears only when the error id matches the open preview.
+        audit.set_screenshot_error("shot_b", "截图原图已不存在");
+        assert!(audit.screenshot.is_none());
+        assert_eq!(audit.screenshot_error_for("shot_b"), Some("截图原图已不存在"));
+
+        for path in temp_paths {
+            let _ = std::fs::remove_file(path);
+        }
     }
     #[test]
     fn filter_form_multi_select_toggle_labels_and_clear() {

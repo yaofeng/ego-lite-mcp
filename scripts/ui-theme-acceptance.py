@@ -5171,6 +5171,165 @@ class Runner:
                        {"preview": cb.get("audit-screenshot-preview"),
                         "error": cb.get("audit-screenshot-error")})
 
+            # Reloading the already-opened preview after its original was
+            # deleted clears that old preview and keeps only the inline error.
+            self.scroll_into_list_view(d, "audit-load-shot")
+            before_reload = d.state()
+            seq_reload = before_reload["model_meta"]["next_request_seq"]
+            result, _ = self.click_control(d, "audit-load-shot", 1280, 800,
+                                           prefix + ".reload_deleted_screenshot")
+            s = d.state()
+            reload_reqs = self.requests_after(s, seq_reload)
+            self.assert_request(prefix + ".reload_deleted_request",
+                                reload_reqs[0] if reload_reqs else None,
+                                "screenshots.get", "Screenshot",
+                                {"id": "shot_demo_01"})
+            if reload_reqs:
+                d.respond(reload_reqs[0]["seq"], error={
+                    "code": "screenshot_not_found",
+                    "message": "screenshot not found"})
+            s = d.state()
+            err = s["audit"].get("screenshot_error")
+            notif_text = json.dumps(s["notifications"], ensure_ascii=False)
+            self.check(prefix + ".reload_deleted_clears_old_preview_inline_only",
+                       result is not None
+                       and s["audit"].get("screenshot") is None
+                       and isinstance(err, dict)
+                       and err.get("id") == "shot_demo_01"
+                       and "截图原图已不存在" in (err.get("message") or "")
+                       and s["audit"].get("error") is None
+                       and s.get("last_error") is None
+                       and s["notifications"] == before_reload["notifications"]
+                       and "screenshot_not_found" not in notif_text
+                       and s.get("last_action") == before_reload["last_action"],
+                       {"preview": s["audit"].get("screenshot"),
+                        "screenshot_error": err,
+                        "audit_error": s["audit"].get("error"),
+                        "last_action": s.get("last_action"),
+                        "last_error": s.get("last_error"),
+                        "notifications_changed":
+                            s["notifications"] != before_reload["notifications"]})
+            self.scroll_into_list_view(d, "audit-screenshot-error")
+            cb = controls(d)
+            self.check(prefix + ".reload_deleted_error_inline_and_actions_preserved",
+                       bool(cb.get("audit-screenshot-error"))
+                       and "audit-screenshot-preview" not in cb
+                       and bool(cb.get("audit-load-shot"))
+                       and bool(cb.get("audit-row-card-req_snapshot_01")),
+                       {"error": cb.get("audit-screenshot-error"),
+                        "preview": cb.get("audit-screenshot-preview"),
+                        "load_button": cb.get("audit-load-shot"),
+                        "row": cb.get("audit-row-card-req_snapshot_01")})
+            deleted_shot = self.out / "screenshots" / "screenshot-history-reload-deleted.png"
+            deleted_shot.parent.mkdir(parents=True, exist_ok=True)
+            d.shot(str(deleted_shot))
+            self.artifacts.setdefault("screenshot_history_screenshots", []).append(
+                deleted_shot.name)
+
+            # Retry while the original is available again restores the preview
+            # and clears the inline missing-original hint.
+            self.scroll_into_list_view(d, "audit-load-shot")
+            before_retry = d.state()
+            seq_retry = before_retry["model_meta"]["next_request_seq"]
+            result, _ = self.click_control(d, "audit-load-shot", 1280, 800,
+                                           prefix + ".retry_deleted_screenshot")
+            s = d.state()
+            retry_reqs = self.requests_after(s, seq_retry)
+            self.assert_request(prefix + ".retry_deleted_request",
+                                retry_reqs[0] if retry_reqs else None,
+                                "screenshots.get", "Screenshot",
+                                {"id": "shot_demo_01"})
+            if retry_reqs:
+                d.respond(retry_reqs[0]["seq"], {
+                    "id": "shot_demo_01", "mime": "image/png",
+                    "size_bytes": len(png), "data_base64": png_b64,
+                })
+            s = d.state()
+            preview_retry = s["audit"].get("screenshot")
+            if preview_retry and preview_retry.get("path"):
+                preview_paths.append(Path(preview_retry["path"]))
+            self.check(prefix + ".retry_restores_preview_and_clears_error",
+                       result is not None
+                       and isinstance(preview_retry, dict)
+                       and preview_retry.get("id") == "shot_demo_01"
+                       and s["audit"].get("screenshot_error") is None
+                       and s["audit"].get("error") is None,
+                       {"preview": preview_retry,
+                        "screenshot_error": s["audit"].get("screenshot_error"),
+                        "audit_error": s["audit"].get("error")})
+            cb = controls(d)
+            self.check(prefix + ".retry_restores_inline_preview_control",
+                       "audit-screenshot-preview" in cb
+                       and "audit-screenshot-error" not in cb,
+                       {"preview": cb.get("audit-screenshot-preview"),
+                        "error": cb.get("audit-screenshot-error")})
+
+            # A late failure for another record must not clear the preview
+            # opened for shot_demo_01: issue the missing request first, then a
+            # newer request for the open record, resolve the newer one first,
+            # and finally deliver the older screenshot_not_found late.
+            self.scroll_into_list_view(d, "audit-row-card-req_screenshot_missing_01")
+            result, _ = self.click_control(d, "audit-row-card-req_screenshot_missing_01",
+                                           1280, 800,
+                                           prefix + ".late_select_missing")
+            s = d.state()
+            self.scroll_into_list_view(d, "audit-load-shot")
+            seq_late = d.state()["model_meta"]["next_request_seq"]
+            result, _ = self.click_control(d, "audit-load-shot", 1280, 800,
+                                           prefix + ".late_issue_missing_request")
+            s = d.state()
+            late_reqs = self.requests_after(s, seq_late)
+            self.assert_request(prefix + ".late_missing_request",
+                                late_reqs[0] if late_reqs else None,
+                                "screenshots.get", "Screenshot",
+                                {"id": "shot_missing_01"})
+            self.scroll_into_list_view(d, "audit-row-card-req_snapshot_01")
+            result2, _ = self.click_control(d, "audit-row-card-req_snapshot_01",
+                                            1280, 800,
+                                            prefix + ".late_select_available")
+            s = d.state()
+            self.scroll_into_list_view(d, "audit-load-shot")
+            seq_newer = d.state()["model_meta"]["next_request_seq"]
+            result3, _ = self.click_control(d, "audit-load-shot", 1280, 800,
+                                            prefix + ".late_issue_newer_request")
+            s = d.state()
+            newer_reqs = self.requests_after(s, seq_newer)
+            self.assert_request(prefix + ".late_newer_request",
+                                newer_reqs[0] if newer_reqs else None,
+                                "screenshots.get", "Screenshot",
+                                {"id": "shot_demo_01"})
+            if newer_reqs:
+                d.respond(newer_reqs[0]["seq"], {
+                    "id": "shot_demo_01", "mime": "image/png",
+                    "size_bytes": len(png), "data_base64": png_b64,
+                })
+            s = d.state()
+            preview_late = s["audit"].get("screenshot")
+            if preview_late and preview_late.get("path"):
+                preview_paths.append(Path(preview_late["path"]))
+            before_late_response = d.state()
+            if late_reqs:
+                d.respond(late_reqs[0]["seq"], error={
+                    "code": "screenshot_not_found",
+                    "message": "screenshot not found"})
+            s = d.state()
+            self.check(prefix + ".late_failure_keeps_other_opened_preview",
+                       result is not None and result2 is not None and result3 is not None
+                       and isinstance(preview_late, dict)
+                       and preview_late.get("id") == "shot_demo_01"
+                       and s["audit"].get("screenshot") == preview_late
+                       and s["audit"].get("screenshot_error") is None
+                       and s["audit"].get("error") is None
+                       and s.get("last_error") is None
+                       and s["notifications"] == before_late_response["notifications"]
+                       and s.get("last_action") == before_late_response["last_action"],
+                       {"preview_before": preview_late,
+                        "preview_after": s["audit"].get("screenshot"),
+                        "screenshot_error": s["audit"].get("screenshot_error"),
+                        "audit_error": s["audit"].get("error"),
+                        "notifications_changed":
+                            s["notifications"] != before_late_response["notifications"]})
+
             # Missing original: explicit inline message in that record only,
             # other row controls remain and no global toast/banner appears.
             missing_id = "req_screenshot_missing_01"
@@ -5253,6 +5412,125 @@ class Runner:
         finally:
             d.quit()
             for path in preview_paths:
+                try:
+                    path.unlink()
+                except OSError:
+                    pass
+
+        # ---- Session detail shares AuditState screenshot preview/error ----
+        prefix = "screenshot_session"
+        d, _ = self.start_fixture(fx_path, "session-detail", "screenshot-session",
+                                  width=1280, height=800)
+        sess_preview_paths = []
+        try:
+            d.theme("light")
+            s = d.state()
+            cb = controls(d)
+            self.check(prefix + ".detail_starts_with_screenshot_record",
+                       s.get("workspace") == "History"
+                       and s["sessions"].get("detail_open") is True
+                       and any(r.get("screenshot_id") == "shot_demo_01"
+                               for r in (s["sessions"].get("audit_rows") or []))
+                       and "session-load-shot" in cb
+                       and "session-preview-card" in cb,
+                       {"workspace": s.get("workspace"),
+                        "detail_open": s["sessions"].get("detail_open"),
+                        "audit_rows": [r.get("screenshot_id")
+                                       for r in (s["sessions"].get("audit_rows") or [])],
+                        "controls": sorted(cb.keys())})
+
+            seq_shot = s["model_meta"]["next_request_seq"]
+            result, _ = self.click_control(d, "session-load-shot", 1280, 800,
+                                           prefix + ".load_available_preview")
+            s = d.state()
+            reqs = self.requests_after(s, seq_shot)
+            self.assert_request(prefix + ".available_request",
+                                reqs[0] if reqs else None,
+                                "screenshots.get", "Screenshot",
+                                {"id": "shot_demo_01"})
+            if reqs:
+                d.respond(reqs[0]["seq"], {
+                    "id": "shot_demo_01", "mime": "image/png",
+                    "size_bytes": len(png), "data_base64": png_b64,
+                })
+            s = d.state()
+            preview = s["audit"].get("screenshot")
+            if preview and preview.get("path"):
+                sess_preview_paths.append(Path(preview["path"]))
+            cb = controls(d)
+            self.check(prefix + ".available_preview_rendered_in_shared_state",
+                       result is not None
+                       and isinstance(preview, dict)
+                       and preview.get("id") == "shot_demo_01"
+                       and s["audit"].get("screenshot_error") is None
+                       and "session-load-shot" not in cb
+                       and "session-preview-card" in cb,
+                       {"result": result, "preview": preview,
+                        "controls": sorted(cb.keys())})
+
+            # The original is deleted and the user reloads from the audit row:
+            # the shared preview is cleared, only that record keeps the inline
+            # error, and the session preview card falls back to its placeholder.
+            self.scroll_into_list_view(d, "session-audit-shot", scroll_key="detail_scroll")
+            before_reload = d.state()
+            seq_reload = before_reload["model_meta"]["next_request_seq"]
+            result, _ = self.click_control(d, "session-audit-shot", 1280, 800,
+                                           prefix + ".reload_deleted_preview")
+            s = d.state()
+            reqs = self.requests_after(s, seq_reload)
+            self.assert_request(prefix + ".reload_deleted_request",
+                                reqs[0] if reqs else None,
+                                "screenshots.get", "Screenshot",
+                                {"id": "shot_demo_01"})
+            if reqs:
+                d.respond(reqs[0]["seq"], error={
+                    "code": "screenshot_not_found",
+                    "message": "screenshot not found"})
+            s = d.state()
+            err = s["audit"].get("screenshot_error")
+            notif_text = json.dumps(s["notifications"], ensure_ascii=False)
+            self.check(prefix + ".deleted_reload_clears_shared_preview_inline_only",
+                       result is not None
+                       and s["audit"].get("screenshot") is None
+                       and isinstance(err, dict)
+                       and err.get("id") == "shot_demo_01"
+                       and "截图原图已不存在" in (err.get("message") or "")
+                       and s["audit"].get("error") is None
+                       and s.get("last_error") is None
+                       and s["notifications"] == before_reload["notifications"]
+                       and "screenshot_not_found" not in notif_text
+                       and s.get("last_action") == before_reload["last_action"],
+                       {"preview": s["audit"].get("screenshot"),
+                        "screenshot_error": err,
+                        "audit_error": s["audit"].get("error"),
+                        "last_action": s.get("last_action"),
+                        "last_error": s.get("last_error"),
+                        "notifications_changed":
+                            s["notifications"] != before_reload["notifications"]})
+            self.scroll_into_list_view(d, "session-audit-shot-error",
+                                       scroll_key="detail_scroll")
+            cb = controls(d)
+            self.check(prefix + ".deleted_error_inline_and_preview_fallback",
+                       bool(cb.get("session-audit-shot-error"))
+                       and bool(cb.get("session-audit-shot"))
+                       and "session-load-shot" in cb
+                       and "session-preview-card" in cb,
+                       {"error": cb.get("session-audit-shot-error"),
+                        "row_button": cb.get("session-audit-shot"),
+                        "preview_load_button": cb.get("session-load-shot"),
+                        "preview_card": cb.get("session-preview-card")})
+            self.check(prefix + ".deleted_keeps_shared_history_rows",
+                       any(r.get("screenshot_id") == "shot_demo_01"
+                           for r in (s["sessions"].get("audit_rows") or [])),
+                       {"audit_rows": [r.get("screenshot_id")
+                                       for r in (s["sessions"].get("audit_rows") or [])]})
+            shot = self.out / "screenshots" / "screenshot-session-detail-missing.png"
+            shot.parent.mkdir(parents=True, exist_ok=True)
+            d.shot(str(shot))
+            self.artifacts.setdefault("screenshot_history_screenshots", []).append(shot.name)
+        finally:
+            d.quit()
+            for path in sess_preview_paths:
                 try:
                     path.unlink()
                 except OSError:

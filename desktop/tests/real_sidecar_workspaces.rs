@@ -714,17 +714,30 @@ fn four_workspaces_drive_real_go_sidecar() {
     // The original file is still readable for this existing record.
     run_spec(&sidecar, &mut model, AppModel::screenshot_request(&shot_id))
         .expect("screenshots.get after refresh with original present");
+    // Session detail shares the same audit preview state and keeps its own
+    // audit rows for the screenshot record.
+    run_spec(&sidecar, &mut model, AppModel::session_audit_request(&sid))
+        .expect("audit.session screenshot");
+    assert!(model
+        .sessions
+        .audit_rows
+        .iter()
+        .any(|r| r.id == row.id && r.screenshot_id == shot_id));
 
     // Once the original file is gone, the real sidecar returns
-    // screenshot_not_found; the desktop keeps the error inline on the record,
-    // leaves the row and its other actions available, and raises no toast or
-    // page-level error banner.
+    // screenshot_not_found; the desktop clears the old preview for that
+    // screenshot, keeps the error inline on the record, leaves the row and its
+    // other actions available, and raises no toast or page-level error banner.
     std::fs::remove_file(&persisted_file).expect("remove persistent screenshot original");
     let notifications_before_missing = model.notifications.items.len();
     let action_before_missing = model.last_action.clone();
     let missing_err = run_spec(&sidecar, &mut model, AppModel::screenshot_request(&shot_id))
         .expect_err("missing original must fail screenshots.get");
     assert!(missing_err.contains("screenshot_not_found"), "err = {missing_err}");
+    assert!(
+        model.audit.screenshot.is_none(),
+        "reloading a deleted original must clear that screenshot's old preview"
+    );
     let inline = model
         .audit
         .screenshot_error_for(&shot_id)
@@ -748,6 +761,11 @@ fn four_workspaces_drive_real_go_sidecar() {
         .items
         .iter()
         .any(|r| r.id == row.id && r.screenshot_id == shot_id && r.tool == "screenshot"));
+    assert!(model
+        .sessions
+        .audit_rows
+        .iter()
+        .any(|r| r.id == row.id && r.screenshot_id == shot_id));
     let _ = std::fs::remove_file(&preview_path);
 
     // handoff -> resume_request -> approvals.list -> explicit dialog decision.
