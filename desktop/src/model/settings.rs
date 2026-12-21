@@ -36,6 +36,33 @@ pub struct NetworkRisk {
 
 pub const NETWORK_MODES: [&str; 4] = ["loopback", "vpn", "reverse_proxy", "dev_plaintext"];
 
+/// Preset listen addresses offered by the settings dropdown, in display order.
+pub const LISTEN_HOST_PRESETS: [&str; 3] = ["127.0.0.1", "0.0.0.0", "::"];
+pub const LISTEN_HOST_CUSTOM_LABEL: &str = "自定义";
+
+/// Whether the listen-address control is showing a preset or the editable
+/// custom draft. The mode only changes through an explicit selection, a
+/// network-mode switch, or a load/save result — never from typing alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListenHostSelection {
+    Preset,
+    Custom,
+}
+
+impl ListenHostSelection {
+    pub fn id(self) -> &'static str {
+        match self {
+            ListenHostSelection::Preset => "preset",
+            ListenHostSelection::Custom => "custom",
+        }
+    }
+}
+
+pub fn is_listen_host_preset(host: &str) -> bool {
+    let trimmed = host.trim();
+    LISTEN_HOST_PRESETS.contains(&trimmed)
+}
+
 /// Exact risk copy and level for the four network modes.
 pub fn network_mode_risk(mode: &str) -> NetworkRisk {
     match mode {
@@ -343,6 +370,18 @@ impl Settings {
 #[derive(Debug, Clone, PartialEq)]
 pub struct SettingsForm {
     pub listen_host: String,
+    /// Active listen-address control mode (preset select vs editable custom).
+    pub listen_host_mode: ListenHostSelection,
+    /// Retained custom IP draft (including empty/incomplete input). `None`
+    /// until the user first switches to custom after a load/save.
+    pub custom_listen_host: Option<String>,
+    /// Select-all state used when custom mode was first entered: the next
+    /// typed character or backspace replaces/clears the whole buffer.
+    pub host_select_all: bool,
+    /// Byte offset of the caret inside `listen_host` (always a char boundary).
+    /// Kept for the single-line custom input so arrow/Home/End navigation and
+    /// horizontal scrolling can show the edit position.
+    pub host_cursor: usize,
     pub listen_port: String,
     pub network_mode: String,
     pub external_url: String,
@@ -372,8 +411,19 @@ impl Default for SettingsForm {
 
 impl SettingsForm {
     pub fn from_settings(s: &Settings) -> Self {
+        let host = s.listen_host.trim().to_string();
+        let host_cursor = host.len();
+        let (listen_host_mode, custom_listen_host) = if is_listen_host_preset(&host) {
+            (ListenHostSelection::Preset, None)
+        } else {
+            (ListenHostSelection::Custom, Some(host.clone()))
+        };
         Self {
-            listen_host: s.listen_host.clone(),
+            listen_host: host,
+            listen_host_mode,
+            custom_listen_host,
+            host_select_all: false,
+            host_cursor,
             listen_port: s.listen_port.to_string(),
             network_mode: s.network_mode.clone(),
             external_url: s.external_url.clone(),
@@ -394,6 +444,207 @@ impl SettingsForm {
             max_sessions_per_key: s.max_sessions_per_key.to_string(),
             max_sessions_total: s.max_sessions_total.to_string(),
         }
+    }
+
+    pub fn is_custom_listen_host(&self) -> bool {
+        self.listen_host_mode == ListenHostSelection::Custom
+    }
+
+    /// Pick one of the three preset addresses. Presets are select-only; any
+    /// existing custom draft is kept as-is for a later switch back.
+    pub fn select_listen_host_preset(&mut self, preset: &str) -> bool {
+        let preset = preset.trim();
+        if !LISTEN_HOST_PRESETS.contains(&preset) {
+            return false;
+        }
+        if self.listen_host_mode == ListenHostSelection::Custom {
+            self.custom_listen_host = Some(self.listen_host.clone());
+        }
+        let changed = self.listen_host_mode != ListenHostSelection::Preset
+            || self.listen_host != preset
+            || self.host_select_all;
+        self.listen_host = preset.to_string();
+        self.listen_host_mode = ListenHostSelection::Preset;
+        self.host_select_all = false;
+        self.host_cursor = self.listen_host.len();
+        changed
+    }
+
+    /// Switch to the editable custom address. The first switch with no
+    /// retained draft seeds the draft from the current preset value and arms
+    /// select-all so typing overwrites it. Later switches restore the retained
+    /// draft (even empty or partially typed).
+    pub fn select_custom_listen_host(&mut self) -> bool {
+        if self.listen_host_mode == ListenHostSelection::Custom {
+            return false;
+        }
+        let first_fill = self.custom_listen_host.is_none();
+        let draft = match &self.custom_listen_host {
+            Some(draft) => draft.clone(),
+            None => {
+                let seed = self.listen_host.clone();
+                self.custom_listen_host = Some(seed.clone());
+                seed
+            }
+        };
+        self.listen_host = draft;
+        self.listen_host_mode = ListenHostSelection::Custom;
+        self.host_select_all = first_fill;
+        self.host_cursor = self.listen_host.len();
+        true
+    }
+
+    /// Sync the control mode from the current `listen_host` value after an
+    /// external rewrite (network-mode linkage or fixture seeding). Exact
+    /// trimmed matches of a preset select that preset; everything else stays
+    /// in custom mode with the editable value.
+    pub fn sync_listen_host_selection(&mut self) {
+        let trimmed = self.listen_host.trim().to_string();
+        self.listen_host = trimmed;
+        self.host_select_all = false;
+        self.host_cursor = self.listen_host.len();
+        if is_listen_host_preset(&self.listen_host) {
+            self.listen_host_mode = ListenHostSelection::Preset;
+        } else {
+            self.listen_host_mode = ListenHostSelection::Custom;
+            self.custom_listen_host = Some(self.listen_host.clone());
+        }
+    }
+
+    fn normalize_host_cursor(text: &str, cursor: usize) -> usize {
+        let mut cursor = cursor.min(text.len());
+        while cursor > 0 && !text.is_char_boundary(cursor) {
+            cursor -= 1;
+        }
+        cursor
+    }
+
+    fn prev_host_char_boundary(text: &str, cursor: usize) -> usize {
+        text[..cursor]
+            .char_indices()
+            .next_back()
+            .map(|(index, _)| index)
+            .unwrap_or(0)
+    }
+
+    fn next_host_char_boundary(text: &str, cursor: usize) -> usize {
+        text[cursor..]
+            .chars()
+            .next()
+            .map(|ch| cursor + ch.len_utf8())
+            .unwrap_or(text.len())
+    }
+
+    /// Move the custom-address caret, e.g. from clicking inside the field.
+    /// Clears select-all so the click places a caret at the clicked character.
+    pub fn set_listen_host_cursor(&mut self, cursor: usize) -> bool {
+        if !self.is_custom_listen_host() {
+            return false;
+        }
+        let cursor = Self::normalize_host_cursor(&self.listen_host, cursor);
+        let changed = self.host_cursor != cursor || self.host_select_all;
+        self.host_cursor = cursor;
+        self.host_select_all = false;
+        changed
+    }
+
+    /// Edit the single-line custom listen-host draft. Preset mode ignores
+    /// edits; custom mode applies one key, honoring select-all on the first
+    /// edit and staying in custom mode even when the text equals a preset
+    /// value. Arrow/Home/End keys move the caret and Delete removes forward.
+    /// Returns true when the text, caret, or selection changed so the view
+    /// repaints the caret/scroll position.
+    pub fn apply_listen_host_key(&mut self, key: &str, key_char: Option<&str>) -> bool {
+        if !self.is_custom_listen_host() {
+            return false;
+        }
+        let select_all = self.host_select_all;
+        let mut text = self.listen_host.clone();
+        let previous_cursor = Self::normalize_host_cursor(&text, self.host_cursor);
+        let mut cursor = previous_cursor;
+        let mut changed = false;
+        let mut moved = false;
+        match key {
+            "backspace" => {
+                if select_all {
+                    if !text.is_empty() {
+                        text.clear();
+                        changed = true;
+                    }
+                    cursor = 0;
+                } else if cursor > 0 {
+                    let prev = Self::prev_host_char_boundary(&text, cursor);
+                    text.replace_range(prev..cursor, "");
+                    cursor = prev;
+                    changed = true;
+                }
+            }
+            "delete" => {
+                if select_all {
+                    if !text.is_empty() {
+                        text.clear();
+                        changed = true;
+                    }
+                    cursor = 0;
+                } else if cursor < text.len() {
+                    let next = Self::next_host_char_boundary(&text, cursor);
+                    text.replace_range(cursor..next, "");
+                    changed = true;
+                }
+            }
+            "left" => {
+                cursor = if select_all {
+                    0
+                } else {
+                    Self::prev_host_char_boundary(&text, cursor)
+                };
+                moved = cursor != previous_cursor;
+            }
+            "right" => {
+                cursor = if select_all {
+                    text.len()
+                } else {
+                    Self::next_host_char_boundary(&text, cursor)
+                };
+                moved = cursor != previous_cursor;
+            }
+            "home" => {
+                cursor = 0;
+                moved = cursor != previous_cursor;
+            }
+            "end" => {
+                cursor = text.len();
+                moved = cursor != previous_cursor;
+            }
+            "enter" | "escape" | "tab" | "up" | "down" => {}
+            _ => {
+                if let Some(ch) = key_char {
+                    if !ch.is_empty() && !ch.chars().any(|c| c.is_control()) {
+                        if select_all {
+                            text.clear();
+                            cursor = 0;
+                        }
+                        text.insert_str(cursor, ch);
+                        cursor += ch.len();
+                        changed = true;
+                    }
+                }
+            }
+        }
+        let selection_changed = select_all
+            && !matches!(
+                key,
+                "shift" | "control" | "alt" | "platform" | "cmd" | "function"
+            );
+        if selection_changed {
+            self.host_select_all = false;
+        }
+        self.host_cursor = cursor;
+        if changed {
+            self.listen_host = text.clone();
+            self.custom_listen_host = Some(text);
+        }
+        changed || moved || selection_changed
     }
 
     fn parse_num<T: std::str::FromStr>(label: &str, text: &str) -> Result<T, String> {
@@ -548,6 +799,8 @@ pub struct SettingsState {
     pub error: Option<String>,
     /// Field changes produced by the most recent network-mode switch.
     pub mode_changes: Vec<FieldChange>,
+    /// Whether the listen-address dropdown overlay is open.
+    pub listen_host_dropdown_open: bool,
 }
 
 impl SettingsState {
@@ -563,6 +816,7 @@ impl SettingsState {
             .map_err(|e| format!("invalid settings: {e}"))?;
         let fallback_local = local_service_url(&settings.listen_host, settings.listen_port);
         self.form = SettingsForm::from_settings(&settings);
+        self.listen_host_dropdown_open = false;
         self.current = Some(settings);
         self.url = value
             .get("url")
@@ -613,6 +867,7 @@ impl SettingsState {
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| local_service_url(&settings.listen_host, settings.listen_port));
         self.form = SettingsForm::from_settings(&settings);
+        self.listen_host_dropdown_open = false;
         self.current = Some(settings);
         self.url = url.clone();
         self.listen_addr = listen_addr.clone();
@@ -685,9 +940,34 @@ impl SettingsState {
             _ => return false,
         }
         self.form.network_mode = mode.to_string();
+        self.form.sync_listen_host_selection();
+        self.listen_host_dropdown_open = false;
         self.mode_changes = Self::diff(&before, &self.form);
         self.error = None;
         true
+    }
+
+    pub fn toggle_listen_host_dropdown(&mut self) {
+        self.listen_host_dropdown_open = !self.listen_host_dropdown_open;
+    }
+
+    pub fn close_listen_host_dropdown(&mut self) -> bool {
+        if self.listen_host_dropdown_open {
+            self.listen_host_dropdown_open = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn choose_listen_host_preset(&mut self, preset: &str) -> bool {
+        self.listen_host_dropdown_open = false;
+        self.form.select_listen_host_preset(preset)
+    }
+
+    pub fn choose_custom_listen_host(&mut self) -> bool {
+        self.listen_host_dropdown_open = false;
+        self.form.select_custom_listen_host()
     }
 
     /// Merge the external URL host/origin suggestions into the whitelists
@@ -1114,5 +1394,317 @@ mod tests {
         let text = state.form.chain_preview_text();
         assert!(text.contains("外部接入 URL https://mcp.example.test/mcp"), "{text}");
         assert!(!text.contains("待配置"), "{text}");
+    }
+
+    fn type_host(form: &mut SettingsForm, text: &str) {
+        for ch in text.chars() {
+            let s = ch.to_string();
+            form.apply_listen_host_key(&s, Some(&s));
+        }
+    }
+
+    fn clear_host(form: &mut SettingsForm) {
+        while !form.listen_host.is_empty() {
+            form.apply_listen_host_key("backspace", None);
+        }
+    }
+
+    #[test]
+    fn test_listen_host_load_matches_presets_and_echoes_custom_ip() {
+        let mut state = SettingsState::new();
+        for (saved, expect_mode, expect_host) in [
+            (" 0.0.0.0 ", ListenHostSelection::Preset, "0.0.0.0"),
+            ("::", ListenHostSelection::Preset, "::"),
+            ("127.0.0.1", ListenHostSelection::Preset, "127.0.0.1"),
+            ("::1", ListenHostSelection::Custom, "::1"),
+            ("192.168.1.8", ListenHostSelection::Custom, "192.168.1.8"),
+        ] {
+            let settings = Settings {
+                listen_host: saved.into(),
+                ..Settings::default()
+            };
+            state
+                .apply_get_result(&json!({
+                    "settings": settings,
+                    "url": "",
+                    "listen_addr": ""
+                }))
+                .expect("apply get");
+            assert_eq!(state.form.listen_host_mode, expect_mode, "mode for {saved:?}");
+            assert_eq!(state.form.listen_host, expect_host, "host for {saved:?}");
+            let expected_draft = (expect_mode == ListenHostSelection::Custom)
+                .then(|| expect_host.to_string());
+            assert_eq!(
+                state.form.custom_listen_host, expected_draft,
+                "draft for {saved:?}"
+            );
+            assert!(!state.form.host_select_all);
+        }
+    }
+
+    #[test]
+    fn test_custom_host_first_fill_select_all_and_draft_retention() {
+        let mut state = SettingsState::new();
+        assert_eq!(state.form.listen_host_mode, ListenHostSelection::Preset);
+        assert_eq!(state.form.listen_host, "127.0.0.1");
+
+        // First switch to custom: seeds the current preset, selects all so the
+        // very next typed character replaces it.
+        assert!(state.choose_custom_listen_host());
+        assert_eq!(state.form.listen_host_mode, ListenHostSelection::Custom);
+        assert_eq!(state.form.listen_host, "127.0.0.1");
+        assert_eq!(state.form.custom_listen_host.as_deref(), Some("127.0.0.1"));
+        assert!(state.form.host_select_all);
+        assert!(state.form.apply_listen_host_key("1", Some("1")));
+        assert_eq!(state.form.listen_host, "1");
+        assert!(!state.form.host_select_all);
+        type_host(&mut state.form, "92.168.1.8");
+        assert_eq!(state.form.listen_host, "192.168.1.8");
+        assert_eq!(state.form.custom_listen_host.as_deref(), Some("192.168.1.8"));
+
+        // Preset -> custom restores draft B (not A, not the preset).
+        assert!(state.choose_listen_host_preset("0.0.0.0"));
+        assert_eq!(state.form.listen_host_mode, ListenHostSelection::Preset);
+        assert_eq!(state.form.listen_host, "0.0.0.0");
+        assert_eq!(state.form.custom_listen_host.as_deref(), Some("192.168.1.8"));
+        assert!(!state.form.host_select_all);
+        assert!(state.choose_custom_listen_host());
+        assert_eq!(state.form.listen_host_mode, ListenHostSelection::Custom);
+        assert_eq!(state.form.listen_host, "192.168.1.8");
+        assert!(!state.form.host_select_all);
+
+        // Empty / unfinished custom draft is restored too.
+        clear_host(&mut state.form);
+        assert_eq!(state.form.listen_host, "");
+        assert_eq!(state.form.custom_listen_host.as_deref(), Some(""));
+        assert!(state.choose_listen_host_preset("127.0.0.1"));
+        assert!(state.choose_custom_listen_host());
+        assert_eq!(state.form.listen_host_mode, ListenHostSelection::Custom);
+        assert_eq!(state.form.listen_host, "");
+        assert_eq!(state.form.custom_listen_host.as_deref(), Some(""));
+
+        // Typing exactly a preset value stays in custom mode until save.
+        type_host(&mut state.form, "127.0.0.1");
+        assert_eq!(state.form.listen_host_mode, ListenHostSelection::Custom);
+        assert_eq!(state.form.listen_host, "127.0.0.1");
+        state
+            .apply_update_result(&json!({
+                "settings": Settings::default(),
+                "url": "http://127.0.0.1:38471/mcp",
+                "listen_addr": "127.0.0.1:38471"
+            }))
+            .expect("apply update");
+        assert_eq!(state.form.listen_host_mode, ListenHostSelection::Preset);
+        assert_eq!(state.form.listen_host, "127.0.0.1");
+        assert_eq!(state.form.custom_listen_host, None);
+
+        // Re-selecting custom while already custom is a no-op.
+        assert!(state.choose_custom_listen_host());
+        assert!(state.form.host_select_all);
+        assert!(!state.form.select_custom_listen_host());
+        assert!(state.form.host_select_all);
+    }
+
+    #[test]
+    fn test_hidden_custom_draft_does_not_block_preset() {
+        let mut state = SettingsState::new();
+        state.choose_custom_listen_host();
+        type_host(&mut state.form, "bad");
+
+        // Hidden invalid draft blocks while custom is active.
+        assert_eq!(state.form.listen_host_mode, ListenHostSelection::Custom);
+        assert!(state
+            .form
+            .pre_validate()
+            .unwrap_err()
+            .contains("invalid_listen_host"));
+        assert!(state.form.to_patch().is_err());
+
+        // Switching to a preset uses only the preset for preview/validation/patch.
+        assert!(state.choose_listen_host_preset("127.0.0.1"));
+        assert!(state.form.pre_validate().is_ok());
+        assert_eq!(
+            state.form.url_preview().local_url,
+            "http://127.0.0.1:38471/mcp"
+        );
+        let patch = state.form.to_patch().expect("preset patch");
+        assert_eq!(patch["listen_host"], "127.0.0.1");
+
+        // Restoring the invalid custom draft blocks saving again.
+        assert!(state.choose_custom_listen_host());
+        assert_eq!(state.form.listen_host, "bad");
+        assert!(state
+            .form
+            .pre_validate()
+            .unwrap_err()
+            .contains("invalid_listen_host"));
+
+        // Empty custom value blocks.
+        clear_host(&mut state.form);
+        assert!(state
+            .form
+            .pre_validate()
+            .unwrap_err()
+            .contains("监听地址不能为空"));
+        assert!(state.form.to_patch().is_err());
+
+        // Mode-incompatible preset (0.0.0.0 in loopback) blocks too.
+        assert!(state.choose_listen_host_preset("0.0.0.0"));
+        assert!(state
+            .form
+            .pre_validate()
+            .unwrap_err()
+            .contains("plaintext_remote_forbidden"));
+        assert!(state.form.to_patch().is_err());
+    }
+
+    #[test]
+    fn test_address_switch_preserves_fields_and_mode_switch_syncs_host() {
+        let mut state = SettingsState::new();
+        state.form.listen_port = "38999".into();
+        state.form.external_url = "https://mcp.example.test/mcp".into();
+        state.form.allowed_hosts = "a.test".into();
+        state.form.allowed_origins = "https://a.test".into();
+        state.form.network_mode = "vpn".into();
+        state.form.dev_allow_plaintext_remote = true;
+
+        assert!(state.choose_listen_host_preset("0.0.0.0"));
+        assert_eq!(state.form.listen_host, "0.0.0.0");
+        assert!(state.choose_custom_listen_host());
+        type_host(&mut state.form, "192.168.1.10");
+        assert_eq!(
+            state.form.listen_host_mode,
+            ListenHostSelection::Custom
+        );
+        assert_eq!(state.form.listen_host, "192.168.1.10");
+        // Address selection never touches unrelated draft fields.
+        assert_eq!(state.form.listen_port, "38999");
+        assert_eq!(state.form.external_url, "https://mcp.example.test/mcp");
+        assert_eq!(state.form.allowed_hosts, "a.test");
+        assert_eq!(state.form.allowed_origins, "https://a.test");
+        assert_eq!(state.form.network_mode, "vpn");
+        assert!(state.form.dev_allow_plaintext_remote);
+        assert!(state.mode_changes.is_empty());
+
+        // Active network-mode switches keep the original linkage and sync the
+        // dropdown: a non-preset host stays custom.
+        assert!(state.apply_network_mode("vpn"));
+        assert_eq!(state.form.listen_host_mode, ListenHostSelection::Custom);
+        assert_eq!(state.form.listen_host, "192.168.1.10");
+        assert_eq!(state.form.allowed_hosts, "192.168.1.10:38999");
+
+        assert!(state.apply_network_mode("loopback"));
+        assert_eq!(state.form.listen_host_mode, ListenHostSelection::Preset);
+        assert_eq!(state.form.listen_host, "127.0.0.1");
+
+        // A custom host under vpn/dev linkage that becomes loopback on mode
+        // switch lands on the preset option.
+        state.form.network_mode = "vpn".into();
+        state.form.listen_host = "192.168.50.5".into();
+        state.form.sync_listen_host_selection();
+        assert_eq!(state.form.listen_host_mode, ListenHostSelection::Custom);
+        assert_eq!(state.form.custom_listen_host.as_deref(), Some("192.168.50.5"));
+        assert!(state.apply_network_mode("reverse_proxy"));
+        assert_eq!(state.form.listen_host_mode, ListenHostSelection::Preset);
+        assert_eq!(state.form.listen_host, "127.0.0.1");
+
+        // Dropdown open state closes on selection and loads.
+        state.toggle_listen_host_dropdown();
+        assert!(state.listen_host_dropdown_open);
+        assert!(state.choose_listen_host_preset("::"));
+        assert!(!state.listen_host_dropdown_open);
+        state.toggle_listen_host_dropdown();
+        assert!(state.listen_host_dropdown_open);
+        state
+            .apply_get_result(&json!({
+                "settings": Settings {
+                    listen_host: "::".into(),
+                    ..Settings::default()
+                },
+                "url": "",
+                "listen_addr": ""
+            }))
+            .expect("apply get");
+        assert!(!state.listen_host_dropdown_open);
+        assert_eq!(state.form.listen_host_mode, ListenHostSelection::Preset);
+    }
+
+    #[test]
+    fn test_custom_host_full_ipv6_cursor_navigation_and_edit_position() {
+        const FULL: &str = "2001:0db8:85a3:0000:0000:8a2e:0370:7334";
+        let mut state = SettingsState::new();
+        assert!(state.choose_custom_listen_host());
+        assert!(state.form.host_select_all);
+        type_host(&mut state.form, FULL);
+        assert_eq!(state.form.listen_host, FULL);
+        assert_eq!(state.form.custom_listen_host.as_deref(), Some(FULL));
+        assert_eq!(state.form.host_cursor, FULL.len());
+        assert!(!state.form.host_select_all);
+
+        // Arrow/Home/End movement never truncates or rewrites the full value.
+        assert!(state.form.apply_listen_host_key("left", None));
+        assert_eq!(state.form.host_cursor, FULL.len() - 1);
+        assert!(state.form.apply_listen_host_key("left", None));
+        assert_eq!(state.form.host_cursor, FULL.len() - 2);
+        assert_eq!(state.form.listen_host, FULL);
+        assert!(state.form.apply_listen_host_key("home", None));
+        assert_eq!(state.form.host_cursor, 0);
+        assert!(!state.form.apply_listen_host_key("left", None));
+        assert!(state.form.apply_listen_host_key("end", None));
+        assert_eq!(state.form.host_cursor, FULL.len());
+        assert!(!state.form.apply_listen_host_key("right", None));
+        assert_eq!(state.form.listen_host, FULL);
+
+        // Editing happens at the caret; deleting the inserted char restores
+        // the complete IPv6 unchanged.
+        assert!(state.form.apply_listen_host_key("home", None));
+        assert!(state.form.apply_listen_host_key("2", Some("2")));
+        assert_eq!(state.form.listen_host, format!("2{FULL}"));
+        assert_eq!(state.form.host_cursor, 1);
+        assert!(state.form.apply_listen_host_key("home", None));
+        assert!(state.form.apply_listen_host_key("delete", None));
+        assert_eq!(state.form.listen_host, FULL);
+        assert_eq!(state.form.host_cursor, 0);
+        assert!(state.form.apply_listen_host_key("end", None));
+        assert!(state.form.apply_listen_host_key("backspace", None));
+        assert_eq!(state.form.listen_host, &FULL[..FULL.len() - 1]);
+        assert_eq!(state.form.host_cursor, FULL.len() - 1);
+        assert!(state.form.apply_listen_host_key("4", Some("4")));
+        assert_eq!(state.form.listen_host, FULL);
+        assert_eq!(state.form.custom_listen_host.as_deref(), Some(FULL));
+
+        // Click placement clears first-fill select-all and inserts at the
+        // clicked byte boundary.
+        let mut click = SettingsState::new();
+        assert!(click.choose_custom_listen_host());
+        assert!(click.form.host_select_all);
+        assert!(click.form.set_listen_host_cursor(4));
+        assert_eq!(click.form.host_cursor, 4);
+        assert!(!click.form.host_select_all);
+        assert!(click.form.apply_listen_host_key("x", Some("x")));
+        assert_eq!(click.form.listen_host, "127.x0.0.1");
+        assert_eq!(click.form.host_cursor, 5);
+
+        // Cursor movement with select-all active clears the selection and
+        // moves to the corresponding edge without changing the value.
+        let mut selected = SettingsState::new();
+        assert!(selected.choose_custom_listen_host());
+        assert!(selected.form.apply_listen_host_key("left", None));
+        assert!(!selected.form.host_select_all);
+        assert_eq!(selected.form.host_cursor, 0);
+        assert_eq!(selected.form.listen_host, "127.0.0.1");
+
+        // UTF-8 edits stay on char boundaries.
+        let mut utf8 = SettingsState::new();
+        assert!(utf8.choose_custom_listen_host());
+        utf8.form.listen_host = "a中b".into();
+        utf8.form.custom_listen_host = Some("a中b".into());
+        utf8.form.host_cursor = 0;
+        assert!(utf8.form.set_listen_host_cursor(2));
+        assert_eq!(utf8.form.host_cursor, 1);
+        assert!(utf8.form.apply_listen_host_key("right", None));
+        assert_eq!(utf8.form.host_cursor, 4);
+        assert!(utf8.form.apply_listen_host_key("backspace", None));
+        assert_eq!(utf8.form.listen_host, "ab");
     }
 }

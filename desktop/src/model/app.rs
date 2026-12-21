@@ -1112,6 +1112,9 @@ impl AppModel {
 
     /// Apply one key event to a text buffer; returns true when the text changed.
     pub fn apply_text_key(&mut self, id: TextFieldId, key: &str, key_char: Option<&str>) -> bool {
+        if id == TextFieldId::SettingsHost {
+            return self.settings.form.apply_listen_host_key(key, key_char);
+        }
         let mut changed = false;
         self.edit_field(id, |buf| match key {
             "backspace" => {
@@ -1483,6 +1486,9 @@ impl AppModel {
         }
         if self.keys.profile_dropdown.is_some() {
             self.keys.close_profile_dropdown();
+            return true;
+        }
+        if self.settings.close_listen_host_dropdown() {
             return true;
         }
         false

@@ -24,9 +24,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 #[cfg(target_os = "macos")]
 use gpui::{MouseButton, MouseDownEvent};
 use gpui::{
-    App, Bounds, ClipboardItem, Context, Entity, FocusHandle, Global, KeyDownEvent, QuitMode,
-    Render, ScrollHandle, Subscription, TitlebarOptions, Window, WindowAppearance, WindowBounds,
-    WindowHandle, WindowId, WindowOptions, div, point, prelude::*, px, rgb, size,
+    App, Bounds, ClipboardItem, Context, Entity, FocusHandle, Global, KeyDownEvent, Pixels, Point,
+    QuitMode, Render, ScrollHandle, ShapedLine, Subscription, TitlebarOptions, Window,
+    WindowAppearance, WindowBounds, WindowHandle, WindowId, WindowOptions, div, point, prelude::*,
+    px, rgb, size,
 };
 use gpui_platform::application;
 use serde_json::json;
@@ -53,6 +54,22 @@ const STATUS_REFRESH_INTERVAL: Duration = Duration::from_millis(1500);
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
 
 pub(crate) type SharedAppModel = Rc<RefCell<AppModel>>;
+
+/// Last-painted geometry/text shape of the single-line custom listen-host
+/// input. Used for click-to-place-caret and exposed in acceptance layout JSON
+/// to assert the caret stays visible while the full IP scrolls horizontally.
+#[cfg_attr(not(feature = "acceptance"), allow(dead_code))]
+pub(crate) struct SettingsHostInputMetrics {
+    pub(crate) content_bounds: Bounds<Pixels>,
+    pub(crate) text: String,
+    pub(crate) line: ShapedLine,
+    pub(crate) cursor: usize,
+    pub(crate) caret_x: f32,
+    pub(crate) caret_visible_x: f32,
+    pub(crate) scroll_x: f32,
+    pub(crate) text_width: f32,
+    pub(crate) view_width: f32,
+}
 
 const TEXT_FIELDS: [TextFieldId; 25] = [
     TextFieldId::KeyName,
@@ -176,6 +193,13 @@ pub(crate) struct AppView {
     profile_field_bounds: Rc<RefCell<HashMap<ProfileField, Bounds<gpui::Pixels>>>>,
     profile_dropdown_bounds: Rc<RefCell<HashMap<ProfileField, Bounds<gpui::Pixels>>>>,
     profile_overlay_notify_pending: bool,
+    /// Last painted bounds of the settings listen-address control and its
+    /// dropdown overlay (tracked in all builds for anchoring/outside clicks).
+    settings_host_anchor_bounds: Rc<RefCell<Option<Bounds<gpui::Pixels>>>>,
+    settings_host_dropdown_bounds: Rc<RefCell<Option<Bounds<gpui::Pixels>>>>,
+    /// Single-line custom listen-host text/caret metrics (all builds; used by
+    /// mouse-click caret placement and acceptance layout diagnostics).
+    pub(crate) settings_host_input_metrics: Rc<RefCell<Option<SettingsHostInputMetrics>>>,
     field_focus: HashMap<TextFieldId, FocusHandle>,
     theme_state: ThemeState,
     appearance_sub: Option<Subscription>,
@@ -267,6 +291,9 @@ impl AppView {
             profile_field_bounds: Rc::new(RefCell::new(HashMap::new())),
             profile_dropdown_bounds: Rc::new(RefCell::new(HashMap::new())),
             profile_overlay_notify_pending: false,
+            settings_host_anchor_bounds: Rc::new(RefCell::new(None)),
+            settings_host_dropdown_bounds: Rc::new(RefCell::new(None)),
+            settings_host_input_metrics: Rc::new(RefCell::new(None)),
             field_focus,
             theme_state: ThemeState::new(prefs.theme, SystemAppearance::Light),
             appearance_sub: None,
@@ -722,24 +749,119 @@ impl AppView {
         event: &gpui::MouseDownEvent,
         cx: &mut Context<Self>,
     ) {
-        let field = match self.model.borrow().keys.profile_dropdown.as_ref() {
-            Some(dd) => dd.field,
-            None => return,
-        };
-        let in_field = self
-            .profile_field_bounds
+        if let Some(field) = self
+            .model
             .borrow()
-            .get(&field)
-            .is_some_and(|b| b.contains(&event.position));
-        let in_panel = self
-            .profile_dropdown_bounds
-            .borrow()
-            .get(&field)
-            .is_some_and(|b| b.contains(&event.position));
-        if !in_field && !in_panel {
-            self.model.borrow_mut().keys.close_profile_dropdown();
-            cx.notify();
+            .keys
+            .profile_dropdown
+            .as_ref()
+            .map(|dd| dd.field)
+        {
+            let in_field = self
+                .profile_field_bounds
+                .borrow()
+                .get(&field)
+                .is_some_and(|b| b.contains(&event.position));
+            let in_panel = self
+                .profile_dropdown_bounds
+                .borrow()
+                .get(&field)
+                .is_some_and(|b| b.contains(&event.position));
+            if !in_field && !in_panel {
+                self.model.borrow_mut().keys.close_profile_dropdown();
+                cx.notify();
+            }
         }
+        if self.model.borrow().settings.listen_host_dropdown_open {
+            let in_field = self
+                .settings_host_anchor_bounds
+                .borrow()
+                .is_some_and(|b| b.contains(&event.position));
+            let in_panel = self
+                .settings_host_dropdown_bounds
+                .borrow()
+                .is_some_and(|b| b.contains(&event.position));
+            if !in_field && !in_panel {
+                self.model
+                    .borrow_mut()
+                    .settings
+                    .close_listen_host_dropdown();
+                cx.notify();
+            }
+        }
+    }
+
+    /// Track the painted bounds of the settings listen-address control in all
+    /// builds so its dropdown overlay can be anchored without shifting layout.
+    pub(crate) fn track_settings_host_bounds(
+        &self,
+        element: impl IntoElement,
+    ) -> impl IntoElement {
+        let bounds = self.settings_host_anchor_bounds.clone();
+        div()
+            .on_children_prepainted(move |children, _window, _cx| {
+                if let Some(b) = children.first() {
+                    *bounds.borrow_mut() = Some(*b);
+                }
+            })
+            .child(element)
+    }
+
+    /// Map a click position over the custom listen-host input to a byte
+    /// cursor index using the last painted shaped line and scroll offset.
+    pub(crate) fn settings_host_cursor_at(&self, position: Point<Pixels>) -> Option<usize> {
+        let current = self.model.borrow().settings.form.listen_host.clone();
+        let metrics = self.settings_host_input_metrics.borrow();
+        let metrics = metrics.as_ref()?;
+        if metrics.text != current {
+            return None;
+        }
+        if current.is_empty() {
+            return Some(0);
+        }
+        let left = metrics.content_bounds.left().as_f32();
+        let right = metrics.content_bounds.right().as_f32();
+        let click_x = position.x.as_f32().clamp(left, right);
+        let local_x = px(click_x - left + metrics.scroll_x);
+        Some(metrics.line.closest_index_for_x(local_x))
+    }
+
+    fn render_settings_host_dropdown_overlay(
+        &mut self,
+        model: &AppModel,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+        viewport_height: f32,
+    ) -> Option<gpui::AnyElement> {
+        if model.workspace != Workspace::Settings || !model.settings.listen_host_dropdown_open {
+            return None;
+        }
+        let anchor = (*self.settings_host_anchor_bounds.borrow())?;
+        let width = anchor.size.width.as_f32().max(220.0);
+        let left = anchor.left().as_f32();
+        let panel_estimate = 170.0;
+        let below = anchor.bottom().as_f32() + 4.0;
+        let top = if below + panel_estimate > viewport_height - 8.0 {
+            (anchor.top().as_f32() - panel_estimate - 4.0).max(8.0)
+        } else {
+            below
+        };
+        let panel = views::settings::render_host_dropdown(self, model, theme, cx);
+        let panel_bounds = self.settings_host_dropdown_bounds.clone();
+        Some(
+            div()
+                .absolute()
+                .left(px(left))
+                .top(px(top))
+                .w(px(width))
+                .on_children_prepainted(move |children, _window, _cx| {
+                    if let Some(b) = children.first() {
+                        *panel_bounds.borrow_mut() = Some(*b);
+                    }
+                })
+                .child(panel)
+                .into_any_element(),
+        )
     }
 
     fn render_profile_dropdown_overlay(
@@ -1513,8 +1635,39 @@ impl AppView {
         }
     }
 
-    pub(crate) fn set_listen_host(&mut self, cx: &mut Context<Self>, host: &str) {
-        self.model.borrow_mut().settings.form.listen_host = host.to_string();
+    pub(crate) fn toggle_listen_host_dropdown(&mut self, cx: &mut Context<Self>) {
+        self.model.borrow_mut().settings.toggle_listen_host_dropdown();
+        cx.notify();
+    }
+
+    pub(crate) fn select_listen_host_preset(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        preset: &str,
+    ) {
+        self.model
+            .borrow_mut()
+            .settings
+            .choose_listen_host_preset(preset);
+        if self.focused_field == Some(TextFieldId::SettingsHost) {
+            self.focused_field = None;
+            let handle = self.root_focus.clone();
+            window.focus(&handle, cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn select_custom_listen_host(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.model
+            .borrow_mut()
+            .settings
+            .choose_custom_listen_host();
+        self.focus_field(TextFieldId::SettingsHost, window, cx);
         cx.notify();
     }
 
@@ -1985,6 +2138,7 @@ impl Render for AppView {
         let theme = self.theme_state.theme.clone();
         let stopped = !model.sidecar_running && model.sidecar_line.contains("已停止");
         let window_width = window.viewport_size().width.as_f32();
+        let window_height = window.viewport_size().height.as_f32();
         // Both the history list and the session-detail sub-page use a fixed
         // viewport; each view owns its own inner scroll container.
         let history_fixed = model.workspace == Workspace::History;
@@ -2059,6 +2213,8 @@ impl Render for AppView {
         };
         let profile_dropdown_overlay =
             self.render_profile_dropdown_overlay(&model, &theme, cx);
+        let settings_host_dropdown_overlay =
+            self.render_settings_host_dropdown_overlay(&model, &theme, cx, window_height);
         let approval_modal = if model.sessions.dialog.is_some() {
             Some(
                 views::approval::render_dialog(self, &model, &theme, cx).into_any_element(),
@@ -2109,6 +2265,7 @@ impl Render for AppView {
             .child(toasts)
             .child(drawer)
             .when_some(profile_dropdown_overlay, |el, overlay| el.child(overlay))
+            .when_some(settings_host_dropdown_overlay, |el, overlay| el.child(overlay))
             .when_some(approval_modal, |el, modal| el.child(modal))
             .when_some(profile_modal, |el, modal| el.child(modal))
             .when_some(frp_modal, |el, modal| el.child(modal))
