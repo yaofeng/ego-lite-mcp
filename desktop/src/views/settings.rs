@@ -2,17 +2,304 @@
 //! constraint summaries, live field linkage, URL preview, pre-validation,
 //! whitelists), plus data policy and persisted summary.
 
-use gpui::{Context, FontWeight, IntoElement, div, prelude::*, px, rgb};
+use gpui::{
+    AnyElement, Context, ElementId, FontWeight, IntoElement, KeyDownEvent, MouseButton,
+    SharedString, div, prelude::*, px, rgb,
+};
 
 use super::{
-    card_bg, checkbox_row, error_box, faint, info_box, risk_badge,
+    card_bg, checkbox_row, error_box, faint, icon_button, info_box, risk_badge,
     secondary_button, selectable_chip, subheading,
 };
 use crate::app::AppView;
 use crate::model::{
-    AppModel, NETWORK_MODES, RiskLevel, TextFieldId, network_mode_risk, network_mode_summary,
+    AppModel, LISTEN_HOST_CUSTOM_LABEL, NETWORK_MODES, RiskLevel, TextFieldId,
+    network_mode_risk, network_mode_summary,
 };
 use crate::theme::Theme;
+
+const HOST_PRESET_OPTIONS: [(&str, &str); 3] = [
+    ("127.0.0.1", "settings-host-loopback"),
+    ("0.0.0.0", "settings-host-v4-any"),
+    ("::", "settings-host-v6-any"),
+];
+
+const HOST_DROPDOWN_TOGGLE_HINT: &str = "选择监听地址";
+const HOST_SUGGESTION_HINT: &str = "应用 URL 建议到白名单";
+
+/// Options panel rendered in the root overlay for the listen-address select:
+/// the three existing presets in order followed by the editable custom entry.
+pub(crate) fn render_host_dropdown(
+    view: &AppView,
+    model: &AppModel,
+    theme: &Theme,
+    cx: &mut Context<AppView>,
+) -> AnyElement {
+    let form = &model.settings.form;
+    let custom_selected = form.is_custom_listen_host();
+    let mut panel = div()
+        .id("settings-host-dropdown-panel")
+        .w_full()
+        .p(px(6.0))
+        .bg(rgb(theme.surface))
+        .border_1()
+        .border_color(rgb(theme.border_strong))
+        .rounded(px(10.0))
+        .flex()
+        .flex_col()
+        .gap(px(2.0))
+        .occlude();
+    for (value, id) in HOST_PRESET_OPTIONS {
+        let selected = !custom_selected && form.listen_host.trim() == value;
+        let value_owned = value.to_string();
+        let mut row = div()
+            .id(id)
+            .px(px(8.0))
+            .py(px(7.0))
+            .rounded(px(8.0))
+            .bg(rgb(if selected { theme.accent_soft } else { theme.surface }))
+            .cursor_pointer()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .role(gpui::Role::Button)
+            .aria_label(format!("监听地址 {value}"))
+            .on_click(cx.listener(move |view, _, window, cx| {
+                view.select_listen_host_preset(window, cx, &value_owned);
+            }))
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .font_weight(if selected {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(rgb(if selected { theme.accent } else { theme.text }))
+                    .child(value),
+            );
+        if selected {
+            row = row.child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(rgb(theme.accent))
+                    .child("✓"),
+            );
+        }
+        panel = panel.child(view.record_control(id, row));
+    }
+    let mut custom_row = div()
+        .id("settings-host-custom")
+        .px(px(8.0))
+        .py(px(7.0))
+        .rounded(px(8.0))
+        .bg(rgb(if custom_selected {
+            theme.accent_soft
+        } else {
+            theme.surface
+        }))
+        .cursor_pointer()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(8.0))
+        .role(gpui::Role::Button)
+        .aria_label(format!("监听地址 {LISTEN_HOST_CUSTOM_LABEL}"))
+        .on_click(cx.listener(|view, _, window, cx| view.select_custom_listen_host(window, cx)))
+        .child(
+            div()
+                .text_size(px(12.0))
+                .font_weight(if custom_selected {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::NORMAL
+                })
+                .text_color(rgb(if custom_selected {
+                    theme.accent
+                } else {
+                    theme.text
+                }))
+                .child(LISTEN_HOST_CUSTOM_LABEL),
+        );
+    if custom_selected {
+        custom_row = custom_row.child(
+            div()
+                .text_size(px(11.0))
+                .text_color(rgb(theme.accent))
+                .child("✓"),
+        );
+    }
+    panel = panel.child(view.record_control("settings-host-custom", custom_row));
+    view.record_control("settings-host-dropdown-panel", panel)
+        .into_any_element()
+}
+
+fn host_preset_select(
+    _view: &AppView,
+    model: &AppModel,
+    theme: &Theme,
+    cx: &mut Context<AppView>,
+) -> AnyElement {
+    let value = model.settings.form.listen_host.clone();
+    let open = model.settings.listen_host_dropdown_open;
+    div()
+        .id("settings-host-select")
+        .w_full()
+        .min_w(px(0.0))
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(8.0))
+        .px(px(10.0))
+        .py(px(7.0))
+        .bg(rgb(theme.surface))
+        .border_1()
+        .border_color(rgb(if open {
+            theme.accent
+        } else {
+            theme.border_strong
+        }))
+        .rounded(px(8.0))
+        .cursor_pointer()
+        .role(gpui::Role::Button)
+        .aria_label(format!("监听地址 {value}，点击选择"))
+        .on_click(cx.listener(|view, _, _, cx| view.toggle_listen_host_dropdown(cx)))
+        .child(
+            div()
+                .text_size(px(12.0))
+                .text_color(rgb(theme.text))
+                .truncate()
+                .child(value),
+        )
+        .child(
+            div()
+                .flex_none()
+                .text_size(px(11.0))
+                .text_color(rgb(theme.text_faint))
+                .child("▾"),
+        )
+        .into_any_element()
+}
+
+fn host_custom_input(
+    view: &AppView,
+    model: &AppModel,
+    theme: &Theme,
+    cx: &mut Context<AppView>,
+) -> impl IntoElement {
+    let form = &model.settings.form;
+    let value = form.listen_host.clone();
+    let focused = view.focused_field == Some(TextFieldId::SettingsHost);
+    let selected_all = focused && form.host_select_all;
+    let focus = view.field_focus(TextFieldId::SettingsHost);
+    let empty = value.is_empty();
+    let display: SharedString = if empty {
+        "输入自定义 IP".into()
+    } else {
+        value.into()
+    };
+    let text_color = if empty {
+        rgb(theme.text_muted)
+    } else {
+        rgb(theme.text)
+    };
+    div()
+        .id(ElementId::Name(SharedString::from(
+            "settings-host-custom-input",
+        )))
+        .track_focus(&focus)
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|view, _: &gpui::MouseDownEvent, window, cx| {
+                view.focus_field(TextFieldId::SettingsHost, window, cx);
+            }),
+        )
+        .on_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
+            view.on_field_key(TextFieldId::SettingsHost, event, window, cx);
+        }))
+        .w_full()
+        .min_w(px(0.0))
+        .px(px(10.0))
+        .py(px(7.0))
+        .bg(rgb(if selected_all {
+            theme.accent_soft
+        } else {
+            theme.surface
+        }))
+        .text_color(text_color)
+        .text_size(px(12.0))
+        .border_1()
+        .border_color(rgb(if focused {
+            theme.focus_ring
+        } else {
+            theme.border_strong
+        }))
+        .rounded(px(8.0))
+        .cursor_text()
+        .aria_label("监听地址（自定义 IP）")
+        .child(display)
+}
+
+fn host_custom_control(
+    view: &AppView,
+    model: &AppModel,
+    theme: &Theme,
+    cx: &mut Context<AppView>,
+) -> AnyElement {
+    view.record_icon_hint("settings-host-dropdown-toggle", HOST_DROPDOWN_TOGGLE_HINT);
+    div()
+        .w_full()
+        .min_w(px(0.0))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .child(view.record_control_in_wrapper(
+            "settings-host-custom-input",
+            div().flex_1().min_w(px(0.0)).flex().flex_col(),
+            host_custom_input(view, model, theme, cx),
+        ))
+        .child(view.record_control_flex_none(
+            "settings-host-dropdown-toggle",
+            icon_button(
+                "settings-host-dropdown-toggle",
+                "▾",
+                HOST_DROPDOWN_TOGGLE_HINT,
+                theme,
+            )
+            .on_click(cx.listener(|view, _, _, cx| view.toggle_listen_host_dropdown(cx))),
+        ))
+        .into_any_element()
+}
+
+fn listen_host_field(
+    view: &AppView,
+    model: &AppModel,
+    theme: &Theme,
+    cx: &mut Context<AppView>,
+) -> impl IntoElement {
+    let control = if model.settings.form.is_custom_listen_host() {
+        host_custom_control(view, model, theme, cx)
+    } else {
+        host_preset_select(view, model, theme, cx)
+    };
+    div()
+        .w_full()
+        .min_w(px(0.0))
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .child(faint("监听地址（IP）", theme))
+        .child(view.record_control_in_wrapper(
+            "field-settings-host",
+            div().w_full().min_w(px(0.0)).flex().flex_col(),
+            view.track_settings_host_bounds(control),
+        ))
+}
 
 fn risk_colors(theme: &Theme, level: RiskLevel) -> (u32, u32, u32) {
     match level {
@@ -341,112 +628,91 @@ pub(crate) fn render(
                 )),
         )
         .child({
-            let listen_row = div()
+            let host_col = div()
+                .flex_1()
+                .min_w(px(0.0))
+                .flex()
+                .flex_col()
+                .child(listen_host_field(view, model, theme, cx));
+            let port_col = div()
+                .w(px(120.0))
+                .flex_none()
+                .flex()
+                .flex_col()
+                .child(settings_field(
+                    "监听端口",
+                    view,
+                    model,
+                    theme,
+                    TextFieldId::SettingsPort,
+                    "38471",
+                    cx,
+                ));
+            let listen_inputs = div()
                 .w_full()
                 .min_w(px(0.0))
                 .flex()
                 .flex_row()
-                .flex_wrap()
-                .items_end()
-                .gap(px(12.0))
-                .child(
-                    div()
-                        .flex_grow(1.2)
-                        .min_w(px(170.0))
-                        .flex()
-                        .flex_col()
-                        .child(settings_field(
-                            "监听地址（IP）",
-                            view,
-                            model,
-                            theme,
-                            TextFieldId::SettingsHost,
-                            "127.0.0.1",
-                            cx,
-                        )),
-                )
-                .child(
-                    div()
-                        .flex_grow(0.8)
-                        .min_w(px(140.0))
-                        .flex()
-                        .flex_col()
-                        .child(settings_field(
-                            "监听端口",
-                            view,
-                            model,
-                            theme,
-                            TextFieldId::SettingsPort,
-                            "38471",
-                            cx,
-                        )),
-                )
-                .child(
-                    div()
-                        .flex_grow(2.0)
-                        .min_w(px(280.0))
-                        .flex()
-                        .flex_col()
-                        .gap(px(8.0))
-                        .child(faint("快捷监听地址", theme))
-                        .child(
-                            div()
-                                .w_full()
-                                .min_w(px(0.0))
-                                .min_h(px(33.0))
-                                .flex()
-                                .flex_row()
-                                .flex_wrap()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(6.0))
-                                .child(view.record_control_flex_none(
-                                    "settings-host-loopback",
-                                    selectable_chip(
-                                        "settings-host-loopback",
-                                        "127.0.0.1",
-                                        form.listen_host.trim() == "127.0.0.1",
-                                        theme,
-                                        cx.listener(|view, _, _, cx| view.set_listen_host(cx, "127.0.0.1")),
-                                    ),
-                                ))
-                                .child(view.record_control_flex_none(
-                                    "settings-host-v4-any",
-                                    selectable_chip(
-                                        "settings-host-v4-any",
-                                        "0.0.0.0",
-                                        form.listen_host.trim() == "0.0.0.0",
-                                        theme,
-                                        cx.listener(|view, _, _, cx| view.set_listen_host(cx, "0.0.0.0")),
-                                    ),
-                                ))
-                                .child(view.record_control_flex_none(
-                                    "settings-host-v6-any",
-                                    selectable_chip(
-                                        "settings-host-v6-any",
-                                        "::",
-                                        form.listen_host.trim() == "::",
-                                        theme,
-                                        cx.listener(|view, _, _, cx| view.set_listen_host(cx, "::")),
-                                    ),
-                                )),
-                        ),
-                );
+                .items_start()
+                .gap(px(8.0))
+                .child(host_col)
+                .child(port_col);
+            let external_field = settings_field(
+                "外部接入 URL（反向代理必填 HTTPS，其他模式可选）",
+                view,
+                model,
+                theme,
+                TextFieldId::SettingsExternalUrl,
+                "https://mcp.example.test/mcp",
+                cx,
+            );
+            let listen_row = if window_width >= 900.0 {
+                div()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .flex()
+                    .flex_row()
+                    .items_start()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex()
+                            .flex_col()
+                            .child(listen_inputs),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex()
+                            .flex_col()
+                            .child(external_field),
+                    )
+            } else {
+                div()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.0))
+                    .child(listen_inputs)
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w(px(0.0))
+                            .flex()
+                            .flex_col()
+                            .child(external_field),
+                    )
+            };
             view.record_control_in_wrapper(
                 "settings-listen-row",
                 div().w_full().min_w(px(0.0)).flex().flex_col(),
                 listen_row,
             )
-        })
-        .child(settings_field(
-            "外部接入 URL（反向代理必填 HTTPS，其他模式可选）",
-            view,
-            model,
-            theme,
-            TextFieldId::SettingsExternalUrl,
-            "https://mcp.example.test/mcp",
-            cx,
-        ));
+        });
 
     if form.network_mode == "dev_plaintext" {
         config = config.child(view.record_control(
@@ -557,6 +823,7 @@ pub(crate) fn render(
             host_suggestion.clone().unwrap_or_else(|| "（无）".to_string()),
             origin_suggestion.clone().unwrap_or_else(|| "（无）".to_string())
         );
+        view.record_icon_hint("settings-apply-url-suggestions", HOST_SUGGESTION_HINT);
         config = config.child(
             div()
                 .flex()
@@ -567,8 +834,13 @@ pub(crate) fn render(
                 .child(faint(suggestion_text, theme))
                 .child(view.record_control_flex_none(
                     "settings-apply-url-suggestions",
-                    secondary_button("settings-apply-url-suggestions", "应用 URL 建议到白名单", theme)
-                        .on_click(cx.listener(|view, _, _, cx| view.apply_url_suggestions(cx))),
+                    icon_button(
+                        "settings-apply-url-suggestions",
+                        "⇥",
+                        HOST_SUGGESTION_HINT,
+                        theme,
+                    )
+                    .on_click(cx.listener(|view, _, _, cx| view.apply_url_suggestions(cx))),
                 )),
         );
     }

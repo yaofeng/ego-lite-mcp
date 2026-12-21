@@ -284,6 +284,7 @@ impl UiFixture {
         }
         if let Some(v) = &d.settings_listen_host {
             model.settings.form.listen_host = v.clone();
+            model.settings.form.sync_listen_host_selection();
         }
         if let Some(v) = &d.settings_listen_port {
             model.settings.form.listen_port = v.clone();

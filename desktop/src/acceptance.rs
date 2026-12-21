@@ -193,6 +193,10 @@ fn model_json(m: &AppModel) -> Value {
             "current": m.settings.current,
             "form": {
                 "listen_host": m.settings.form.listen_host,
+                "listen_host_mode": m.settings.form.listen_host_mode.id(),
+                "custom_listen_host": m.settings.form.custom_listen_host,
+                "host_select_all": m.settings.form.host_select_all,
+                "listen_host_dropdown_open": m.settings.listen_host_dropdown_open,
                 "listen_port": m.settings.form.listen_port,
                 "network_mode": m.settings.form.network_mode,
                 "external_url": m.settings.form.external_url,
@@ -765,14 +769,43 @@ pub fn run_cli() {
                 let request: Value = serde_json::from_str(arg).unwrap_or(Value::Null);
                 let seq = request.get("seq").and_then(|v| v.as_u64());
                 let response = request.get("value").cloned();
+                let error_code = request
+                    .get("error_code")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+                let error_message = request
+                    .get("error_message")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let error_field = request
+                    .get("error_field")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+                let usage_err = error_code.is_none() && response.is_none();
+                let result: Result<Value, SidecarError> = if let Some(code) = error_code {
+                    Err(SidecarError::Remote(IpcError {
+                        field: error_field,
+                        code,
+                        message: error_message,
+                    }))
+                } else if let Some(response) = response {
+                    Ok(response)
+                } else {
+                    Ok(Value::Null)
+                };
                 let spec = seq.and_then(|seq| {
                     model.borrow().request_log.iter().find(|spec| spec.seq == seq).cloned()
                 });
-                match (fixture_data.is_some(), spec, response) {
-                    (true, Some(spec), Some(response)) => {
+                match (fixture_data.is_some(), spec) {
+                    (true, Some(_)) if usage_err => err(
+                        id,
+                        "usage: respond {\"seq\":N,\"value\":{...}} or {\"seq\":N,\"error_code\":\"...\"}",
+                    ),
+                    (true, Some(spec)) => {
                         let queued = {
                             let mut m = model.borrow_mut();
-                            m.apply_response(&spec, Ok(response));
+                            m.apply_response(&spec, result);
                             m.take_queued_requests()
                         };
                         let _ = window.update(&mut cx, |view, _window, cx| {
@@ -786,12 +819,12 @@ pub fn run_cli() {
                         ok(id, json!({
                             "seq": seq, "last_action": m.last_action, "last_error": m.last_error,
                             "keys": {"last_result": m.keys.last_result, "error": m.keys.error},
+                            "settings": {"last_result": m.settings.last_result, "error": m.settings.error},
                             "sessions": {"last_result": m.sessions.last_result, "error": m.sessions.error},
                         }))
                     }
-                    (false, _, _) => err(id, "respond command is disabled outside fixture mode"),
-                    (true, None, _) => err(id, format!("request not found for seq: {seq:?}")),
-                    (true, _, None) => err(id, "usage: respond {\"seq\":N,\"value\":{...}}"),
+                    (false, _) => err(id, "respond command is disabled outside fixture mode"),
+                    (true, None) => err(id, format!("request not found for seq: {seq:?}")),
                 }
             }
             "fixture" => {

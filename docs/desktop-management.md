@@ -289,3 +289,15 @@ EGOMCP_EGO_BROWSER_PATH="$PWD/bin/fakeego" \
 - **运行中应用端口冲突定位（补充）**：`startWithLocked` 在启动前校验监听端口占用并保留出错字段，`applyLocked` 运行中应用失败分支将 `field` 透传到 `frp_apply_failed` 错误；接入监听端口被占用时返回 `field: "listen_port"`，桌面端在「接入监听端口」字段下内联显示原因，旧生效配置保留供「恢复上次可用配置并启动」。回归：`TestRestoreAndStartAfterFailedApply`（字段、旧配置恢复、`last_error` 可折叠）与 `desktop/tests/real_sidecar_workspaces.rs` 运行中占用端口失败→字段定位/单条通知/错误去重→`frp.restore_and_start` 恢复全链路。
 - **页头消息中心铃铛图标**：共享页头 `notifications-bell` 改为复用现有 `icon_button` 的 26×26 铃铛图标按钮，未读时显示数量角标（超过 99 显示 `99+`），悬停提示与无障碍名称保持「消息中心」，点击仍打开消息中心抽屉。`scripts/ui-theme-acceptance.py::run_notifications_bell_icon` 在 1280/800/720 宽度验证无未读/有未读状态、点击开关抽屉、标记已读后角标消失，以及 720 宽下切换各工作区时按钮保持 26×26 且不与页头拖拽区重叠（截图 `bell-720x800-unread.png`）。
 - **验证**：`go test ./...`；`cargo test`（134 单测 + 外观/真实 sidecar 集成）；`cargo check --all-targets` 与 `--features acceptance --all-targets`；`ui-theme-acceptance.py` 全量 1818/1819 通过（仅未传 `--egomcp/--ego-browser` 的真实 sidecar 主题切换用例按预期跳过）。
+
+## PPY-53 监听地址下拉、外部 URL 布局与图标按钮（2026-12-21）
+
+- **监听地址下拉**：移除「快捷监听地址」chips，改为「监听地址（IP）」下拉选择（`settings-host-select`），选项依次为预置 `127.0.0.1`、`0.0.0.0`、`::` 与「自定义」；预置项只可选择，自定义项原位显示可编辑 IP 输入框与 26×26 下拉图标按钮（复用 `views::icon_button`，tooltip / `aria_label` 为「选择监听地址」）。
+  - 加载配置或保存成功时，返回 IP 去空白后按前三个预置精确匹配，否则自动进入自定义并显示可编辑的实际 IP（如 `::1`、`192.168.1.8`）；保存预置成功后旧自定义草稿清空（不跨次保存保留）。
+  - 首次切到自定义时以当前预置作为初始草稿并全选（`host_select_all`：下一次输入替换整段、退格清空整段）；之后 `自定义 → 预置 → 自定义` 保留上次自定义草稿（含空或未完成输入），切换地址不改动端口、外部接入 URL、两份白名单、网络模式或明文确认。
+  - 输入与预置相同的文本仍保持自定义，直到保存成功按返回值回填；预览、校验与保存补丁只取当前激活选项，隐藏的无效草稿不阻塞预置；空/非法 IP 或不兼容模式展示校验错误并阻止保存；保存或绑定错误保留输入草稿与上一份已生效配置。
+  - 网络模式切换沿用原有联动（IP / 明文确认 / 外部 URL / 白名单）并按重写后的实际 IP 同步下拉模式；Esc 与点击浮层外部关闭下拉。
+- **布局**：监听行在 `>=900px` 分为左右两半：左侧监听地址 + 监听端口，右侧外部接入 URL，与下一行 `allowed_hosts` / `allowed_origins` 左右边缘对齐，移除旧整行外部 URL；自定义态保持对齐。`<900px` 地址/端口保持同行、外部 URL 折为整行，控件均可操作、不裁切；保留反向代理 HTTPS 提示与校验。
+- **应用 URL 建议按钮**：仅当存在 Host/Origin 建议时显示；改为 26×26 小型图标按钮（`settings-apply-url-suggestions`，复用 `views::icon_button`，tooltip / `aria_label` 保持「应用 URL 建议到白名单」）。点击将 Host/Origin 建议合并进白名单草稿，保留手动输入、重复点击幂等且不自动保存。
+- **验收**：`scripts/ui-theme-acceptance.py` 更新 `run_settings_layout`（移除旧快捷 chips、整行 URL 与全字段滚动可达断言；覆盖 1280/1100/900/899/820/760/720 × 800 与 720×720、normal/stress；校验 `>=900px` 两半对齐、`<900px` 折行、自定义态对齐与控制可达，新增 `1280x800-settings-host-custom.png` 截图）并新增 `run_ppy53_settings_controls`（预置匹配与自定义回显、首次全选覆盖、草稿保留含空草稿、隐藏无效草稿不阻塞预置、输入等值保持自定义、空/非法 IP 与不兼容模式阻止保存、预置保存后清旧草稿、保存失败保留输入与生效配置后重试成功、`::1` 加载回显、地址切换字段保持、模式切换同步、建议图标按钮合并/幂等/不自动保存、Esc 关闭下拉）。`acceptance.rs` 的 fixture `respond` 支持错误响应，模型 JSON 暴露 `listen_host_mode`、`custom_listen_host`、`host_select_all`、`listen_host_dropdown_open`。
+- **验证**：`python3 -m py_compile scripts/ui-theme-acceptance.py`；`cargo check --offline --features acceptance --all-targets`；`cargo test --offline --lib`（138 passed）；`cargo build --offline --bin acceptance --features acceptance`；`ui-theme-acceptance.py` 定向 `run_ppy53_settings_controls` + `run_settings_layout`（224/224 通过）与全量回归结果见交付评论。

@@ -173,6 +173,12 @@ class Driver:
         payload = {"seq": seq, "value": value}
         return self.cmd("respond " + json.dumps(payload, ensure_ascii=False))
 
+    def respond_error(self, seq, code, message="", field=None):
+        payload = {"seq": seq, "error_code": code, "error_message": message}
+        if field is not None:
+            payload["error_field"] = field
+        return self.cmd("respond " + json.dumps(payload, ensure_ascii=False))
+
     def quit(self):
         if self.closed:
             return
@@ -491,6 +497,21 @@ class Runner:
         result = d.click((bounds["x0"] + bounds["x1"]) / 2.0,
                          (bounds["y0"] + bounds["y1"]) / 2.0)
         return result, bounds
+
+    def scroll_workspace_to_control(self, d, control, width=1280, height=800):
+        """Scroll the workspace scroll container until a recorded control is
+        fully inside the visible content viewport; returns its bounds."""
+        for _ in range(36):
+            lay = d.layout()
+            b = (lay.get("control_bounds") or {}).get(control)
+            if b and b["w"] > 0 and b["h"] > 0:
+                if b["y0"] >= 66.0 - 0.5 and b["y1"] <= height - 6.0 + 0.5:
+                    return b
+                d.scroll(width - 80, height - 80,
+                         -200 if b["y1"] > height - 6.0 else 200)
+            else:
+                d.scroll(width - 80, height - 80, -200)
+        return (d.layout().get("control_bounds") or {}).get(control)
 
     def scroll_into_list_view(self, d, control, scroll_key="audit_scroll", pad=6.0):
         """Scroll the list container by the exact delta needed to bring a
@@ -2258,9 +2279,10 @@ class Runner:
                 d.quit()
 
     def run_settings_layout(self, fixture, stress):
-        """Settings 「监听模式与接入配置」 layout: uniform mode cards, aligned
-        listen fields row, full-row external URL, equal-width whitelist fields,
-        and reachability at narrow widths."""
+        """Settings 「监听模式与接入配置」 layout: uniform mode cards, two-half
+        listen row (address+port left, external URL right) aligned with the
+        whitelist fields at >=900px, stacked narrow layout below 900px, no
+        legacy quick-host chips, and custom dropdown state alignment."""
         cases = [
             (1280, 800, fixture, "normal"),
             (1100, 800, fixture, "normal"),
@@ -2312,15 +2334,20 @@ class Runner:
                 wh = cb.get("settings-whitelist-row")
                 hosts = cb.get("field-settings-allowed-hosts")
                 origins = cb.get("field-settings-allowed-origins")
-                chips = [cb.get(k) for k in
-                         ("settings-host-loopback", "settings-host-v4-any",
-                          "settings-host-v6-any")]
-                self.check(prefix + ".external_url_own_full_row",
-                           bool(row) and bool(ext)
-                           and abs(row["x0"] - ext["x0"]) <= 0.5
-                           and abs(row["x1"] - ext["x1"]) <= 0.5
-                           and ext["y0"] > row["y1"] - 0.5,
-                           {"row": row, "external": ext})
+                form = st["settings"]["form"]
+                self.check(prefix + ".host_select_default",
+                           form["listen_host_mode"] == "preset"
+                           and form["listen_host"] == "127.0.0.1"
+                           and form["custom_listen_host"] is None
+                           and form["listen_host_dropdown_open"] is False
+                           and bool(host) and host["w"] > 0 and host["h"] > 0,
+                           {"form": form, "host": host})
+                legacy_ids = ("settings-host-loopback", "settings-host-v4-any",
+                              "settings-host-v6-any", "settings-host-custom",
+                              "settings-host-dropdown-panel")
+                legacy_present = {k: cb.get(k) for k in legacy_ids if cb.get(k)}
+                self.check(prefix + ".host_quick_chips_removed",
+                           not legacy_present, {"present": legacy_present})
                 panel = cb.get("settings-config-panel")
                 desc = cb.get("settings-config-description")
                 self.check(prefix + ".config_description_inside_panel",
@@ -2343,17 +2370,35 @@ class Runner:
                     self.check(prefix + ".config_wrapped_screenshot_dims",
                                shot.get("dims") == [W * 2, H * 2], shot)
                     self.artifacts.setdefault("settings_screenshots", []).append(p.name)
-                self.check(prefix + ".listen_row_columns_aligned",
-                           bool(row) and bool(host) and bool(port)
-                           and all(chips)
-                           and abs(host["y0"] - port["y0"]) <= 0.5
-                           and abs(host["y1"] - port["y1"]) <= 0.5
-                           and host["x1"] <= port["x0"] - 4.0
-                           and abs(host["x0"] - row["x0"]) <= 0.5
-                           and chips[-1]["x1"] >= row["x1"] - 2.0
-                           and (port["x1"] <= chips[0]["x0"] - 4.0
-                                or chips[0]["y0"] >= port["y1"] + 2.0),
-                           {"row": row, "host": host, "port": port, "chips": chips})
+                if W >= 900:
+                    self.check(prefix + ".listen_row_two_halves_aligned",
+                               bool(row) and bool(host) and bool(port) and bool(ext)
+                               and bool(hosts) and bool(origins)
+                               and abs(host["y0"] - port["y0"]) <= 0.5
+                               and abs(host["y0"] - ext["y0"]) <= 16.0
+                               and host["x1"] <= port["x0"] - 4.0
+                               and port["x1"] <= ext["x0"] - 4.0
+                               and abs(host["x0"] - hosts["x0"]) <= 0.5
+                               and abs(port["x1"] - hosts["x1"]) <= 1.0
+                               and abs(ext["x0"] - origins["x0"]) <= 0.5
+                               and abs(ext["x1"] - origins["x1"]) <= 1.0
+                               and ext["w"] <= (row["w"] - 12.0) / 2.0 + 1.0
+                               and abs(host["x0"] - row["x0"]) <= 0.5
+                               and abs(ext["x1"] - row["x1"]) <= 1.0,
+                               {"row": row, "host": host, "port": port,
+                                "external": ext, "hosts": hosts, "origins": origins})
+                else:
+                    self.check(prefix + ".listen_row_stacked_narrow",
+                               bool(row) and bool(host) and bool(port) and bool(ext)
+                               and abs(host["y0"] - port["y0"]) <= 0.5
+                               and host["x1"] <= port["x0"] - 4.0
+                               and abs(host["x0"] - row["x0"]) <= 0.5
+                               and abs(port["x1"] - row["x1"]) <= 1.0
+                               and ext["y0"] > host["y1"] + 1.0
+                               and abs(ext["x0"] - row["x0"]) <= 0.5
+                               and abs(ext["x1"] - row["x1"]) <= 1.0,
+                               {"row": row, "host": host, "port": port,
+                                "external": ext})
                 wrapped_whitelist = bool(hosts) and bool(origins) and origins["y0"] > hosts["y1"] + 1.0
                 self.check(prefix + ".whitelist_wrap_threshold_900",
                            bool(hosts) and bool(origins)
@@ -2378,31 +2423,670 @@ class Runner:
                                and abs(origins["x1"] - wh["x1"]) <= 0.5
                                and hosts["x1"] <= origins["x0"] - 4.0,
                                {"row": wh, "hosts": hosts, "origins": origins})
-                # All listen/config fields must be reachable by scrolling.
-                targets = [
-                    "field-settings-host", "field-settings-port",
-                    "settings-host-loopback", "settings-host-v6-any",
-                    "field-settings-external-url",
-                    "field-settings-allowed-hosts",
-                    "field-settings-allowed-origins",
-                ]
-                reachable = True
-                missing = []
-                for ctrl in targets:
-                    visible = False
-                    for _ in range(24):
-                        b = ((d.layout().get("control_bounds") or {}).get(ctrl))
-                        if b and b["y0"] >= 66.0 - 0.5 and b["y1"] <= H - 6.0 + 0.5 and b["w"] > 0:
-                            visible = True
-                            break
-                        d.scroll(W - 80, H - 80, -200)
-                    if not visible:
-                        reachable = False
-                        missing.append(ctrl)
-                self.check(prefix + ".all_fields_reachable", reachable,
-                           {"missing": missing})
+                # Custom mode keeps the same alignment and controls stay usable.
+                if kind == "normal" and (W, H) in ((1280, 800), (1100, 800),
+                                                   (900, 800), (899, 800),
+                                                   (720, 800)):
+                    hb = self.scroll_workspace_to_control(d, "field-settings-host", W, H)
+                    self.check(prefix + ".host_select_reachable",
+                               bool(hb) and hb["w"] > 0 and hb["h"] > 0, {"bounds": hb})
+                    if hb:
+                        d.click((hb["x0"] + hb["x1"]) / 2.0,
+                                (hb["y0"] + hb["y1"]) / 2.0)
+                        st_open = d.state()
+                        cb_open = d.layout().get("control_bounds") or {}
+                        option_ids = ["settings-host-loopback", "settings-host-v4-any",
+                                      "settings-host-v6-any", "settings-host-custom"]
+                        opts = [cb_open.get(k) for k in option_ids]
+                        self.check(prefix + ".host_dropdown_opens_with_four_options",
+                                   st_open["settings"]["form"]["listen_host_dropdown_open"] is True
+                                   and all(bool(o) and o["w"] > 0
+                                           and 0 <= o["x0"] and o["x1"] <= W + 0.5
+                                           and 66.0 <= o["y0"] and o["y1"] <= H - 6.0 + 0.5
+                                           for o in opts)
+                                   and all(opts[i]["y1"] <= opts[i + 1]["y0"] + 0.5
+                                           for i in range(len(opts) - 1)),
+                                   {"open": st_open["settings"]["form"]["listen_host_dropdown_open"],
+                                    "options": {k: cb_open.get(k) for k in option_ids}})
+                        if all(opts):
+                            self.click_recorded(d, "settings-host-custom",
+                                                prefix + ".select_custom_option")
+                        st_c = d.state()
+                        fc = st_c["settings"]["form"]
+                        self.check(prefix + ".custom_mode_seeded_and_select_all",
+                                   fc["listen_host_mode"] == "custom"
+                                   and fc["listen_host"] == "127.0.0.1"
+                                   and fc["custom_listen_host"] == "127.0.0.1"
+                                   and fc["host_select_all"] is True
+                                   and fc["listen_host_dropdown_open"] is False,
+                                   {"form": fc})
+                        lay_c = d.layout()
+                        cb_c = lay_c.get("control_bounds") or {}
+                        host_c = cb_c.get("field-settings-host")
+                        port_c = cb_c.get("field-settings-port")
+                        ext_c = cb_c.get("field-settings-external-url")
+                        hosts_c = cb_c.get("field-settings-allowed-hosts")
+                        origins_c = cb_c.get("field-settings-allowed-origins")
+                        toggle_c = cb_c.get("settings-host-dropdown-toggle")
+                        input_c = cb_c.get("settings-host-custom-input")
+                        hints_c = (st_c.get("theme") or {}).get("icon_hints") or {}
+                        self.check(prefix + ".custom_mode_controls_present",
+                                   bool(host_c) and bool(toggle_c) and bool(input_c)
+                                   and 20.0 <= toggle_c["w"] <= 32.0
+                                   and 20.0 <= toggle_c["h"] <= 32.0
+                                   and hints_c.get("settings-host-dropdown-toggle") == "选择监听地址"
+                                   and input_c["w"] > 0 and input_c["h"] > 0,
+                                   {"host": host_c, "toggle": toggle_c,
+                                    "input": input_c,
+                                    "hint": hints_c.get("settings-host-dropdown-toggle")})
+                        if W >= 900:
+                            self.check(prefix + ".custom_listen_row_aligned",
+                                       bool(host_c) and bool(port_c) and bool(ext_c)
+                                       and bool(hosts_c) and bool(origins_c)
+                                       and abs(host_c["y0"] - port_c["y0"]) <= 0.5
+                                       and abs(host_c["y0"] - ext_c["y0"]) <= 16.0
+                                       and host_c["x1"] <= port_c["x0"] - 4.0
+                                       and port_c["x1"] <= ext_c["x0"] - 4.0
+                                       and abs(host_c["x0"] - hosts_c["x0"]) <= 0.5
+                                       and abs(port_c["x1"] - hosts_c["x1"]) <= 1.0
+                                       and abs(ext_c["x0"] - origins_c["x0"]) <= 0.5
+                                       and abs(ext_c["x1"] - origins_c["x1"]) <= 1.0,
+                                       {"host": host_c, "port": port_c, "external": ext_c,
+                                        "hosts": hosts_c, "origins": origins_c})
+                        else:
+                            self.check(prefix + ".custom_listen_row_stacked",
+                                       bool(host_c) and bool(port_c) and bool(ext_c)
+                                       and abs(host_c["y0"] - port_c["y0"]) <= 0.5
+                                       and host_c["x1"] <= port_c["x0"] - 4.0
+                                       and ext_c["y0"] > host_c["y1"] + 1.0,
+                                       {"host": host_c, "port": port_c, "external": ext_c})
+                        if kind == "normal" and (W, H) == (1280, 800):
+                            p = shots_dir / "1280x800-settings-host-custom.png"
+                            shot = d.shot(str(p))
+                            self.check(prefix + ".custom_mode_screenshot_dims",
+                                       shot.get("dims") == [W * 2, H * 2], shot)
+                            self.artifacts.setdefault("settings_screenshots", []).append(p.name)
             finally:
                 d.quit()
+
+    def run_ppy53_settings_controls(self, fixture):
+        """PPY-53: listen-address dropdown (preset matching on load/save,
+        custom echo/draft/select-all/validation), address-switch field
+        preservation, mode-switch sync, save-failure retention and the
+        suggestion apply icon button."""
+        fix = json.loads(Path(fixture).read_text(encoding="utf-8"))
+        base_settings = json.loads(json.dumps(fix["settings"]["settings"]))
+        W, H = 1280, 800
+        prefix = "ppy53.settings"
+        preserve_keys = ("listen_port", "external_url", "allowed_hosts",
+                         "allowed_origins", "network_mode",
+                         "dev_allow_plaintext_remote")
+
+        def make_settings(**overrides):
+            obj = json.loads(json.dumps(base_settings))
+            obj.update(overrides)
+            return obj
+
+        def payload(settings, url, listen_addr):
+            return {"settings": settings, "url": url, "listen_addr": listen_addr,
+                    "local_url": url}
+
+        d, _ = self.start_fixture(fixture, "settings", "ppy53-settings")
+        try:
+            d.theme("light")
+
+            def open_preset_dropdown(name):
+                b = self.scroll_workspace_to_control(d, "field-settings-host", W, H)
+                valid = bool(b and b["w"] > 0 and b["h"] > 0)
+                self.check(prefix + "." + name + ".host_field_visible", valid,
+                           {"bounds": b})
+                if valid:
+                    d.click((b["x0"] + b["x1"]) / 2.0,
+                            (b["y0"] + b["y1"]) / 2.0)
+                st = d.state()
+                self.check(prefix + "." + name + ".dropdown_opened",
+                           st["settings"]["form"]["listen_host_mode"] == "preset"
+                           and st["settings"]["form"]["listen_host_dropdown_open"] is True,
+                           {"form": st["settings"]["form"]})
+                return st
+
+            def open_custom_dropdown(name):
+                self.scroll_workspace_to_control(d, "field-settings-host", W, H)
+                self.click_recorded(d, "settings-host-dropdown-toggle",
+                                    prefix + "." + name + ".toggle")
+                st = d.state()
+                self.check(prefix + "." + name + ".dropdown_opened",
+                           st["settings"]["form"]["listen_host_mode"] == "custom"
+                           and st["settings"]["form"]["listen_host_dropdown_open"] is True,
+                           {"form": st["settings"]["form"]})
+                return st
+
+            def choose(option_id, name):
+                self.click_recorded(d, option_id, prefix + "." + name + ".pick")
+                return d.state()["settings"]["form"]
+
+            def dismiss():
+                self.dismiss_toasts(d, W, H)
+
+            def click_mode(mode, name):
+                self.scroll_workspace_to_control(d, "net-mode-" + mode, W, H)
+                self.click_control(d, "net-mode-" + mode, W, H,
+                                   prefix + "." + name)
+                return d.state()["settings"]["form"]
+
+            # ---- Initial load: preset dropdown, no chips, no suggestion yet ----
+            st = d.state()
+            form = st["settings"]["form"]
+            self.check(prefix + ".initial_load_preset_echo",
+                       form["listen_host_mode"] == "preset"
+                       and form["listen_host"] == "127.0.0.1"
+                       and form["custom_listen_host"] is None
+                       and form["host_select_all"] is False
+                       and form["listen_host_dropdown_open"] is False,
+                       {"form": form})
+            cb = d.layout().get("control_bounds") or {}
+            legacy = {k: cb.get(k) for k in
+                      ("settings-host-loopback", "settings-host-v4-any",
+                       "settings-host-v6-any", "settings-host-custom",
+                       "settings-apply-url-suggestions")}
+            self.check(prefix + ".no_inline_chips_and_suggestion_hidden_without_url",
+                       all(v is None for v in legacy.values()),
+                       {"legacy": legacy})
+            st = open_preset_dropdown("open_initial")
+            cb = d.layout().get("control_bounds") or {}
+            option_ids = ["settings-host-loopback", "settings-host-v4-any",
+                          "settings-host-v6-any", "settings-host-custom"]
+            opts = [cb.get(k) for k in option_ids]
+            self.check(prefix + ".dropdown_has_ordered_four_options",
+                       bool(cb.get("settings-host-dropdown-panel"))
+                       and all(bool(o) and o["w"] > 0 and o["h"] > 0
+                               and o["x0"] >= 208.0 and o["x1"] <= W - 6.0 + 0.5
+                               and o["y0"] >= 66.0 and o["y1"] <= H - 6.0 + 0.5
+                               for o in opts)
+                       and all(opts[i]["y0"] < opts[i + 1]["y0"]
+                               for i in range(3)),
+                       {"panel": cb.get("settings-host-dropdown-panel"),
+                        "options": {k: cb.get(k) for k in option_ids}})
+            d.cmd("key escape")
+            st = d.state()
+            self.check(prefix + ".escape_closes_dropdown",
+                       st["settings"]["form"]["listen_host_dropdown_open"] is False
+                       and st["settings"]["form"]["listen_host_mode"] == "preset",
+                       {"form": st["settings"]["form"]})
+
+            # ---- First switch to custom: seed preset + select-all overwrite ----
+            open_preset_dropdown("open_for_custom")
+            form = choose("settings-host-custom", "select_custom_first")
+            st = d.state()
+            self.check(prefix + ".custom_first_switch_seeds_preset_select_all",
+                       form["listen_host_mode"] == "custom"
+                       and form["listen_host"] == "127.0.0.1"
+                       and form["custom_listen_host"] == "127.0.0.1"
+                       and form["host_select_all"] is True
+                       and form["listen_host_dropdown_open"] is False
+                       and (st.get("theme") or {}).get("focused_field") == "settings-host",
+                       {"form": form, "focused": (st.get("theme") or {}).get("focused_field")})
+            d.type_text("192.168.1.8")
+            st = d.state()
+            form = st["settings"]["form"]
+            cb = d.layout().get("control_bounds") or {}
+            hints = (st.get("theme") or {}).get("icon_hints") or {}
+            toggle = cb.get("settings-host-dropdown-toggle")
+            self.check(prefix + ".select_all_first_typing_replaces_seed",
+                       form["listen_host_mode"] == "custom"
+                       and form["listen_host"] == "192.168.1.8"
+                       and form["custom_listen_host"] == "192.168.1.8"
+                       and form["host_select_all"] is False,
+                       {"form": form})
+            self.check(prefix + ".custom_controls_icon_and_hint",
+                       bool(cb.get("settings-host-custom-input"))
+                       and bool(toggle) and 20.0 <= toggle["w"] <= 32.0
+                       and 20.0 <= toggle["h"] <= 32.0
+                       and hints.get("settings-host-dropdown-toggle") == "选择监听地址",
+                       {"input": cb.get("settings-host-custom-input"),
+                        "toggle": toggle,
+                        "hint": hints.get("settings-host-dropdown-toggle")})
+            snapshot = {k: form[k] for k in preserve_keys}
+
+            # ---- Custom draft B retained across preset switch; empty draft too ----
+            open_custom_dropdown("open_from_custom")
+            form = choose("settings-host-loopback", "preset_from_custom")
+            self.check(prefix + ".preset_keeps_draft_and_unrelated_fields",
+                       form["listen_host_mode"] == "preset"
+                       and form["listen_host"] == "127.0.0.1"
+                       and form["custom_listen_host"] == "192.168.1.8"
+                       and form["host_select_all"] is False
+                       and all(form[k] == snapshot[k] for k in preserve_keys),
+                       {"form": form, "snapshot": snapshot})
+            open_preset_dropdown("open_restore_custom")
+            form = choose("settings-host-custom", "restore_custom_b")
+            st = d.state()
+            self.check(prefix + ".custom_draft_b_restored_and_focused",
+                       form["listen_host_mode"] == "custom"
+                       and form["listen_host"] == "192.168.1.8"
+                       and form["custom_listen_host"] == "192.168.1.8"
+                       and form["host_select_all"] is False
+                       and all(form[k] == snapshot[k] for k in preserve_keys)
+                       and (st.get("theme") or {}).get("focused_field") == "settings-host",
+                       {"form": form, "focused": (st.get("theme") or {}).get("focused_field")})
+            d.cmd("key backspace")
+            form = d.state()["settings"]["form"]
+            self.check(prefix + ".custom_draft_edit_updates_both_buffers",
+                       form["listen_host"] == "192.168.1."
+                       and form["custom_listen_host"] == "192.168.1."
+                       and form["listen_host_mode"] == "custom",
+                       {"form": form})
+            d.type_text("9")
+            form = d.state()["settings"]["form"]
+            self.check(prefix + ".custom_append_keeps_custom_mode",
+                       form["listen_host"] == "192.168.1.9"
+                       and form["custom_listen_host"] == "192.168.1.9",
+                       {"form": form})
+            for _ in range(24):
+                if d.state()["settings"]["form"]["listen_host"] == "":
+                    break
+                d.cmd("key backspace")
+            form = d.state()["settings"]["form"]
+            self.check(prefix + ".custom_empty_draft_recorded",
+                       form["listen_host"] == ""
+                       and form["custom_listen_host"] == ""
+                       and form["listen_host_mode"] == "custom",
+                       {"form": form})
+            open_custom_dropdown("open_from_empty_custom")
+            form = choose("settings-host-loopback", "preset_after_empty")
+            self.check(prefix + ".preset_keeps_empty_draft",
+                       form["listen_host_mode"] == "preset"
+                       and form["listen_host"] == "127.0.0.1"
+                       and form["custom_listen_host"] == ""
+                       and form["host_select_all"] is False,
+                       {"form": form})
+            open_preset_dropdown("open_empty_draft_custom")
+            form = choose("settings-host-custom", "restore_empty_custom")
+            self.check(prefix + ".empty_custom_draft_restored",
+                       form["listen_host_mode"] == "custom"
+                       and form["listen_host"] == ""
+                       and form["custom_listen_host"] == ""
+                       and form["host_select_all"] is False,
+                       {"form": form})
+
+            # ---- Typing a preset value stays custom; invalid/empty blocks save ----
+            d.type_text("127.0.0.1")
+            form = d.state()["settings"]["form"]
+            self.check(prefix + ".typed_preset_value_stays_custom",
+                       form["listen_host_mode"] == "custom"
+                       and form["listen_host"] == "127.0.0.1"
+                       and form["custom_listen_host"] == "127.0.0.1",
+                       {"form": form})
+            for _ in range(12):
+                if d.state()["settings"]["form"]["listen_host"] == "":
+                    break
+                d.cmd("key backspace")
+            d.type_text("bad")
+            st = d.state()
+            reqs_before = len(st["model_meta"]["requests"])
+            self.check(prefix + ".invalid_custom_ip_detected",
+                       st["settings"]["form"]["listen_host"] == "bad"
+                       and "invalid_listen_host" in
+                       (st["settings"].get("validation_error") or ""),
+                       {"form": st["settings"]["form"],
+                        "validation_error": st["settings"].get("validation_error")})
+            self.click_header_control(d, "settings-save", W, H,
+                                      prefix + ".save_invalid_custom")
+            st = d.state()
+            self.check(prefix + ".invalid_custom_blocks_save_and_keeps_input",
+                       len(st["model_meta"]["requests"]) == reqs_before
+                       and st["settings"]["form"]["listen_host"] == "bad"
+                       and st["settings"]["form"]["listen_host_mode"] == "custom"
+                       and "invalid_listen_host" in (st["settings"].get("error") or ""),
+                       {"form": st["settings"]["form"],
+                        "error": st["settings"].get("error"),
+                        "requests_before": reqs_before,
+                        "requests_after": len(st["model_meta"]["requests"])})
+            dismiss()
+            open_custom_dropdown("open_after_invalid")
+            form = choose("settings-host-loopback", "preset_hides_bad_draft")
+            st = d.state()
+            self.check(prefix + ".hidden_invalid_draft_does_not_block_preset",
+                       form["listen_host"] == "127.0.0.1"
+                       and form["listen_host_mode"] == "preset"
+                       and form["custom_listen_host"] == "bad"
+                       and st["settings"].get("validation_error") is None
+                       and st["settings"]["preview"]["local_url"] ==
+                       "http://127.0.0.1:38999/mcp",
+                       {"form": form,
+                        "validation_error": st["settings"].get("validation_error"),
+                        "preview": st["settings"].get("preview")})
+
+            # Save preset succeeds -> reload keeps preset and drops old draft.
+            seq_before = st["model_meta"]["next_request_seq"]
+            self.click_header_control(d, "settings-save", W, H,
+                                      prefix + ".save_preset")
+            st = d.state()
+            reqs = self.requests_after(st, seq_before)
+            update = next((r for r in reqs if r.get("kind") == "SettingsUpdate"), None)
+            params = (update or {}).get("params") or {}
+            self.check(prefix + ".save_preset_payload_uses_preset_host",
+                       bool(update) and params.get("listen_host") == "127.0.0.1"
+                       and params.get("listen_port") == 38999
+                       and params.get("network_mode") == "loopback",
+                       {"params": params})
+            if update:
+                saved = make_settings(
+                    listen_host="127.0.0.1", listen_port=38999,
+                    network_mode="loopback", external_url="",
+                    allowed_hosts=[], allowed_origins=[])
+                d.respond(update["seq"], payload(
+                    saved, "http://127.0.0.1:38999/mcp", "127.0.0.1:38999"))
+            st = d.state()
+            form = st["settings"]["form"]
+            self.check(prefix + ".preset_save_reload_restores_preset_only",
+                       form["listen_host_mode"] == "preset"
+                       and form["listen_host"] == "127.0.0.1"
+                       and form["custom_listen_host"] is None
+                       and st["settings"]["current"]["listen_host"] == "127.0.0.1"
+                       and st["settings"].get("error") is None
+                       and "已保存并生效" in (st["settings"].get("last_result") or ""),
+                       {"form": form,
+                        "current": st["settings"]["current"],
+                        "last_result": st["settings"].get("last_result"),
+                        "error": st["settings"].get("error")})
+            dismiss()
+
+            # ---- Incompatible mode (0.0.0.0 under loopback) blocks save ----
+            open_preset_dropdown("open_for_incompatible")
+            form = choose("settings-host-v4-any", "pick_wildcard_in_loopback")
+            st = d.state()
+            reqs_before = len(st["model_meta"]["requests"])
+            self.check(prefix + ".incompatible_mode_validation",
+                       form["listen_host"] == "0.0.0.0"
+                       and form["listen_host_mode"] == "preset"
+                       and "plaintext_remote_forbidden" in
+                       (st["settings"].get("validation_error") or ""),
+                       {"form": form,
+                        "validation_error": st["settings"].get("validation_error")})
+            self.click_header_control(d, "settings-save", W, H,
+                                      prefix + ".save_incompatible")
+            st = d.state()
+            self.check(prefix + ".incompatible_mode_blocks_save",
+                       len(st["model_meta"]["requests"]) == reqs_before
+                       and st["settings"]["form"]["listen_host"] == "0.0.0.0",
+                       {"requests_before": reqs_before,
+                        "requests_after": len(st["model_meta"]["requests"]),
+                        "form": st["settings"]["form"]})
+            dismiss()
+            open_preset_dropdown("open_after_incompatible")
+            choose("settings-host-loopback", "reset_after_incompatible")
+
+            # ---- Empty custom IP blocks save ----
+            open_preset_dropdown("open_for_empty_ip")
+            choose("settings-host-custom", "select_custom_empty_check")
+            for _ in range(14):
+                if d.state()["settings"]["form"]["listen_host"] == "":
+                    break
+                d.cmd("key backspace")
+            st = d.state()
+            reqs_before = len(st["model_meta"]["requests"])
+            self.check(prefix + ".empty_custom_ip_validation",
+                       st["settings"]["form"]["listen_host"] == ""
+                       and st["settings"]["form"]["listen_host_mode"] == "custom"
+                       and "invalid_listen_host" in
+                       (st["settings"].get("validation_error") or ""),
+                       {"form": st["settings"]["form"],
+                        "validation_error": st["settings"].get("validation_error")})
+            self.click_header_control(d, "settings-save", W, H,
+                                      prefix + ".save_empty_custom_ip")
+            st = d.state()
+            self.check(prefix + ".empty_custom_ip_blocks_save",
+                       len(st["model_meta"]["requests"]) == reqs_before
+                       and st["settings"]["form"]["listen_host"] == "",
+                       {"requests_before": reqs_before,
+                        "requests_after": len(st["model_meta"]["requests"])})
+            dismiss()
+            open_custom_dropdown("open_after_empty_ip")
+            choose("settings-host-loopback", "reset_after_empty_ip")
+
+            # ---- Suggestion icon button: appears with URL, tooltip/aria hint,
+            #      merges preserving manual entries, idempotent, no auto-save ----
+            d.cmd("focus settings-external-url")
+            d.type_text("https://mcp.example.test/mcp")
+            st = d.state()
+            self.check(prefix + ".external_url_preview_suggestions",
+                       st["settings"]["form"]["external_url"] ==
+                       "https://mcp.example.test/mcp"
+                       and st["settings"]["preview"]["host_suggestion"] ==
+                       "mcp.example.test"
+                       and st["settings"]["preview"]["origin_suggestion"] ==
+                       "https://mcp.example.test",
+                       {"preview": st["settings"].get("preview")})
+            d.cmd("focus settings-allowed-hosts")
+            d.type_text("existing.test")
+            b = self.scroll_workspace_to_control(
+                d, "settings-apply-url-suggestions", W, H)
+            st = d.state()
+            cb = d.layout().get("control_bounds") or {}
+            hints = (st.get("theme") or {}).get("icon_hints") or {}
+            self.check(prefix + ".suggestion_icon_button_small_with_accessible_hint",
+                       bool(b) and 20.0 <= b["w"] <= 32.0
+                       and 20.0 <= b["h"] <= 32.0
+                       and hints.get("settings-apply-url-suggestions") ==
+                       "应用 URL 建议到白名单"
+                       and "settings-apply-url-suggestions" in cb,
+                       {"bounds": b,
+                        "hint": hints.get("settings-apply-url-suggestions")})
+            seq_before = st["model_meta"]["next_request_seq"]
+            self.click_recorded(d, "settings-apply-url-suggestions",
+                                prefix + ".apply_url_suggestions_click")
+            st = d.state()
+            self.check(prefix + ".suggestion_merge_preserves_manual_entries_no_autosave",
+                       st["settings"]["form"]["allowed_hosts"] ==
+                       "existing.test, mcp.example.test"
+                       and st["settings"]["form"]["allowed_origins"] ==
+                       "https://mcp.example.test"
+                       and st["model_meta"]["next_request_seq"] == seq_before,
+                       {"form": st["settings"]["form"],
+                        "seq_before": seq_before,
+                        "seq_after": st["model_meta"]["next_request_seq"]})
+            dismiss()
+            b = self.scroll_workspace_to_control(
+                d, "settings-apply-url-suggestions", W, H)
+            self.click_recorded(d, "settings-apply-url-suggestions",
+                                prefix + ".apply_url_suggestions_again")
+            st = d.state()
+            self.check(prefix + ".suggestion_merge_idempotent_no_autosave",
+                       st["settings"]["form"]["allowed_hosts"] ==
+                       "existing.test, mcp.example.test"
+                       and st["settings"]["form"]["allowed_origins"] ==
+                       "https://mcp.example.test"
+                       and st["model_meta"]["next_request_seq"] == seq_before,
+                       {"form": st["settings"]["form"],
+                        "seq_before": seq_before,
+                        "seq_after": st["model_meta"]["next_request_seq"]})
+
+            # ---- Address switch preserves port/URL/whitelists/mode/plaintext ----
+            snapshot = {k: st["settings"]["form"][k] for k in preserve_keys}
+            open_preset_dropdown("open_for_preserve")
+            form = choose("settings-host-custom", "preserve_to_custom_empty")
+            self.check(prefix + ".switch_to_custom_preserves_fields",
+                       form["listen_host_mode"] == "custom"
+                       and form["listen_host"] == ""
+                       and all(form[k] == snapshot[k] for k in preserve_keys),
+                       {"form": form, "snapshot": snapshot})
+            d.type_text("192.168.1.8")
+            form = d.state()["settings"]["form"]
+            self.check(prefix + ".typing_custom_preserves_fields",
+                       form["listen_host"] == "192.168.1.8"
+                       and all(form[k] == snapshot[k] for k in preserve_keys),
+                       {"form": form, "snapshot": snapshot})
+            open_custom_dropdown("open_preserve_preset")
+            form = choose("settings-host-loopback", "preserve_to_preset")
+            self.check(prefix + ".switch_to_preset_preserves_fields",
+                       form["listen_host_mode"] == "preset"
+                       and form["listen_host"] == "127.0.0.1"
+                       and all(form[k] == snapshot[k] for k in preserve_keys),
+                       {"form": form, "snapshot": snapshot})
+            open_preset_dropdown("open_preserve_custom_back")
+            form = choose("settings-host-custom", "preserve_to_custom_again")
+            self.check(prefix + ".switch_back_custom_preserves_fields",
+                       form["listen_host_mode"] == "custom"
+                       and form["listen_host"] == "192.168.1.8"
+                       and all(form[k] == snapshot[k] for k in preserve_keys),
+                       {"form": form, "snapshot": snapshot})
+
+            # ---- Mode switch keeps original linkage and syncs dropdown ----
+            form = click_mode("vpn", "mode_vpn_custom_host")
+            self.check(prefix + ".mode_switch_custom_host_sync",
+                       form["network_mode"] == "vpn"
+                       and form["listen_host_mode"] == "custom"
+                       and form["listen_host"] == "192.168.1.8"
+                       and form["custom_listen_host"] == "192.168.1.8"
+                       and form["external_url"] == ""
+                       and form["allowed_hosts"] == "192.168.1.8:38999"
+                       and form["allowed_origins"] == "",
+                       {"form": form})
+            form = click_mode("loopback", "mode_loopback_sync")
+            self.check(prefix + ".mode_switch_loopback_sync_preset",
+                       form["network_mode"] == "loopback"
+                       and form["listen_host_mode"] == "preset"
+                       and form["listen_host"] == "127.0.0.1"
+                       and form["custom_listen_host"] == "192.168.1.8",
+                       {"form": form})
+            form = click_mode("vpn", "mode_vpn_from_preset")
+            self.check(prefix + ".mode_switch_preset_auto_wildcard",
+                       form["network_mode"] == "vpn"
+                       and form["listen_host_mode"] == "preset"
+                       and form["listen_host"] == "0.0.0.0",
+                       {"form": form})
+            form = click_mode("loopback", "mode_loopback_again")
+            self.check(prefix + ".mode_switch_loopback_again",
+                       form["network_mode"] == "loopback"
+                       and form["listen_host_mode"] == "preset"
+                       and form["listen_host"] == "127.0.0.1",
+                       {"form": form})
+
+            # ---- Save failure keeps input + prior effective config; retry wins ----
+            click_mode("vpn", "mode_vpn_before_save")
+            open_preset_dropdown("open_before_save")
+            form = choose("settings-host-custom", "custom_before_save")
+            self.check(prefix + ".custom_host_before_save",
+                       form["listen_host_mode"] == "custom"
+                       and form["listen_host"] == "192.168.1.8"
+                       and form["network_mode"] == "vpn"
+                       and form["listen_port"] == "38999",
+                       {"form": form})
+            before_save = d.state()["settings"]
+            seq_before = d.state()["model_meta"]["next_request_seq"]
+            self.click_header_control(d, "settings-save", W, H,
+                                      prefix + ".save_attempt")
+            st = d.state()
+            reqs = self.requests_after(st, seq_before)
+            update = next((r for r in reqs if r.get("kind") == "SettingsUpdate"), None)
+            params = (update or {}).get("params") or {}
+            self.check(prefix + ".save_request_payload_custom_vpn",
+                       bool(update)
+                       and params.get("listen_host") == "192.168.1.8"
+                       and params.get("listen_port") == 38999
+                       and params.get("network_mode") == "vpn"
+                       and params.get("dev_allow_plaintext_remote") is False,
+                       {"params": params})
+            if update:
+                d.respond_error(update["seq"], "listen_failed",
+                                "listen tcp 192.168.1.8:38999: bind: address already in use")
+            st = d.state()
+            form = st["settings"]["form"]
+            self.check(prefix + ".save_failure_keeps_input_and_effective_config",
+                       form["listen_host_mode"] == "custom"
+                       and form["listen_host"] == "192.168.1.8"
+                       and form["custom_listen_host"] == "192.168.1.8"
+                       and form["network_mode"] == "vpn"
+                       and form["listen_port"] == "38999"
+                       and "listen_failed" in (st["settings"].get("error") or "")
+                       and "address already in use" in (st["settings"].get("error") or "")
+                       and st["settings"]["current"]["listen_host"] ==
+                       before_save["current"]["listen_host"]
+                       and st["settings"]["effective_url"] ==
+                       before_save["effective_url"],
+                       {"form": form,
+                        "error": st["settings"].get("error"),
+                        "current": st["settings"]["current"],
+                        "effective_url": st["settings"]["effective_url"],
+                        "before_current": before_save["current"],
+                        "before_effective": before_save["effective_url"]})
+            dismiss()
+            seq_before = st["model_meta"]["next_request_seq"]
+            self.click_header_control(d, "settings-save", W, H,
+                                      prefix + ".save_retry")
+            st = d.state()
+            reqs = self.requests_after(st, seq_before)
+            update2 = next((r for r in reqs if r.get("kind") == "SettingsUpdate"), None)
+            self.check(prefix + ".save_retry_payload_still_custom_vpn",
+                       bool(update2)
+                       and (update2.get("params") or {}).get("listen_host") ==
+                       "192.168.1.8"
+                       and (update2.get("params") or {}).get("network_mode") == "vpn",
+                       {"params": (update2 or {}).get("params")})
+            if update2:
+                saved = make_settings(
+                    listen_host="192.168.1.8", listen_port=38999,
+                    network_mode="vpn", external_url="",
+                    allowed_hosts=["192.168.1.8:38999"], allowed_origins=[])
+                d.respond(update2["seq"], payload(
+                    saved, "http://192.168.1.8:38999/mcp",
+                    "192.168.1.8:38999"))
+            st = d.state()
+            form = st["settings"]["form"]
+            self.check(prefix + ".save_success_echoes_custom_ip_editable",
+                       form["listen_host_mode"] == "custom"
+                       and form["listen_host"] == "192.168.1.8"
+                       and form["custom_listen_host"] == "192.168.1.8"
+                       and form["network_mode"] == "vpn"
+                       and st["settings"]["current"]["listen_host"] == "192.168.1.8"
+                       and st["settings"]["effective_url"] ==
+                       "http://192.168.1.8:38999/mcp"
+                       and st["settings"].get("error") is None
+                       and "已保存并生效" in (st["settings"].get("last_result") or ""),
+                       {"form": form,
+                        "current": st["settings"]["current"],
+                        "effective_url": st["settings"]["effective_url"],
+                        "last_result": st["settings"].get("last_result"),
+                        "error": st["settings"].get("error")})
+            dismiss()
+
+            # ---- Load custom IP echo (::1) stays custom and editable ----
+            seq_before = d.state()["model_meta"]["next_request_seq"]
+            self.click_header_control(d, "settings-refresh", W, H,
+                                      prefix + ".reload_custom_ip")
+            st = d.state()
+            reqs = self.requests_after(st, seq_before)
+            get_req = next((r for r in reqs if r.get("kind") == "SettingsGet"), None)
+            self.check(prefix + ".reload_sends_settings_get", bool(get_req),
+                       {"kinds": [r.get("kind") for r in reqs]})
+            if get_req:
+                loaded = make_settings(
+                    listen_host="::1", listen_port=38471,
+                    network_mode="loopback", external_url="",
+                    allowed_hosts=[], allowed_origins=[])
+                d.respond(get_req["seq"], payload(
+                    loaded, "http://[::1]:38471/mcp", "[::1]:38471"))
+            st = d.state()
+            form = st["settings"]["form"]
+            cb = d.layout().get("control_bounds") or {}
+            hints = (st.get("theme") or {}).get("icon_hints") or {}
+            self.check(prefix + ".load_custom_ip_auto_selects_custom_echo",
+                       form["listen_host_mode"] == "custom"
+                       and form["listen_host"] == "::1"
+                       and form["custom_listen_host"] == "::1"
+                       and form["host_select_all"] is False
+                       and bool(cb.get("settings-host-custom-input"))
+                       and bool(cb.get("settings-host-dropdown-toggle"))
+                       and hints.get("settings-host-dropdown-toggle") == "选择监听地址"
+                       and st["settings"]["preview"]["local_url"] ==
+                       "http://[::1]:38471/mcp",
+                       {"form": form,
+                        "custom_input": cb.get("settings-host-custom-input"),
+                        "toggle": cb.get("settings-host-dropdown-toggle"),
+                        "preview": st["settings"].get("preview")})
+        finally:
+            d.quit()
 
     def run_overview_icon_actions(self, fixture):
         """Overview hero compact icon-only actions: inline copy next to the
@@ -4418,6 +5102,7 @@ def main():
                 runner.run_overview_responsive_layouts(fixture, stress)
             else:
                 runner.check("responsive.fixture_exists", False, {"path": str(stress)})
+            runner.run_ppy53_settings_controls(fixture)
             runner.run_overview_icon_actions(fixture)
             if stress.is_file():
                 runner.run_settings_layout(fixture, stress)
