@@ -242,6 +242,11 @@ pub(crate) struct AppView {
     pub(crate) render_count: u64,
     #[cfg(feature = "acceptance")]
     pub(crate) drag_events: Vec<serde_json::Value>,
+    /// Fixture acceptance mode: requests are recorded in the model request
+    /// log but not dispatched to the dummy sidecar, so tests can respond
+    /// deterministically via the driver.
+    #[cfg(feature = "acceptance")]
+    pub(crate) fixture_no_dispatch: bool,
 }
 
 fn map_gpui_appearance(appearance: WindowAppearance) -> SystemAppearance {
@@ -327,6 +332,8 @@ impl AppView {
             render_count: 0,
             #[cfg(feature = "acceptance")]
             drag_events: Vec::new(),
+            #[cfg(feature = "acceptance")]
+            fixture_no_dispatch: false,
         }
     }
 
@@ -1042,13 +1049,22 @@ impl AppView {
     }
 
     pub(crate) fn select_workspace(&mut self, cx: &mut Context<Self>, workspace: Workspace) {
-        let changed = self.model.borrow().workspace != workspace;
-        self.model.borrow_mut().select_workspace(workspace);
+        let (changed, specs) = {
+            let mut m = self.model.borrow_mut();
+            let changed = m.select_workspace(workspace);
+            let specs = if changed {
+                m.enter_workspace_requests()
+            } else {
+                Vec::new()
+            };
+            (changed, specs)
+        };
         if changed {
             self.reset_workspace_scroll();
             self.frp_address_focused = None;
             self.focused_field = None;
         }
+        self.send_auto_refresh_specs(cx, specs);
         cx.notify();
     }
 
@@ -1058,8 +1074,11 @@ impl AppView {
         cx.notify();
     }
 
-    pub(crate) fn send_spec(&mut self, cx: &mut Context<Self>, spec: RequestSpec) {
-        let spec = { self.model.borrow_mut().issue_request(spec) };
+    fn send_issued_spec(&mut self, cx: &mut Context<Self>, spec: RequestSpec) {
+        #[cfg(feature = "acceptance")]
+        if self.fixture_no_dispatch {
+            return;
+        }
         let sidecar = self.slot.current();
         cx.spawn(async move |this, cx| {
             let method = spec.method;
@@ -1083,9 +1102,33 @@ impl AppView {
         .detach();
     }
 
+    pub(crate) fn send_spec(&mut self, cx: &mut Context<Self>, spec: RequestSpec) {
+        let spec = { self.model.borrow_mut().issue_request(spec) };
+        self.send_issued_spec(cx, spec);
+    }
+
     pub(crate) fn send_specs(&mut self, cx: &mut Context<Self>, specs: Vec<RequestSpec>) {
         for spec in specs {
             self.send_spec(cx, spec);
+        }
+    }
+
+    /// Dispatch event/poll/page-entry background refreshes, skipping domains
+    /// that already have an auto-refresh request in flight.
+    pub(crate) fn send_auto_refresh_specs(
+        &mut self,
+        cx: &mut Context<Self>,
+        specs: Vec<RequestSpec>,
+    ) {
+        for spec in specs {
+            let issued = {
+                let mut m = self.model.borrow_mut();
+                if m.is_auto_refresh_pending(&spec.kind) {
+                    continue;
+                }
+                m.issue_auto_refresh_request(spec)
+            };
+            self.send_issued_spec(cx, issued);
         }
     }
 
@@ -1319,6 +1362,7 @@ impl AppView {
         cx.notify();
     }
 
+    #[allow(dead_code)]
     pub(crate) fn frp_refresh(&mut self, cx: &mut Context<Self>) {
         self.send_spec(cx, AppModel::frp_refresh_request());
     }
@@ -1797,6 +1841,7 @@ impl AppView {
         self.send_opt(cx, Workspace::History, result);
     }
 
+    #[allow(dead_code)]
     pub(crate) fn audit_stats(&mut self, cx: &mut Context<Self>) {
         let spec = self.model.borrow().audit_stats_request();
         self.send_spec(cx, spec);
@@ -1921,6 +1966,7 @@ impl AppView {
 
     /// Manual refresh for the History workspace: re-query the applied filter
     /// plus stats and the sessions/approvals lists.
+    #[allow(dead_code)]
     pub(crate) fn history_refresh(&mut self, cx: &mut Context<Self>) {
         let specs = {
             let m = self.model.borrow();
@@ -1975,10 +2021,15 @@ impl AppView {
         } else {
             self.pending_row_reveal = None;
         }
-        let specs = {
+        let (enter_specs, specs) = {
             let mut m = self.model.borrow_mut();
-            m.select_workspace(Workspace::History);
-            m.session_open_requests(id)
+            let changed = m.select_workspace(Workspace::History);
+            let enter = if changed {
+                m.enter_workspace_requests()
+            } else {
+                Vec::new()
+            };
+            (enter, m.session_open_requests(id))
         };
         // Always enter the detail page at the top so the title bar, back and
         // refresh controls stay visible below the fixed page header.
@@ -1987,6 +2038,7 @@ impl AppView {
             .set_offset(point(px(0.0), px(0.0)));
         self.session_confirm = None;
         self.session_overlay = None;
+        self.send_auto_refresh_specs(cx, enter_specs);
         self.send_specs(cx, specs);
         cx.notify();
     }
@@ -2029,14 +2081,21 @@ impl AppView {
 
     /// Jump to the history workspace with a specific audit row selected.
     pub(crate) fn view_history_audit(&mut self, cx: &mut Context<Self>, id: &str) {
-        {
+        let enter_specs = {
             let mut m = self.model.borrow_mut();
-            m.select_workspace(Workspace::History);
+            let changed = m.select_workspace(Workspace::History);
+            let enter = if changed {
+                m.enter_workspace_requests()
+            } else {
+                Vec::new()
+            };
             m.sessions.close_detail();
             m.audit.select(id);
-        }
+            enter
+        };
         self.reset_workspace_scroll();
         self.audit_scroll.set_offset(point(px(0.0), px(0.0)));
+        self.send_auto_refresh_specs(cx, enter_specs);
         cx.notify();
     }
 
@@ -2141,7 +2200,7 @@ impl AppView {
                             Vec::new()
                         }
                     };
-                    view.send_specs(cx, specs);
+                    view.send_auto_refresh_specs(cx, specs);
                     view.persist_notifications_if_needed();
                     cx.notify();
                 });
@@ -2267,7 +2326,6 @@ impl Render for AppView {
                 .into_any_element()
         };
 
-        let toasts = views::notifications::render_toasts(self, &model, &theme, cx);
         let content_area = div()
             .flex_1()
             .min_w(px(0.0))
@@ -2282,9 +2340,9 @@ impl Render for AppView {
                 window_width,
                 cx,
             ))
-            .child(toasts)
             .child(workspace_body);
 
+        let toasts = views::notifications::render_toasts(self, &model, &theme, cx);
         let drawer = views::notifications::render_drawer(self, &model, &theme, cx);
         let filter_panel_overlay = if history_fixed {
             views::history::render_filter_panel_overlay(self, &model, &theme, cx, window_width)
@@ -2340,6 +2398,7 @@ impl Render for AppView {
             .child(views::shell::sidebar(self, &model, &theme, cx))
             .child(content_area)
             .when_some(filter_panel_overlay, |el, overlay| el.child(overlay))
+            .child(toasts)
             .child(drawer)
             .when_some(profile_dropdown_overlay, |el, overlay| el.child(overlay))
             .when_some(approval_modal, |el, modal| el.child(modal))
@@ -2523,7 +2582,7 @@ pub(crate) fn wire_status_loop(
                         }
                     };
                     if let Some(specs) = specs {
-                        view.send_specs(cx, specs);
+                        view.send_auto_refresh_specs(cx, specs);
                     }
                     view.persist_notifications_if_needed();
                     cx.notify();

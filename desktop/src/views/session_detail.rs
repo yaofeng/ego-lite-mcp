@@ -175,6 +175,7 @@ fn row_status_label(row: &AuditRecord) -> &'static str {
 
 fn render_audit_item(
     view: &AppView,
+    model: &AppModel,
     row: &AuditRecord,
     offset: i64,
     theme: &Theme,
@@ -357,6 +358,13 @@ fn render_audit_item(
                 .on_click(cx.listener(move |view, _, _, cx| {
                     view.audit_screenshot(cx, &shot_id);
                 })),
+        ));
+    }
+    if let Some(message) = model.audit.screenshot_error_for(&row.screenshot_id) {
+        body = body.child(view.record_control_in_wrapper(
+            "session-audit-shot-error",
+            div().w_full().min_w(px(0.0)).flex().flex_col(),
+            error_box(message, theme).w_full().min_w(px(0.0)),
         ));
     }
     div()
@@ -1187,7 +1195,8 @@ pub(crate) fn render(
         );
     }
     for row in &filtered {
-        left_content = left_content.child(render_audit_item(view, row, offset, theme, cx));
+        left_content =
+            left_content.child(render_audit_item(view, model, row, offset, theme, cx));
     }
     let left_scroll = div()
         .id("session-detail-scroll")

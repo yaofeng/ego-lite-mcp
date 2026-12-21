@@ -493,18 +493,11 @@ fn tunnel_page_header(
     let content_width = window_width - 208.0 - 44.0;
     let title = page_title_block(Workspace::Tunnel, theme);
     let bell = notifications_bell(view, model, theme, cx);
-    let refresh = view.record_control_flex_none(
-        "frp-refresh",
-        secondary_button("frp-refresh", "刷新状态", theme)
-            .on_click(cx.listener(|view, _, _, cx| view.frp_refresh(cx))),
-    );
-    let config = view.record_control_flex_none(
-        "frp-header-config",
-        secondary_button("frp-header-config", "服务端配置", theme)
-            .on_click(cx.listener(|view, _, window, cx| view.frp_open_config(window, cx))),
-    );
     let running = model.frp.running;
-    let narrow = running && content_width < 560.0;
+    // After main removed the header refresh/config buttons, the running-state
+    // actions are only restart/stop plus the bell; below 400px they no longer
+    // fit on one row, so wrap them to a second row.
+    let narrow = running && content_width < 400.0;
 
     if narrow {
         let restart = view.record_control_flex_none(
@@ -527,8 +520,6 @@ fn tunnel_page_header(
             .flex_row()
             .items_center()
             .gap(px(8.0))
-            .child(refresh)
-            .child(config)
             .child(bell);
         #[allow(unused_mut)]
         let mut row1 = div()
@@ -576,9 +567,7 @@ fn tunnel_page_header(
         .flex_row()
         .items_center()
         .gap(px(8.0))
-        .flex_none()
-        .child(refresh)
-        .child(config);
+        .flex_none();
     if running {
         let restart = view.record_control_flex_none(
             "frp-restart",
@@ -685,13 +674,7 @@ pub(crate) fn page_header(
                         .on_click(cx.listener(|view, _, _, cx| view.settings_save(cx))),
                 ));
         }
-        Workspace::History => {
-            actions = actions.child(view.record_control_flex_none(
-                "sessions-refresh",
-                secondary_button("sessions-refresh", "刷新", theme)
-                    .on_click(cx.listener(|view, _, _, cx| view.history_refresh(cx))),
-            ));
-        }
+        Workspace::History => {}
     }
     let bell = notifications_bell(view, model, theme, cx);
     let title_block = page_title_block(ws, theme);

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """PPY-52 Tunnel workspace acceptance: title-bar actions, underline tabs,
 collapsed history entries, history-only state, refresh re-online, and the
-narrow two-row header.
+narrow-width header wrapping.
 
 Build the driver first:
 
@@ -55,6 +55,7 @@ class Suite:
         self.measurements = {}
         self.fx = json.loads(self.fixture.read_text(encoding="utf-8"))
         self.frp_fixture = self.fx["frp"]
+        self.event_seq = 7000
 
     def check(self, name, ok, detail=None):
         ok = bool(ok)
@@ -99,6 +100,20 @@ class Suite:
         b = self.rect(cb, key)
         d.click((b["x0"] + b["x1"]) / 2, (b["y0"] + b["y1"]) / 2)
 
+    def enter_tunnel(self, d):
+        """Navigate to Tunnel and settle the page-entry background refresh
+        issued by main's auto-refresh, so later event refreshes are not
+        deduplicated against a never-answered fixture request."""
+        d.nav("tunnel")
+        st = d.state()
+        pending = ((st.get("auto_refresh") or {}).get("pending") or [])
+        if "frp_get" in pending:
+            reqs = [
+                r for r in st["model_meta"]["requests"] if r["kind"] == "FrpGet"
+            ]
+            if reqs:
+                d.respond(reqs[-1]["seq"], self.clean_frp(self.frp_fixture))
+
     def measure_tunnel_layout(self, driver, width, height, tag, shot_name=None):
         """Measure status panel, tab bar, and services card geometry from the
         standard Tunnel layout: content gap 14px, body padding 22px top, card
@@ -106,7 +121,7 @@ class Suite:
         d = self.start(tag, width=width, height=height, driver=driver)
         try:
             d.theme("light")
-            d.nav("tunnel")
+            self.enter_tunnel(d)
             layout = d.layout()
             cb = layout["control_bounds"]
             scroll = layout["scroll"]
@@ -185,10 +200,20 @@ class Suite:
         }
 
     def respond_refresh(self, d, frp_value):
-        self.click_ctrl(d, "frp-refresh")
+        """Trigger the page's silent background refresh (main removed the
+        header manual-refresh button) and answer its FrpGet request."""
+        before = d.state()["model_meta"]["next_request_seq"]
+        self.event_seq += 1
+        d.push_event_refresh(
+            "frp.updated", self.event_seq, {"action": "acceptance_refresh"}
+        )
         st = d.state()
-        reqs = [r for r in st["model_meta"]["requests"] if r["kind"] == "FrpRefresh"]
-        assert reqs, "no FrpRefresh request issued"
+        reqs = [
+            r
+            for r in st["model_meta"]["requests"]
+            if r["kind"] == "FrpGet" and r["seq"] > before
+        ]
+        assert reqs, "no background FrpGet issued for refresh"
         seq = reqs[-1]["seq"]
         d.respond(seq, frp_value)
         return seq
@@ -198,7 +223,7 @@ class Suite:
         d = self.start("s1-history-only")
         try:
             d.theme("light")
-            d.nav("tunnel")
+            self.enter_tunnel(d)
             st = d.state()
             f = st["frp"]
             self.check(
@@ -229,8 +254,10 @@ class Suite:
             )
             self.check(
                 "history_only.header_actions_order",
-                cb["frp-refresh"]["x0"] < cb["frp-header-config"]["x0"] < cb["frp-restart"]["x0"]
-                < cb["frp-stop"]["x0"] < cb["notifications-bell"]["x0"],
+                cb["frp-restart"]["x0"] < cb["frp-stop"]["x0"]
+                < cb["notifications-bell"]["x0"]
+                and "frp-refresh" not in cb
+                and "frp-header-config" not in cb,
                 cb,
             )
             self.check(
@@ -240,9 +267,10 @@ class Suite:
             )
             self.check(
                 "history_only.drag_header_clear_of_actions",
-                cb["drag-header"]["x1"] <= cb["frp-refresh"]["x0"] + 0.5
-                and not self.overlaps(cb["drag-header"], cb["frp-header-config"]),
-                {"drag": cb["drag-header"], "refresh": cb["frp-refresh"]},
+                cb["drag-header"]["x1"] <= cb["frp-restart"]["x0"] + 0.5
+                and not self.overlaps(cb["drag-header"], cb["frp-stop"])
+                and not self.overlaps(cb["drag-header"], cb["notifications-bell"]),
+                {"drag": cb["drag-header"], "restart": cb["frp-restart"]},
             )
             self.check(
                 "history_only.toggle_visible_collapsed_table_absent",
@@ -362,10 +390,19 @@ class Suite:
                 st["frp"]["active_tab"],
             )
 
-            self.click_ctrl(d, "frp-header-config")
+            cb = d.layout()["control_bounds"]
+            self.check(
+                "history_only.header_refresh_and_config_removed",
+                "frp-refresh" not in cb and "frp-header-config" not in cb
+                and "frp-tab-config" in cb,
+                {"refresh": cb.get("frp-refresh"),
+                 "header_config": cb.get("frp-header-config"),
+                 "in_page_config": cb.get("frp-tab-config")},
+            )
+            self.click_ctrl(d, "frp-tab-config")
             st = d.state()
             self.check(
-                "history_only.header_config_opens_config_tab",
+                "history_only.in_page_config_tab_opens",
                 st["frp"]["active_tab"] == "config"
                 and st["theme"]["frp_focused"] == "tab:config",
                 {"tab": st["frp"]["active_tab"], "focus": st["theme"]["frp_focused"]},
@@ -413,7 +450,7 @@ class Suite:
         d = self.start("s2-reonline")
         try:
             d.theme("light")
-            d.nav("tunnel")
+            self.enter_tunnel(d)
             self.click_ctrl(d, "frp-history-services-toggle")
             st = d.state()
             self.check(
@@ -580,72 +617,73 @@ class Suite:
             d.quit()
 
     def run_narrow(self):
-        """Scenario 3: 720px narrow window two-row header and contained scroll."""
+        """Scenario 3: 720px narrow window header and contained scroll."""
         d = self.start("s3-narrow", width=720, height=800)
         try:
             d.theme("light")
-            d.nav("tunnel")
+            self.enter_tunnel(d)
             st = d.state()
             self.check("narrow.running", st["frp"]["running"] is True, st["frp"])
             layout = d.layout()
             cb = layout["control_bounds"]
             scroll = layout["scroll"]
             self.check(
-                "narrow.header_height_96",
-                abs(scroll["top"] - 96.0) < 1.0,
+                "narrow.header_single_row_66",
+                abs(scroll["top"] - 66.0) < 1.0,
                 {"scroll_top": scroll["top"]},
             )
-            refresh = self.rect(cb, "frp-refresh")
-            config = self.rect(cb, "frp-header-config")
             bell = self.rect(cb, "notifications-bell")
             restart = self.rect(cb, "frp-restart")
             stop = self.rect(cb, "frp-stop")
             self.check(
-                "narrow.row1_actions",
-                refresh["y1"] < 50
-                and config["y1"] < 50
-                and bell["y1"] < 50
-                and not self.overlaps(refresh, config)
-                and not self.overlaps(config, bell),
-                {"refresh": refresh, "config": config, "bell": bell},
+                "narrow.actions_in_title_row",
+                restart["y1"] <= 51.0
+                and stop["y1"] <= 51.0
+                and bell["y1"] <= 51.0
+                and "frp-refresh" not in cb
+                and "frp-header-config" not in cb,
+                {"bell": bell, "restart": restart, "stop": stop,
+                 "controls": sorted(cb.keys())},
             )
             self.check(
-                "narrow.row2_restart_stop_below",
-                restart["y0"] > bell["y1"]
-                and stop["y0"] > bell["y1"]
-                and not self.overlaps(restart, stop),
+                "narrow.actions_single_row_ordered",
+                abs((restart["y0"] + restart["y1"]) / 2
+                    - (stop["y0"] + stop["y1"]) / 2) < 1.0
+                and abs((stop["y0"] + stop["y1"]) / 2
+                        - (bell["y0"] + bell["y1"]) / 2) < 1.0
+                and restart["x0"] < stop["x0"] < bell["x0"],
                 {"restart": restart, "stop": stop, "bell": bell},
             )
             self.check(
-                "narrow.row2_right_aligned",
-                abs(stop["x1"] - (720.0 - 22.0)) <= 8.0
+                "narrow.actions_right_aligned",
+                abs(bell["x1"] - (720.0 - 22.0)) <= 8.0
                 and restart["x0"] < stop["x0"]
                 and abs((stop["x0"] - restart["x1"]) - 8.0) < 3.0,
-                {"restart": restart, "stop": stop},
+                {"restart": restart, "stop": stop, "bell": bell},
             )
             self.check(
-                "narrow.row1_right_aligned",
+                "narrow.bell_right_aligned",
                 abs(bell["x1"] - (720.0 - 22.0)) <= 8.0
-                and refresh["x0"] < config["x0"] < bell["x0"],
-                {"refresh": refresh, "config": config, "bell": bell},
+                and stop["x1"] < bell["x0"],
+                {"bell": bell, "stop": stop},
             )
             self.check(
-                "narrow.no_overlap_between_rows",
-                not self.overlaps(restart, refresh)
-                and not self.overlaps(stop, config)
+                "narrow.actions_no_overlap",
+                not self.overlaps(restart, stop)
+                and not self.overlaps(restart, bell)
                 and not self.overlaps(stop, bell),
-                {"stop": stop, "bell": bell, "refresh": refresh},
+                {"stop": stop, "bell": bell, "restart": restart},
             )
             self.check(
                 "narrow.buttons_readable",
-                all(b["w"] >= 26 and b["h"] >= 26 for b in [refresh, config, bell, restart, stop]),
-                {"refresh": refresh, "config": config, "bell": bell, "restart": restart, "stop": stop},
+                all(b["w"] >= 26 and b["h"] >= 26 for b in [bell, restart, stop]),
+                {"bell": bell, "restart": restart, "stop": stop},
             )
             drag = self.rect(cb, "drag-header")
             self.check(
                 "narrow.drag_header_row1_clear",
-                drag["y1"] <= 55 and drag["x1"] <= refresh["x0"] + 0.5,
-                {"drag": drag, "refresh": refresh},
+                drag["y1"] <= 55 and drag["x1"] <= restart["x0"] + 0.5,
+                {"drag": drag, "restart": restart},
             )
             tabs = [
                 self.rect(cb, "frp-tab-services"),
@@ -712,7 +750,7 @@ class Suite:
         d = self.start("x-stopped", width=720, height=800)
         try:
             d.theme("light")
-            d.nav("tunnel")
+            self.enter_tunnel(d)
             v = copy.deepcopy(base_frp)
             v.update(
                 {
@@ -729,8 +767,10 @@ class Suite:
             cb = layout["control_bounds"]
             self.check(
                 "extra.stopped.single_row_header",
-                cb["frp-refresh"]["y1"] <= 51.0 and cb["notifications-bell"]["y1"] <= 51.0,
-                {"refresh": cb["frp-refresh"], "bell": cb["notifications-bell"]},
+                cb["notifications-bell"]["y1"] <= 51.0
+                and "frp-refresh" not in cb
+                and "frp-header-config" not in cb,
+                {"bell": cb["notifications-bell"], "controls": sorted(cb.keys())},
             )
             self.check(
                 "extra.stopped.no_restart_stop_in_header",
@@ -755,7 +795,7 @@ class Suite:
         d = self.start("x-first-enable", width=720, height=800)
         try:
             d.theme("light")
-            d.nav("tunnel")
+            self.enter_tunnel(d)
             v = copy.deepcopy(base_frp)
             v.update(
                 {
@@ -772,8 +812,10 @@ class Suite:
             cb = d.layout()["control_bounds"]
             self.check(
                 "extra.first_enable.single_row_header",
-                cb["frp-refresh"]["y1"] <= 51.0 and cb["notifications-bell"]["y1"] <= 51.0,
-                {"refresh": cb["frp-refresh"], "bell": cb["notifications-bell"]},
+                cb["notifications-bell"]["y1"] <= 51.0
+                and "frp-refresh" not in cb
+                and "frp-header-config" not in cb,
+                {"bell": cb["notifications-bell"], "controls": sorted(cb.keys())},
             )
             self.check(
                 "extra.first_enable.start_config_present",
@@ -795,7 +837,7 @@ class Suite:
         d = self.start("x-narrow-620", width=620, height=800)
         try:
             d.theme("light")
-            d.nav("tunnel")
+            self.enter_tunnel(d)
             cb = d.layout()["control_bounds"]
             ms = [
                 cb["frp-metric-online-clients"],
@@ -839,7 +881,7 @@ class Suite:
         d = self.start("x-wide-config")
         try:
             d.theme("light")
-            d.nav("tunnel")
+            self.enter_tunnel(d)
             cb = d.layout()["control_bounds"]
             ms = [
                 cb["frp-metric-online-clients"],
@@ -905,56 +947,44 @@ class Suite:
                 and abs((ms[2]["x0"] - ms[1]["x1"]) - 8.0) < 0.6,
                 {"inner_left": inner_left, "inner_right": inner_right, "metrics": ms},
             )
+            controls = measured["controls"]
+            order = [
+                controls[k]
+                for k in (
+                    "frp-restart",
+                    "frp-stop",
+                    "notifications-bell",
+                )
+            ]
+            drag = controls["drag-header"]
             if W == 720:
-                controls = measured["controls"]
-                refresh = controls["frp-refresh"]
-                config = controls["frp-header-config"]
-                restart = controls["frp-restart"]
-                stop = controls["frp-stop"]
-                bell = controls["notifications-bell"]
-                drag = controls["drag-header"]
                 self.check(
-                    prefix + ".narrow_header_96_two_rows",
-                    abs(measured["header_height"] - 96.0) < 1.0
-                    and refresh["y1"] < 50.0
-                    and config["y1"] < 50.0
-                    and bell["y1"] < 50.0
-                    and restart["y0"] > bell["y1"]
-                    and stop["y0"] > bell["y1"]
-                    and not self.overlaps(restart, stop)
-                    and not self.overlaps(restart, refresh)
-                    and not self.overlaps(stop, bell),
+                    prefix + ".header_single_row_66",
+                    abs(measured["header_height"] - 66.0) < 1.0
+                    and all(b["y1"] <= 66.0 for b in order)
+                    and all(order[i]["x1"] <= order[i + 1]["x0"] + 0.5 for i in range(len(order) - 1))
+                    and "frp-refresh" not in controls
+                    and "frp-header-config" not in controls,
                     {"header_height": measured["header_height"], "controls": controls},
                 )
                 self.check(
-                    prefix + ".narrow_header_actions_readable",
-                    refresh["x0"] < config["x0"] < bell["x0"]
-                    and restart["x0"] < stop["x0"]
-                    and abs(bell["x1"] - (W - 22.0)) <= 8.0
-                    and abs(stop["x1"] - (W - 22.0)) <= 8.0
-                    and all(b["w"] >= 26.0 and b["h"] >= 26.0 for b in (refresh, config, restart, stop, bell))
+                    prefix + ".header_actions_readable",
+                    order[0]["x0"] < order[1]["x0"] < order[2]["x0"]
+                    and abs(order[2]["x1"] - (W - 22.0)) <= 8.0
+                    and all(b["w"] >= 26.0 and b["h"] >= 26.0 for b in order)
                     and drag["y1"] <= 55.0
-                    and drag["x1"] <= refresh["x0"] + 0.5,
+                    and drag["x1"] <= order[0]["x0"] + 0.5,
                     {"controls": controls},
                 )
             else:
-                controls = measured["controls"]
-                order = [
-                    controls[k]
-                    for k in (
-                        "frp-refresh",
-                        "frp-header-config",
-                        "frp-restart",
-                        "frp-stop",
-                        "notifications-bell",
-                    )
-                ]
                 self.check(
                     prefix + ".wide_header_single_row",
                     abs(measured["header_height"] - 66.0) < 1.0
                     and all(b["y1"] <= 66.0 for b in order)
                     and all(order[i]["x1"] <= order[i + 1]["x0"] + 0.5 for i in range(len(order) - 1))
-                    and controls["drag-header"]["x1"] <= order[0]["x0"] + 0.5,
+                    and drag["x1"] <= order[0]["x0"] + 0.5
+                    and "frp-refresh" not in controls
+                    and "frp-header-config" not in controls,
                     {"header_height": measured["header_height"], "controls": controls},
                 )
 
