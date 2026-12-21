@@ -470,16 +470,41 @@ pub(crate) fn page_header(
         }
     }
     let unread = model.notifications.unread_count();
-    let bell_label = if unread > 0 {
-        format!("消息 {unread}")
-    } else {
-        "消息".to_string()
-    };
-    actions = actions.child(view.record_control_flex_none(
-        "notifications-bell",
-        secondary_button("notifications-bell", bell_label, theme)
-            .on_click(cx.listener(|view, _, _, cx| view.toggle_notifications_drawer(cx))),
-    ));
+    view.record_icon_hint("notifications-bell", "消息中心");
+    let mut bell = super::icon_button("notifications-bell", "🔔", "消息中心", theme)
+        .relative()
+        .on_click(cx.listener(|view, _, _, cx| view.toggle_notifications_drawer(cx)));
+    if unread > 0 {
+        let badge_text = if unread > 99 {
+            "99+".to_string()
+        } else {
+            unread.to_string()
+        };
+        bell = bell.child(view.record_control_in_wrapper(
+            "notifications-bell-badge",
+            div()
+                .absolute()
+                .top(px(-4.0))
+                .right(px(-4.0))
+                .flex_none(),
+            div()
+                .min_w(px(15.0))
+                .h(px(15.0))
+                .px(px(4.0))
+                .rounded(px(999.0))
+                .bg(rgb(theme.accent_soft))
+                .text_color(rgb(theme.accent))
+                .border_1()
+                .border_color(rgb(theme.accent))
+                .text_size(px(9.0))
+                .font_weight(FontWeight::BOLD)
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(badge_text),
+        ));
+    }
+    actions = actions.child(view.record_control_flex_none("notifications-bell", bell));
 
     let title_block = div()
         .flex()

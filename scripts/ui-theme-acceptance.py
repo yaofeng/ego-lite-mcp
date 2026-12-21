@@ -4226,6 +4226,124 @@ class Runner:
         finally:
             d.quit()
 
+    def run_notifications_bell_icon(self, fixture):
+        """Shared header notification entry is a bell icon button reusing the
+        existing 26x26 icon-button style, with a numeric unread badge, fixed
+        「消息中心」 hint/aria label, drawer toggle, and narrow-width fit across
+        workspaces."""
+        for W, H in ((1280, 800), (800, 800), (720, 800)):
+            prefix = "header_bell.%dx%d" % (W, H)
+            d, _ = self.start_fixture(
+                fixture, "overview", "header-bell-%dx%d" % (W, H), width=W, height=H)
+            try:
+                d.theme("light")
+                st = d.state()
+                self.check(prefix + ".no_unread_initially",
+                           st["notifications"]["unread"] == 0, st["notifications"])
+                layout = d.layout()
+                cb = layout.get("control_bounds") or {}
+                hints = (st.get("theme") or {}).get("icon_hints") or {}
+                bell = cb.get("notifications-bell")
+                hd = cb.get("drag-header")
+                badge = cb.get("notifications-bell-badge")
+                self.check(prefix + ".icon_button_bounds",
+                           bool(bell) and 25.0 <= bell["w"] <= 27.0
+                           and 25.0 <= bell["h"] <= 27.0
+                           and bell["x0"] >= 208.0
+                           and bell["x1"] <= W - 6.0 + 0.5
+                           and bell["y0"] >= 2.0 and bell["y1"] <= 64.0,
+                           {"bell": bell})
+                self.check(prefix + ".hint_and_no_badge_without_unread",
+                           hints.get("notifications-bell") == "消息中心"
+                           and badge is None,
+                           {"hint": hints.get("notifications-bell"), "badge": badge})
+                self.check(prefix + ".drag_header_clear_of_bell",
+                           bool(hd) and bool(bell)
+                           and hd["x1"] <= bell["x0"] - 8.0 + 0.5,
+                           {"drag_header": hd, "bell": bell})
+                result, _ = self.click_header_control(
+                    d, "notifications-bell", W, H, prefix + ".click_no_unread")
+                st = d.state()
+                self.check(prefix + ".opens_drawer_without_unread",
+                           result is not None
+                           and (st.get("theme") or {}).get("notifications_open") is True,
+                           {"theme": st.get("theme"), "result": result})
+                self.click_recorded(d, "notifications-close", prefix + ".close_no_unread")
+                st = d.state()
+                self.check(prefix + ".drawer_closes_again",
+                           (st.get("theme") or {}).get("notifications_open") is False,
+                           {"theme": st.get("theme")})
+
+                for seq, status in ((1, "success"), (2, "error")):
+                    d.push_event("audit.updated", seq, {
+                        "id": "bell_req_%d" % seq, "tool": "browser.open",
+                        "mcp_method": "tools/call", "result_status": status,
+                    })
+                st = d.state()
+                layout = d.layout()
+                cb = layout.get("control_bounds") or {}
+                hints = (st.get("theme") or {}).get("icon_hints") or {}
+                bell = cb.get("notifications-bell")
+                badge = cb.get("notifications-bell-badge")
+                self.check(prefix + ".unread_count_and_badge_visible",
+                           st["notifications"]["unread"] == 2
+                           and bool(bell) and bool(badge)
+                           and 25.0 <= bell["w"] <= 27.0
+                           and badge["w"] >= 13.0 and badge["h"] >= 13.0
+                           and badge["x0"] >= bell["x0"] + bell["w"] / 2.0
+                           and badge["y0"] <= bell["y0"] + bell["h"] / 2.0
+                           and badge["x1"] <= W - 6.0 + 0.5 and badge["y0"] >= 2.0,
+                           {"unread": st["notifications"]["unread"],
+                            "bell": bell, "badge": badge})
+                self.check(prefix + ".hint_stays_message_center_with_unread",
+                           hints.get("notifications-bell") == "消息中心",
+                           {"hint": hints.get("notifications-bell")})
+                if W == 720:
+                    shot = self.out / "screenshots" / "bell-720x800-unread.png"
+                    shot.parent.mkdir(parents=True, exist_ok=True)
+                    d.shot(str(shot))
+                    self.artifacts.setdefault("bell_screenshots", []).append(shot.name)
+                result, _ = self.click_header_control(
+                    d, "notifications-bell", W, H, prefix + ".click_with_unread")
+                st = d.state()
+                self.check(prefix + ".opens_drawer_with_unread",
+                           result is not None
+                           and (st.get("theme") or {}).get("notifications_open") is True,
+                           {"theme": st.get("theme")})
+                self.click_recorded(
+                    d, "notifications-mark-all-read", prefix + ".mark_all_read")
+                st = d.state()
+                self.check(prefix + ".unread_clears_to_zero",
+                           st["notifications"]["unread"] == 0, st["notifications"])
+                self.click_recorded(d, "notifications-close", prefix + ".close_after_read")
+                layout = d.layout()
+                cb = layout.get("control_bounds") or {}
+                self.check(prefix + ".badge_disappears_when_all_read",
+                           cb.get("notifications-bell-badge") is None,
+                           {"badge": cb.get("notifications-bell-badge")})
+                if W == 720:
+                    for ws in ("keys", "settings", "tunnel", "history"):
+                        d.nav(ws)
+                        lays = d.layout()
+                        cbw = lays.get("control_bounds") or {}
+                        bw = cbw.get("notifications-bell")
+                        hdw = cbw.get("drag-header")
+                        stw = d.state()
+                        hintw = (stw.get("theme") or {}).get("icon_hints") or {}
+                        self.check(prefix + ".shared_header_" + ws,
+                                   bool(bw) and 25.0 <= bw["w"] <= 27.0
+                                   and 25.0 <= bw["h"] <= 27.0
+                                   and bw["x0"] >= 208.0
+                                   and bw["x1"] <= W - 6.0 + 0.5
+                                   and bw["y0"] >= 2.0 and bw["y1"] <= 64.0
+                                   and hintw.get("notifications-bell") == "消息中心"
+                                   and (not hdw or hdw["x1"] <= bw["x0"] - 8.0 + 0.5),
+                                   {"workspace": ws, "bell": bw,
+                                    "drag_header": hdw,
+                                    "hint": hintw.get("notifications-bell")})
+            finally:
+                d.quit()
+
     def finish(self):
         passed = sum(1 for c in self.checks if c["ok"] and not c.get("skipped"))
         skipped = sum(1 for c in self.checks if c.get("skipped"))
@@ -4292,6 +4410,7 @@ def main():
             stress = Path(args.stress_fixture).resolve()
             runner.run_ppy44_features(fixture)
             runner.run_notification_layout_regression(fixture)
+            runner.run_notifications_bell_icon(fixture)
             runner.run_audit_filter_toolbar(fixture)
             runner.run_row_and_detail_redesign(fixture)
             if stress.is_file():
