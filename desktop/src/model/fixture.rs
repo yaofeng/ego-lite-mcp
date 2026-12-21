@@ -84,6 +84,10 @@ pub struct UiFixture {
     /// Optional pre-seeded notification items for toast layout fixtures.
     #[serde(default)]
     pub notifications: Vec<FixtureNotification>,
+    /// Leave the audit page/stats unloaded so acceptance can render and test
+    /// the pre-first-fetch loading state of the History workspace.
+    #[serde(default)]
+    pub audit_loading: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -199,9 +203,11 @@ impl UiFixture {
         let _ = model.keys.apply_list_result(&self.keys);
         let _ = model.sessions.apply_sessions_list(&self.sessions);
         let _ = model.sessions.apply_approvals_list(&self.approvals);
-        let _ = model.audit.apply_page_result(&self.audit_page, super::audit::PageApplyMode::First);
-        model.audit.mark_refreshed(self.now_unix.saturating_mul(1000));
-        let _ = model.audit.apply_stats_result(&self.audit_stats);
+        if !self.audit_loading {
+            let _ = model.audit.apply_page_result(&self.audit_page, super::audit::PageApplyMode::First);
+            model.audit.mark_refreshed(self.now_unix.saturating_mul(1000));
+            let _ = model.audit.apply_stats_result(&self.audit_stats);
+        }
         let _ = model.settings.apply_get_result(&self.settings);
         let _ = model.overview.apply_today_stats(&self.today_stats);
         let _ = model.overview.apply_yesterday_stats(&self.yesterday_stats);
@@ -333,7 +339,9 @@ impl UiFixture {
                 .collect();
         }
         if let Some(id) = &d.audit_selected_id {
-            model.audit.select(id);
+            if !self.audit_loading {
+                model.audit.select(id);
+            }
         }
 
         // Session detail selection: only the detail/approval screens open the
@@ -491,6 +499,19 @@ mod tests {
         let hist = f.build_model(FixtureScreen::History);
         assert_eq!(hist.sessions.selected_session_id.as_deref(), Some("sess_8043670578c7c15"));
         assert_eq!(hist.audit.selected_id.as_deref(), Some("req_navigate_01"));
+
+        // audit_loading leaves audit data at the pre-first-fetch state.
+        let mut loading_json: Value =
+            serde_json::from_str(FIXTURE_JSON).expect("fixture JSON");
+        loading_json["audit_loading"] = json!(true);
+        let loading = UiFixture::from_json(&loading_json.to_string())
+            .expect("loading fixture parses")
+            .build_model(FixtureScreen::History);
+        assert_eq!(loading.audit.last_refreshed_ms, 0);
+        assert!(!loading.audit.page.has_loaded);
+        assert!(loading.audit.stats.is_none());
+        assert_eq!(loading.audit.selected_id, None);
+        assert_eq!(loading.audit.last_updated_label(f.utc_offset_seconds), "加载中…");
 
         // Session detail model.
         let detail = f.build_model(FixtureScreen::SessionDetail);

@@ -445,6 +445,19 @@ impl AuditState {
         }
     }
 
+    /// Header freshness text: shows the most recent successful refresh time,
+    /// or "加载中…" before the first fetch has completed.
+    pub fn last_updated_label(&self, utc_offset_seconds: i64) -> String {
+        if self.last_refreshed_ms > 0 {
+            format!(
+                "最近更新 {}",
+                super::frp::format_unix_hms(self.last_refreshed_ms / 1000, utc_offset_seconds)
+            )
+        } else {
+            "加载中…".to_string()
+        }
+    }
+
     /// Ids that should currently be highlighted (new arrivals for ~8s).
     pub fn fresh_ids(&self, now_ms: i64) -> Vec<String> {
         if self.new_ids.is_empty() {
@@ -898,6 +911,17 @@ mod tests {
             let _ = std::fs::remove_file(path);
         }
     }
+
+    #[test]
+    fn last_updated_label_transitions_from_loading_to_local_time() {
+        let mut audit = AuditState::new();
+        assert_eq!(audit.last_updated_label(0), "加载中…");
+        assert_eq!(audit.last_updated_label(8 * 3600), "加载中…");
+        audit.mark_refreshed(52_338_000);
+        assert_eq!(audit.last_updated_label(0), "最近更新 14:32:18");
+        assert_eq!(audit.last_updated_label(8 * 3600), "最近更新 22:32:18");
+    }
+
     #[test]
     fn filter_form_multi_select_toggle_labels_and_clear() {
         let mut form = AuditFilterForm::default();

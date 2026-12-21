@@ -9,7 +9,7 @@ use gpui::{
     img, prelude::*, px, rgb,
 };
 
-use super::{card_bg, error_box, faint, info_box, muted, named_id, secondary_button, status_pill, subheading};
+use super::{card_bg, error_box, faint, info_box, muted, named_id, secondary_button, subheading};
 use crate::app::AppView;
 use crate::model::audit::{
     AUDIT_DECISION_VALUES, AUDIT_STATUS_VALUES, AuditFilterForm, audit_match_count_label,
@@ -421,12 +421,6 @@ fn stat_tile(label: &str, value: String, tone: StatusTone, theme: &Theme) -> imp
                 .truncate()
                 .child(value),
         )
-}
-
-fn local_hms_ms(ts_ms: i64, utc_offset_seconds: i64) -> String {
-    let local = ts_ms / 1000 + utc_offset_seconds;
-    let rem = local.rem_euclid(86_400);
-    format!("{:02}:{:02}:{:02}", rem / 3600, (rem % 3600) / 60, rem % 60)
 }
 
 fn audit_tone(row: &AuditRecord) -> StatusTone {
@@ -930,18 +924,32 @@ pub(crate) fn render(
         root = root.child(error_box(err, theme).w_full().min_w(px(0.0)));
     }
 
-    // ---- Realtime header line ----
-    let last_updated = if audit.last_refreshed_ms > 0 {
-        format!("最近更新 {}", local_hms_ms(audit.last_refreshed_ms, offset))
-    } else {
-        "等待刷新".to_string()
-    };
+    // ---- History header line ----
+    let last_updated = audit.last_updated_label(offset);
     let header_meta = if compact_header {
-        last_updated.clone()
+        last_updated
     } else {
         format!("{last_updated} · 最近 500 条")
     };
-    root = root.child(
+    let header_title = view.record_control_flex_none(
+        "history-header-title",
+        subheading("活动历史与会话", theme),
+    );
+    let header_meta_el = view.record_control_in_wrapper(
+        "history-header-meta",
+        div().min_w(px(0.0)).flex(),
+        faint(header_meta, theme).truncate(),
+    );
+    let header_group = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(8.0))
+        .min_w(px(0.0))
+        .child(header_title)
+        .child(header_meta_el);
+    root = root.child(view.record_control_in_wrapper(
+        "history-header-row",
         div()
             .flex_none()
             .w_full()
@@ -951,19 +959,9 @@ pub(crate) fn render(
             .flex_wrap()
             .items_center()
             .justify_between()
-            .gap(px(6.0))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.0))
-                    .min_w(px(0.0))
-                    .child(subheading("活动历史与会话", theme).flex_none())
-                    .child(status_pill("实时", StatusTone::Success, theme).flex_none())
-                    .child(faint(header_meta, theme).truncate()),
-            ),
-    );
+            .gap(px(6.0)),
+        header_group,
+    ));
 
     // ---- Stats tiles ----
     let stats = audit

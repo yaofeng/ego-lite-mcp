@@ -352,6 +352,7 @@ fn model_json(m: &AppModel) -> Value {
             "error": m.audit.error,
             "new_ids": m.audit.new_ids,
             "last_refreshed_ms": m.audit.last_refreshed_ms,
+            "last_updated_label": m.audit.last_updated_label(m.utc_offset_seconds()),
             "labels": {
                 "status": m.audit.filter_form.status_label(),
                 "decision": m.audit.filter_form.decision_label(),
@@ -1159,12 +1160,15 @@ fn window_theme_json(window: &WindowHandle<AppView>, cx: &mut VisualTestAppConte
             let palette = view.theme();
             json!({
                 "palette": {
+                    "bg": palette.bg,
                     "surface": palette.surface,
                     "success": palette.success,
+                    "success_soft": palette.success_soft,
                     "warning": palette.warning,
                     "danger": palette.danger,
                     "text": palette.text,
                     "text_muted": palette.text_muted,
+                    "text_faint": palette.text_faint,
                 },
                 "preference": view.theme_preference().as_str(),
                 "mode": view.theme_mode().as_str(),

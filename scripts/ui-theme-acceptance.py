@@ -6141,6 +6141,226 @@ class Runner:
         finally:
             d.quit()
 
+    def run_history_title_states(self, fixture):
+        """PPY-54 D-1: verify the history title row in light/dark across the
+        loading, success and failure states. The permanent green '实时' pill is
+        removed; first load shows '加载中…', success shows '最近更新 HH:MM:SS',
+        and auto-refresh failures keep both the timestamp and the page hint."""
+        base = json.loads(Path(fixture).read_text(encoding="utf-8"))
+        fx = json.loads(json.dumps(base))
+        fx["name"] = "history-title-states"
+        fx["audit_loading"] = True
+        drafts = fx.setdefault("drafts", {})
+        drafts["audit_tool"] = ""
+        drafts["audit_selected_id"] = None
+        fx_path = self.work / "history-title-states.json"
+        fx_path.write_text(json.dumps(fx, ensure_ascii=False), encoding="utf-8")
+        items = base["audit_page"]["items"]
+        stats = base["audit_stats"]
+        sessions_doc = base["sessions"]
+        approvals_doc = base["approvals"]
+        offset = base.get("utc_offset_seconds", 0)
+        local = (base["now_unix"] + offset) % 86400
+        expected_time = "%02d:%02d:%02d" % (
+            local // 3600, (local % 3600) // 60, local % 60)
+        success_label = "最近更新 " + expected_time
+        shots_dir = self.out / "screenshots" / "history"
+        shots_dir.mkdir(parents=True, exist_ok=True)
+        W, H = 1280, 800
+
+        def check_title_row(prefix, state_name, d, mode, st):
+            name = prefix + "." + state_name
+            cb = d.layout().get("control_bounds") or {}
+            title = cb.get("history-header-title")
+            meta = cb.get("history-header-meta")
+            row = cb.get("history-header-row")
+            palette = (st.get("theme") or {}).get("palette") or {}
+            layout_ok = (
+                bool(title) and bool(meta) and bool(row)
+                and title["w"] > 0 and title["h"] > 0
+                and meta["w"] > 0 and meta["h"] > 0
+                and row["x0"] <= title["x0"] + 0.5
+                and row["x1"] >= meta["x1"] - 0.5
+                and row["x0"] >= 208.0
+                and row["x1"] <= W - 6.0 + 0.5
+                and row["y0"] >= 66.0
+                and row["y1"] <= H - 6.0 + 0.5
+                and meta["x0"] > title["x1"]
+                and meta["x0"] - title["x1"] <= 16.0
+                and abs((title["y0"] + title["y1"]) / 2.0
+                        - (meta["y0"] + meta["y1"]) / 2.0) <= 2.0
+            )
+            self.check(name + ".header_row_layout",
+                       layout_ok,
+                       {"title": title, "meta": meta, "row": row,
+                        "gap": (meta["x0"] - title["x1"])
+                        if title and meta else None})
+            has_palette = all(isinstance(palette.get(k), int) for k in
+                              ("bg", "text", "text_faint", "success_soft"))
+            title_contrast = (wcag_contrast(palette["text"], palette["bg"])
+                              if has_palette else None)
+            meta_contrast = (wcag_contrast(palette["text_faint"], palette["bg"])
+                             if has_palette else None)
+            self.check(name + ".theme_mode_and_contrast",
+                       (st.get("theme") or {}).get("mode") == mode
+                       and has_palette
+                       and title_contrast >= 4.5
+                       and meta_contrast >= 4.5,
+                       {"mode": (st.get("theme") or {}).get("mode"),
+                        "title_contrast": round(title_contrast, 2)
+                        if title_contrast is not None else None,
+                        "meta_contrast": round(meta_contrast, 2)
+                        if meta_contrast is not None else None})
+            path = shots_dir / ("history-title-%s-%s.png" % (state_name, mode))
+            shot = d.shot(str(path))
+            self.check(name + ".screenshot",
+                       shot.get("dims") == [W * 2, H * 2]
+                       and path.exists() and path.stat().st_size > 20000,
+                       {"path": path.name, "dims": shot.get("dims"),
+                        "bytes": path.stat().st_size if path.exists() else 0})
+            im = load_image(path)
+            if im["pixel"] is None or not layout_ok or not has_palette:
+                self.skip(name + ".no_green_realtime_pill_pixels",
+                          "sips/PIL image decoder unavailable or layout/palette missing")
+            else:
+                scale = im["width"] / float(W)
+                x0 = max(0, int((title["x0"] - 2.0) * scale))
+                x1 = min(im["width"], int((title["x0"] + 260.0) * scale))
+                y0 = max(0, int((row["y0"] - 5.0) * scale))
+                y1 = min(im["height"], int((row["y1"] + 5.0) * scale))
+                target = rgb_tuple(palette["success_soft"])
+                hits = 0
+                for yy in range(y0, y1):
+                    for xx in range(x0, x1):
+                        pixel = im["pixel"](xx, yy)
+                        if pixel is not None and close_rgb(pixel, target, 2):
+                            hits += 1
+                self.check(name + ".no_green_realtime_pill_pixels",
+                           hits == 0,
+                           {"success_soft": palette["success_soft"], "hits": hits,
+                            "region": [x0, y0, x1, y1]})
+            self.artifacts.setdefault("history_title_screenshots", []).append(path.name)
+            return cb
+
+        for mode in ("light", "dark"):
+            prefix = "history_title." + mode
+            d, _ = self.start_fixture(fx_path, "history",
+                                      "history-title-" + mode,
+                                      width=W, height=H)
+            try:
+                d.theme(mode)
+                s_loading = d.state()
+                self.check(prefix + ".loading.model",
+                           s_loading.get("workspace") == "History"
+                           and s_loading["audit"].get("last_refreshed_ms") == 0
+                           and s_loading["audit"].get("last_updated_label") == "加载中…"
+                           and s_loading["audit"].get("error") is None
+                           and s_loading["auto_refresh"].get("history_hint") is None,
+                           {"workspace": s_loading.get("workspace"),
+                            "last_refreshed_ms": s_loading["audit"].get("last_refreshed_ms"),
+                            "last_updated_label": s_loading["audit"].get("last_updated_label"),
+                            "error": s_loading["audit"].get("error"),
+                            "history_hint": s_loading["auto_refresh"].get("history_hint")})
+                check_title_row(prefix, "loading", d, mode, s_loading)
+
+                seq = d.state()["model_meta"]["next_request_seq"]
+                result, _ = self.click_control(d, "audit-query", W, H,
+                                               prefix + ".query")
+                s_click = d.state()
+                query_reqs = self.requests_after(s_click, seq)
+                self.check(prefix + ".success.query_issue_requests",
+                           result is not None
+                           and [r.get("kind") for r in query_reqs]
+                           == ["AuditQuery", "AuditStats"],
+                           {"requests": query_reqs})
+                if len(query_reqs) >= 2:
+                    d.respond(query_reqs[0]["seq"],
+                              {"items": items, "total": len(items)})
+                    d.respond(query_reqs[1]["seq"], stats)
+                # Let the transient user-action success toast expire so the
+                # state screenshots focus on the title row; last_refreshed_ms
+                # stays at the fixture's fixed 23:00:00 timestamp.
+                d.tick(5000)
+                s_ok = d.state()
+                self.check(prefix + ".success.model",
+                           s_ok["audit"].get("last_refreshed_ms", 0) > 0
+                           and s_ok["audit"].get("last_updated_label") == success_label
+                           and s_ok["audit"].get("error") is None
+                           and s_ok["auto_refresh"].get("history_hint") is None,
+                           {"last_refreshed_ms": s_ok["audit"].get("last_refreshed_ms"),
+                            "last_updated_label": s_ok["audit"].get("last_updated_label"),
+                            "expected": success_label,
+                            "error": s_ok["audit"].get("error"),
+                            "history_hint": s_ok["auto_refresh"].get("history_hint")})
+                check_title_row(prefix, "success", d, mode, s_ok)
+
+                def fail_batch(attempt):
+                    for i in range(3):
+                        poll = d.poll()
+                        self.check("%s.failure%d.quiet_poll_%d"
+                                   % (prefix, attempt, i + 1),
+                                   poll["requests"] == [] and poll["planned"] == [],
+                                   poll)
+                    poll = d.poll()
+                    reqs = poll["requests"]
+                    self.check("%s.failure%d.batch" % (prefix, attempt),
+                               [r.get("kind") for r in reqs]
+                               == ["AuditRefresh", "AuditStats",
+                                   "SessionsList", "ApprovalsList"]
+                               and all(r.get("origin") == "Background" for r in reqs),
+                               {"poll": poll})
+                    for req in reqs:
+                        if req["kind"] == "AuditRefresh":
+                            d.respond(req["seq"], error={
+                                "code": "sidecar_unavailable",
+                                "message": "ipc timeout"})
+                        elif req["kind"] == "AuditStats":
+                            d.respond(req["seq"], stats)
+                        elif req["kind"] == "SessionsList":
+                            d.respond(req["seq"], sessions_doc)
+                        else:
+                            d.respond(req["seq"], approvals_doc)
+
+                fail_batch(1)
+                s_f1 = d.state()
+                cb_f1 = d.layout().get("control_bounds") or {}
+                self.check(prefix + ".failure.first_failure_no_hint_keeps_time",
+                           s_f1["auto_refresh"].get("history_hint") is None
+                           and "history-auto-refresh-hint" not in cb_f1
+                           and s_f1["audit"].get("last_refreshed_ms", 0) > 0
+                           and s_f1["audit"].get("last_updated_label") == success_label
+                           and s_f1["audit"].get("error") is None,
+                           {"last_updated_label": s_f1["audit"].get("last_updated_label"),
+                            "history_hint": s_f1["auto_refresh"].get("history_hint"),
+                            "has_hint_control": "history-auto-refresh-hint" in cb_f1,
+                            "error": s_f1["audit"].get("error")})
+
+                fail_batch(2)
+                s_fail = d.state()
+                hint = s_fail["auto_refresh"].get("history_hint") or ""
+                self.check(prefix + ".failure.second_failure_hint_keeps_time",
+                           "活动历史自动请求记录刷新连续失败 2 次" in hint
+                           and "ipc timeout" in hint
+                           and s_fail["audit"].get("last_refreshed_ms", 0) > 0
+                           and s_fail["audit"].get("last_updated_label") == success_label
+                           and s_fail["audit"].get("error") is None,
+                           {"history_hint": hint,
+                            "last_updated_label": s_fail["audit"].get("last_updated_label"),
+                            "error": s_fail["audit"].get("error")})
+                cb_fail = check_title_row(prefix, "failure", d, mode, s_fail)
+                hint_b = cb_fail.get("history-auto-refresh-hint")
+                title_b = cb_fail.get("history-header-title")
+                self.check(prefix + ".failure.hint_visible_above_title",
+                           bool(hint_b) and bool(title_b)
+                           and hint_b["w"] > 0 and hint_b["h"] > 0
+                           and hint_b["x0"] >= 208.0
+                           and hint_b["x1"] <= W - 6.0 + 0.5
+                           and hint_b["y0"] >= 66.0
+                           and hint_b["y1"] <= title_b["y0"] + 0.5,
+                           {"hint": hint_b, "title": title_b})
+            finally:
+                d.quit()
+
     def run_auto_refresh_and_screenshot(self, fixture):
         """Tunnel/History entry + timer auto refresh, removed manual refresh
         buttons, polling stop on leaving, failure page hints, and screenshot
@@ -7522,6 +7742,7 @@ def main():
             runner.run_ppy44_features(fixture)
             runner.run_notification_layout_regression(fixture)
             runner.run_auto_refresh_and_screenshot(fixture)
+            runner.run_history_title_states(fixture)
             runner.run_notifications_bell_icon(fixture)
             runner.run_audit_filter_toolbar(fixture)
             runner.run_row_and_detail_redesign(fixture)

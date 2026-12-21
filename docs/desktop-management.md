@@ -96,6 +96,7 @@ EGOMCP_EGO_BROWSER_PATH="$PWD/bin/fakeego" \
 ### E. 活动历史与会话
 
 - [ ] 进入活动历史页后自动加载并静默刷新请求记录、统计、会话与审批；统计卡片显示总数、错误/拒绝数、平均耗时与按状态/工具分布，与 `audit.stats` 一致；页头不再提供「刷新」、记录区不再提供「刷新统计」。
+- [ ] 活动历史标题行不显示常驻「实时」标签；首次取数前显示「加载中…」，成功刷新后显示「最近更新 HH:MM:SS · 最近 500 条」，失败时保留最近更新时间与失败提示；亮/暗主题一致。
 - [ ] 在工具名/Key ID/会话 ID 输入框筛选并选择状态/决策筛选后“查询”：行列表只包含匹配记录，显示总数与“有下一页”；“下一页”/“上一页”使用游标翻页且记录变化正确；后台自动刷新沿用已应用筛选，并保留筛选草稿、展开项与会话选择。
 - [ ] 点击记录行：详情显示脱敏 `params_redacted` 与白名单 `result_summary`（不得出现页面正文/求值结果/提取文本/错误消息原文）；`fill` 值、`page_evaluate` 表达式、上传路径等均为脱敏形式。
 - [ ] 含 `screenshot_id` 的记录点“加载截图预览”显示真实截图图像及 `id/mime/size`，页面自动刷新时已打开的预览不被重置；原图仍可用时历史记录可直接加载，原图已不存在（`screenshot_not_found`）时在该记录内显示「截图原图已不存在…」提示并保留该行其他操作，不再弹出全局通知或页面横幅；若该记录原有预览仍打开，失败响应会清除该截图的旧预览且不影响另一张已打开截图。
@@ -330,8 +331,9 @@ EGOMCP_EGO_BROWSER_PATH="$PWD/bin/fakeego" \
   - MCP 状态轮询失败时保留旧状态并标记「数据已过期」+ 上次成功时间，恢复后清除。
 - **全页自动刷新**：移除概览页头「复制 URL」「全部刷新」与卡内刷新图标，页头不再显示「自动更新中」等常规后台刷新文案或专用图标，右侧仅保留通知铃铛；保留地址旁复制图标、风险短标签、诊断与服务控制。进入或返回概览立即后台刷新统计/最近活动/FRP/会话/审批；1.5s MCP 状态轮询沿用，每 4 次（约 6s）补刷概览全部数据，每 40 次（约 60s）静默执行一次浏览器 Doctor 诊断并标注检测时间；后台刷新不弹成功通知、不重置滚动位置，同类请求仍在途去重。
 - **全页面与语言版本检查**：桌面端仅有简体中文界面，无英文/其他语言版本及 i18n/locale 资源文件；逐页检查概览、Key 管理、设置、内网穿透、活动历史/会话详情、审批对话框、消息中心/通知与 Profile 选择器。常规后台刷新提示仅发现概览页头「自动更新中」（含用于分隔铃铛的 `｜`），已移除；不存在其他专用常规刷新图标（概览卡内刷新图标已在前次移除，`ov-restart` 的 `⟳` 是「重新启动服务」）。各页继续自动刷新；异常提示全部保留：FRP 数据过期状态与「上次成功…正在重试」、MCP 状态轮询失败的数据已过期及「上次成功…正在重试；以下为上次记录，当前状态未知」提示、内网穿透/活动历史连续失败页内提示（`frp-auto-refresh-hint` / `history-auto-refresh-hint`）。Key 列表、设置、Profile 列表与会话详情的手动刷新/重新加载按钮属于显式操作入口，保持不变。
-- **代码与测试**：`desktop/src/model/overview.rs` 新增 `frp_card_view` / `mcp_status_view` / `browser_check_view` / `frp_current_connections` / `frp_stale_time` 等纯视图口径及单测；`desktop/src/model/settings.rs` 新增 `NetworkRisk::short_label` 并保留设置页风险完整文案；`desktop/src/model/app.rs` 增加概览请求批次、时间戳、`mcp_stale` / `frp_refresh_failed` 状态与单测；`fixture.rs` 铺设默认 FRP 运行快照；`acceptance.rs` 暴露 `overview.service_cards` 的 `risk_mode` / `risk_label` / `risk_level`、新鲜度字段及 `theme.palette`；`ui-theme-acceptance.py` 更新 `run_shell_chrome_regression` / `run_overview_responsive_layouts` / `run_overview_icon_actions`，扩展 `run_overview_service_cards` 覆盖四种网络模式风险短标签、亮/暗主题 WCAG 对比度≥4.5、720/760/1000/1280 宽度无溢出、并排分割线等高、卡片高度缩减、说明文字换行、FRP 未启用、数据过期三种场景的状态口径、设置/详情链接跳转与窄窗口堆叠，并导出 `overview-service-cards-*.png` 亮/暗截图。
-- **本次复核验证**：`cargo test` 通过（146 单测 + `appearance_observer` + `real_sidecar_workspaces`）；`cargo check --features acceptance --all-targets` 通过；`ui-theme-acceptance.py` 全量 2511/2512 通过（0 失败，1 项为未提供真实 sidecar 的 runtime 主题切换用例按预期跳过），其中 `overview.service_cards.*` 192 项覆盖四种风险等级亮/暗对比度（浅色最低 5.02:1、深色最低 7.34:1，均 ≥4.5:1）、720/760/1000/1280 无溢出、并排分割线等高与卡片高度缩减；本环境无 Go，未运行 Go 侧测试。
+- **活动历史标题行（D-1 修正）**：移除「活动历史与会话」标题右侧常驻的绿色「实时」胶囊标签；标题行仅保留标题与新鲜度文案。首次取数前显示「加载中…」，首次及后续成功刷新后显示「最近更新 HH:MM:SS · 最近 500 条」（<900px 紧凑宽度仅显示时间）；连续失败页内提示（`history-auto-refresh-hint`）与查询错误框保留，失败时仍保留最近成功更新时间。
+- **代码与测试**：`desktop/src/model/overview.rs` 新增 `frp_card_view` / `mcp_status_view` / `browser_check_view` / `frp_current_connections` / `frp_stale_time` 等纯视图口径及单测；`desktop/src/model/settings.rs` 新增 `NetworkRisk::short_label` 并保留设置页风险完整文案；`desktop/src/model/app.rs` 增加概览请求批次、时间戳、`mcp_stale` / `frp_refresh_failed` 状态与单测；`AuditState::last_updated_label` 统一标题行新鲜度文案（首次加载/成功时间）；`fixture.rs` 铺设默认 FRP 运行快照并支持 `audit_loading` 夹具；`acceptance.rs` 暴露 `overview.service_cards` 的 `risk_mode` / `risk_label` / `risk_level`、新鲜度字段、`theme.palette`（含 `bg` / `text_faint` / `success_soft`）、`audit.last_updated_label` 与 `history-header-title/meta/row` 控制边界；`ui-theme-acceptance.py` 更新 `run_shell_chrome_regression` / `run_overview_responsive_layouts` / `run_overview_icon_actions`，扩展 `run_overview_service_cards` 覆盖四种网络模式风险短标签、亮/暗主题 WCAG 对比度≥4.5、720/760/1000/1280 宽度无溢出、并排分割线等高、卡片高度缩减、说明文字换行、FRP 未启用、数据过期三种场景的状态口径、设置/详情链接跳转与窄窗口堆叠，并导出 `overview-service-cards-*.png` 亮/暗截图；新增 `run_history_title_states` 覆盖亮/暗主题加载、成功、失败三态标题行与 `history-title-{loading,success,failure}-{light,dark}.png` 截图。
+- **本次复核验证**：`cargo test` 通过（147 单测 + `appearance_observer` + `real_sidecar_workspaces`）；`cargo check --features acceptance --all-targets` 通过；`ui-theme-acceptance.py` 全量 2565/2566 通过（0 失败，1 项为未提供真实 sidecar 的 runtime 主题切换用例按预期跳过），其中 `overview.service_cards.*` 192 项覆盖四种风险等级亮/暗对比度（浅色最低 5.02:1、深色最低 7.34:1，均 ≥4.5:1）、720/760/1000/1280 无溢出、并排分割线等高与卡片高度缩减；`history_title.*` 54 项覆盖亮/暗主题加载/成功/失败标题行、对比度（浅色标题 13.58:1、更新时间 4.59:1；深色标题 16.17:1、更新时间 5.58:1，均 ≥4.5:1）、标题与时间同排 8px 间距、无绿色「实时」胶囊像素、失败提示位于标题上方且保留更新时间；本环境无 Go，未运行 Go 侧测试。
 
 ### 手动验收清单（概览页 PPY-54）
 
@@ -341,3 +343,4 @@ EGOMCP_EGO_BROWSER_PATH="$PWD/bin/fakeego" \
 - [ ] 右卡显示内网穿透（frps）状态与说明；运行空闲时显示「代理已注册，当前空闲」与 3 项指标；未启用时显示 `—` 与设置入口；数据过期时旧值淡化并显示上次成功时间。
 - [ ] 窄窗口（<1000px）两张卡片上下堆叠；进入/返回概览立即刷新，停留在概览约每 6s 自动更新，约每分钟更新浏览器检测时间。
 - [ ] 各页继续自动刷新且不显示常规刷新提示文案；数据过期、请求失败连续提示等异常提示仍正常出现。
+- [ ] 活动历史标题右侧无常驻「实时」标签；首次加载显示「加载中…」，成功更新后显示「最近更新 HH:MM:SS · 最近 500 条」，失败时提示与最近更新时间同时保留；亮/暗主题下均清晰可读。
