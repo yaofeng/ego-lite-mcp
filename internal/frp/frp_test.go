@@ -324,8 +324,20 @@ func TestRestoreAndStartAfterFailedApply(t *testing.T) {
 	if ferr == nil || ferr.Code != "frp_apply_failed" {
 		t.Fatalf("apply to busy port err = %v", ferr)
 	}
+	if ferr.Field != "listen_port" {
+		t.Fatalf("running apply busy listen port field = %q, want listen_port (err=%+v)", ferr.Field, ferr)
+	}
+	if !strings.Contains(ferr.Message, "listen_port") || !strings.Contains(ferr.Message, strconv.Itoa(busyPort)) {
+		t.Fatalf("running apply error must name the occupied listen port: %q", ferr.Message)
+	}
 	if state.Status != StatusFailed || state.Running {
 		t.Fatalf("state after failed apply = %+v", state)
+	}
+	if state.LastError == "" || !strings.Contains(state.LastError, "listen_port") {
+		t.Fatalf("state last_error must preserve the port conflict reason: %q", state.LastError)
+	}
+	if !strings.Contains(ferr.Message, state.LastError) {
+		t.Fatalf("apply error must contain state last_error so desktop can fold duplicates: err=%q last_error=%q", ferr.Message, state.LastError)
 	}
 	if state.Applied == nil || state.Applied.ListenPort != listenPort {
 		t.Fatalf("failed apply must keep previous applied config: %+v", state.Applied)
@@ -339,6 +351,9 @@ func TestRestoreAndStartAfterFailedApply(t *testing.T) {
 	}
 	if restored.Status != StatusRunning || !restored.Running || restored.Dirty || restored.Draft.ListenPort != listenPort {
 		t.Fatalf("state after restore = %+v", restored)
+	}
+	if restored.LastError != "" || restored.Applied == nil || restored.Applied.ListenPort != listenPort {
+		t.Fatalf("restore must clear last_error and keep previous applied config: %+v", restored)
 	}
 	final, ferr := m.Stop()
 	if ferr != nil || final.Status != StatusStopped || final.Running {

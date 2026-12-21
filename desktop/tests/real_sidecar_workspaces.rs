@@ -15,6 +15,7 @@ use ego_lite_mcp_desktop::model::{
     ActionId, AdvancedCap, AppModel, RequestKind, RequestSpec, Settings, Workspace,
 };
 use ego_lite_mcp_desktop::ipc::{Event, IpcError};
+use ego_lite_mcp_desktop::notifications::NotificationLevel;
 use ego_lite_mcp_desktop::sidecar::{Sidecar, SidecarConfig, SidecarError, SidecarState};
 use serde_json::{Value, json};
 
@@ -501,12 +502,126 @@ fn four_workspaces_drive_real_go_sidecar() {
     assert_eq!(model.frp.status_label(), "运行中");
     assert_eq!(model.frp.applied.as_ref().map(|c| c.external_addresses.len()), Some(1));
     assert!(model.frp.state_last_error.is_empty());
+
+    // Running apply with an occupied access listen port: frp.apply must return
+    // field=listen_port so the desktop places the reason under that field,
+    // keep the previous applied config and the edited draft, emit exactly one
+    // readable error notification, and fold the matching state last_error
+    // instead of duplicating the banner. Restore-and-start must recover the
+    // previous config and clear all error state.
+    let running_busy = loop {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("running busy listener");
+        let port = listener.local_addr().unwrap().port();
+        if port != frp_listen_port
+            && port != 17000
+            && port != 17001
+            && !(6100..=6110).contains(&port)
+        {
+            break listener;
+        }
+    };
+    let running_busy_port = running_busy.local_addr().unwrap().port();
+    let frp_listen_port_u32 = u32::from(frp_listen_port);
+    let running_busy_port_u32 = u32::from(running_busy_port);
+    let errors_before = model
+        .notifications
+        .items
+        .iter()
+        .filter(|n| n.level == NotificationLevel::Error)
+        .count();
+    model.frp.form.listen_port = running_busy_port.to_string();
+    model.frp.on_form_edited();
+    let running_busy_spec = model.frp_apply_request(true).expect("running busy spec");
+    let running_busy_err = run_spec(&sidecar, &mut model, running_busy_spec)
+        .expect_err("running apply on busy port must fail");
+    assert!(running_busy_err.contains("frp_apply_failed"), "{running_busy_err}");
+    assert_eq!(model.frp.error_field.as_deref(), Some("listen_port"));
+    let primary = model.frp.error.clone().expect("primary apply error");
+    assert!(primary.contains(&running_busy_port.to_string()), "{primary}");
+    assert!(
+        primary.contains("listen_port") || primary.contains("已被占用"),
+        "scope error to the listening port: {primary}"
+    );
+    assert!(!primary.contains("frp_apply_failed"), "{primary}");
+    assert_eq!(model.frp.error_for("listen_port").map(str::to_string), Some(primary.clone()));
+    assert_eq!(model.frp.form.listen_port, running_busy_port.to_string());
+    assert_eq!(
+        model.frp.applied.as_ref().map(|c| c.listen_port),
+        Some(frp_listen_port_u32),
+        "failed running apply must keep the previous applied config"
+    );
+    let errors_after = model
+        .notifications
+        .items
+        .iter()
+        .filter(|n| n.level == NotificationLevel::Error)
+        .count();
+    assert_eq!(errors_after, errors_before + 1, "one error notification for failed apply");
+    let latest = model.notifications.items.first().expect("latest notification");
+    assert_eq!(latest.level, NotificationLevel::Error);
+    assert!(latest.body.contains(&running_busy_port.to_string()), "{}", latest.body);
+    assert!(!latest.body.contains("frp_apply_failed"), "{}", latest.body);
+
+    // Sidecar emits frp.updated after failure; the background frp.get
+    // applies status/last_error without replacing the user's field error.
+    let _ = drain_events(&ts, &mut model, &sidecar);
+    assert_eq!(model.frp.status_label(), "启动失败");
+    assert!(!model.frp.state_last_error.trim().is_empty());
+    assert!(
+        model.frp.state_last_error.contains(&running_busy_port.to_string()),
+        "state last_error: {}",
+        model.frp.state_last_error
+    );
+    assert_eq!(model.frp.error.as_deref(), Some(primary.as_str()));
+    assert_eq!(model.frp.error_field.as_deref(), Some("listen_port"));
+    let folded = model.frp.display_error().expect("merged error");
+    assert_eq!(folded, primary);
+    assert!(
+        !folded.contains("最近错误"),
+        "duplicate state error must be folded into one banner: {folded}"
+    );
+    assert_eq!(
+        model
+            .notifications
+            .items
+            .iter()
+            .filter(|n| n.level == NotificationLevel::Error)
+            .count(),
+        errors_before + 1,
+        "background refresh must not add a duplicate error notification"
+    );
+    assert_eq!(
+        model.frp.applied.as_ref().map(|c| c.listen_port),
+        Some(frp_listen_port_u32),
+        "failed apply state must retain previous applied config"
+    );
+    assert_eq!(model.frp.draft.listen_port, running_busy_port_u32);
+    assert_eq!(model.frp.form.listen_port, running_busy_port.to_string());
+
+    let restore_spec = AppModel::frp_restore_and_start_request();
+    let restored = run_spec(&sidecar, &mut model, restore_spec)
+        .expect("frp.restore_and_start after running apply failure");
+    assert_eq!(restored["state"]["running"], true, "{restored}");
+    assert_eq!(model.frp.status_label(), "运行中");
+    assert_eq!(
+        model.frp.applied.as_ref().map(|c| c.listen_port),
+        Some(frp_listen_port_u32)
+    );
+    assert_eq!(model.frp.draft.listen_port, frp_listen_port_u32);
+    assert_eq!(model.frp.form.listen_port, frp_listen_port.to_string());
+    assert!(!model.frp.form_dirty);
+    assert!(model.frp.error.is_none());
+    assert_eq!(model.frp.error_field, None);
+    assert!(model.frp.state_last_error.is_empty(), "{}", model.frp.state_last_error);
+    assert_eq!(model.frp.display_error(), None);
+    drop(running_busy);
+
     let stop_spec = AppModel::frp_stop_request();
     let stopped = run_spec(&sidecar, &mut model, stop_spec).expect("frp.stop");
     assert_eq!(stopped["state"]["running"], false);
     assert!(!model.frp.running);
     assert_eq!(model.frp.status_label(), "已停止");
-    eprintln!("PASS workspace.tunnel: frp.get/save_draft/token once/field error/apply+start/stop");
+    eprintln!("PASS workspace.tunnel: frp.get/save_draft/token once/field error/apply+start/running apply field+restore+dedupe/stop");
 
     // ---- workspace 5: 活动历史与会话 (MCP session + approvals + audit) -----
     model.workspace = Workspace::History;

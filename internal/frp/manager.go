@@ -457,14 +457,17 @@ func (m *Manager) applyLocked(in DraftInput, start bool) (StateView, *Error) {
 		m.draft = next
 		if ferr := m.startWithLocked(next); ferr != nil {
 			// Keep the new draft for editing and the previous applied config as
-			// the last usable configuration for recovery.
+			// the last usable configuration for recovery. Preserve the field
+			// that startWithLocked identified (e.g. listen_port when the new
+			// access listen port is occupied) so the desktop can place the
+			// reason inline under the offending control.
 			m.applied = &old
 			m.status = StatusFailed
 			_ = m.persistLocked()
 			m.addEventLocked("apply_failed", "应用新配置失败："+m.lastError)
 			m.recordLocked("frp.apply_failed", m.eventParamsLocked("apply_failed"))
 			m.emitLocked("apply_failed")
-			return m.stateLocked(), &Error{Code: "frp_apply_failed", Message: "应用配置并重启 frps 失败：" + m.lastError + "；已保留草稿，可恢复上次可用配置并启动"}
+			return m.stateLocked(), &Error{Code: "frp_apply_failed", Field: ferr.Field, Message: "应用配置并重启 frps 失败：" + m.lastError + "；已保留草稿，可恢复上次可用配置并启动"}
 		}
 		m.applied = &next
 		m.draft = next
@@ -496,7 +499,7 @@ func (m *Manager) applyLocked(in DraftInput, start bool) (StateView, *Error) {
 			m.addEventLocked("start_failed", "启动 frps 失败："+m.lastError)
 			m.recordLocked("frp.start_failed", m.eventParamsLocked("start_failed"))
 			m.emitLocked("apply_failed")
-			return m.stateLocked(), &Error{Code: "frp_start_failed", Message: "配置已应用，但启动 frps 失败：" + m.lastError}
+			return m.stateLocked(), &Error{Code: "frp_start_failed", Field: ferr.Field, Message: "配置已应用，但启动 frps 失败：" + m.lastError}
 		}
 		m.addEventLocked("started", fmt.Sprintf("frps 已启动，接入监听 %s", net.JoinHostPort(next.ListenHost, strconv.Itoa(next.ListenPort))))
 		m.recordLocked("frp.started", m.eventParamsLocked("start"))
@@ -520,7 +523,7 @@ func (m *Manager) setAppliedLocked(next Config, start bool) *Error {
 			m.addEventLocked("start_failed", "启动 frps 失败："+m.lastError)
 			m.recordLocked("frp.start_failed", m.eventParamsLocked("start_failed"))
 			m.emitLocked("apply_failed")
-			return &Error{Code: "frp_start_failed", Message: "配置已应用，但启动 frps 失败：" + m.lastError}
+			return &Error{Code: "frp_start_failed", Field: ferr.Field, Message: "配置已应用，但启动 frps 失败：" + m.lastError}
 		}
 		m.addEventLocked("started", fmt.Sprintf("frps 已启动，接入监听 %s", net.JoinHostPort(next.ListenHost, strconv.Itoa(next.ListenPort))))
 		m.recordLocked("frp.started", m.eventParamsLocked("start"))
@@ -552,7 +555,7 @@ func (m *Manager) RestoreAndStart() (StateView, *Error) {
 		_ = m.persistLocked()
 		m.recordLocked("frp.start_failed", m.eventParamsLocked("restore_and_start"))
 		m.emitLocked("restore_failed")
-		return m.stateLocked(), &Error{Code: "frp_start_failed", Message: "恢复上次可用配置并启动失败：" + m.lastError}
+		return m.stateLocked(), &Error{Code: "frp_start_failed", Field: ferr.Field, Message: "恢复上次可用配置并启动失败：" + m.lastError}
 	}
 	if perr := m.persistLocked(); perr != nil {
 		return m.stateLocked(), perr
@@ -574,6 +577,11 @@ func (m *Manager) Close() {
 
 // startWithLocked starts frps with cfg; caller must validate and hold m.mu.
 func (m *Manager) startWithLocked(cfg Config) *Error {
+	if cerr := checkPortsAvailable(cfg); cerr != nil {
+		// No frps instance is running at this point (callers stop first), so
+		// a bind conflict here identifies the exact occupied port field.
+		return m.failStartLockedWithField(cerr.Field, "frps 启动失败："+cerr.Message)
+	}
 	m.status = StatusStarting
 	logDir := filepath.Join(m.dataDir, "logs")
 	if err := os.MkdirAll(logDir, 0o700); err != nil {
@@ -645,6 +653,10 @@ func (m *Manager) startWithLocked(cfg Config) *Error {
 }
 
 func (m *Manager) failStartLocked(message string) *Error {
+	return m.failStartLockedWithField("", message)
+}
+
+func (m *Manager) failStartLockedWithField(field, message string) *Error {
 	m.status = StatusFailed
 	m.lastError = message
 	if m.svc != nil {
@@ -660,7 +672,7 @@ func (m *Manager) failStartLocked(message string) *Error {
 	m.version = ""
 	m.addEventLocked("start_failed", message)
 	m.emitLocked("start_failed")
-	return &Error{Code: "frp_start_failed", Message: message}
+	return &Error{Code: "frp_start_failed", Field: field, Message: message}
 }
 
 func (m *Manager) stopLocked(emit bool) {
