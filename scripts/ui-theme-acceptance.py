@@ -28,6 +28,7 @@ only checks theme switching (it does not create sessions/keys).
 """
 import argparse
 import base64
+import hashlib
 import json
 import os
 import queue
@@ -2064,6 +2065,589 @@ class Runner:
                        st.get("theme"))
         finally:
             d3.quit()
+
+    def run_ime_text_input(self, fixture):
+        """IME composition, caret movement/click positioning and selection editing."""
+        d, _ = self.start_fixture(fixture, "settings", "ime-input")
+        try:
+            def ti():
+                return (d.state().get("theme") or {}).get("text_input") or {}
+
+            def ime(op):
+                return d.cmd("ime " + op).get("text_input") or {}
+
+            s = ti()
+            self.check("ime.settings_initial", s.get("field") == "settings-port"
+                       and s.get("value") == "38999" and s.get("cursor_offset") == 5, s)
+            d.cmd("key left")
+            d.cmd("key left")
+            s = ti()
+            self.check("ime.settings_arrow_moves_caret", s.get("value") == "38999"
+                       and s.get("selected_range") == [3, 3], s)
+            s = ime("mark zhong")
+            self.check("ime.settings_mark_in_middle", s.get("value") == "389zhong99"
+                       and s.get("marked_utf16") == [3, 8], s)
+            s = ime("commit 中")
+            self.check("ime.settings_commit_in_middle", s.get("value") == "389中99"
+                       and s.get("marked_range") is None and s.get("selected_utf16") == [4, 4], s)
+            g = s.get("geometry") or {}
+            self.check("ime.settings_geometry_matches", g.get("line_matches") is True, g)
+            d.cmd("key cmd-a")
+            d.cmd("type XY")
+            s = ti()
+            self.check("ime.settings_type_replaces_selection_once",
+                       s.get("value") == "XY" and s.get("selected_range") == [2, 2], s)
+            g = s.get("geometry") or {}
+            d.cmd("click %.1f %.1f" % (g.get("left", 0) + 1.0,
+                                        (g.get("top", 0) + g.get("bottom", 0)) / 2.0))
+            s = ti()
+            self.check("ime.settings_click_sets_caret", s.get("cursor_offset") == 0, s)
+            d.cmd("type a")
+            s = ti()
+            self.check("ime.settings_type_after_click_no_duplicate", s.get("value") == "aXY", s)
+            d.cmd("key left")
+            d.cmd("key shift-right")
+            s = ti()
+            self.check("ime.settings_shift_right_selects",
+                       s.get("selected_range") == [0, 1] and s.get("reversed") is False, s)
+            s = ime("mark ni")
+            self.check("ime.settings_mark_replaces_selection",
+                       s.get("value") == "niXY" and s.get("marked_utf16") == [0, 2], s)
+            s = ime("commit 你")
+            self.check("ime.settings_commit_replaces_selection",
+                       s.get("value") == "你XY" and s.get("marked_range") is None, s)
+        finally:
+            d.quit()
+
+        d, _ = self.start_fixture(fixture, "history", "ime-history")
+        try:
+            def ti():
+                return (d.state().get("theme") or {}).get("text_input") or {}
+
+            def ime(op):
+                return d.cmd("ime " + op).get("text_input") or {}
+
+            d.cmd("focus audit-key-id")
+            s = ime("mark ceshi")
+            self.check("ime.history_mark_empty_field",
+                       s.get("field") == "audit-key-id" and s.get("value") == "ceshi"
+                       and s.get("marked_utf16") == [0, 5], s)
+            s = ime("commit 测试")
+            self.check("ime.history_commit_empty_field",
+                       s.get("value") == "测试" and s.get("marked_range") is None, s)
+            d.cmd("focus audit-tool")
+            for _ in range(4):
+                d.cmd("key left")
+            s = ti()
+            self.check("ime.history_arrow_moves_caret", s.get("cursor_offset") == 4, s)
+            s = ime("mark shu")
+            self.check("ime.history_mark_in_middle",
+                       s.get("value") == "navishugate" and s.get("marked_utf16") == [4, 7], s)
+            s = ime("commit 树")
+            self.check("ime.history_commit_in_middle", s.get("value") == "navi树gate", s)
+        finally:
+            d.quit()
+
+        d, _ = self.start_fixture(fixture, "keys", "ime-keys")
+        try:
+            def ti():
+                return (d.state().get("theme") or {}).get("text_input") or {}
+
+            def ime(op):
+                return d.cmd("ime " + op).get("text_input") or {}
+
+            d.cmd("focus key-name")
+            for _ in range(6):
+                d.cmd("key left")
+            s = ti()
+            self.check("ime.keys_arrow_moves_caret",
+                       s.get("field") == "key-name" and s.get("cursor_offset") == 7, s)
+            s = ime("mark ce")
+            self.check("ime.keys_mark_in_middle",
+                       s.get("value") == "stagingce-agent" and s.get("marked_utf16") == [7, 9], s)
+            s = ime("commit 测")
+            self.check("ime.keys_commit_in_middle",
+                       s.get("value") == "staging测-agent" and s.get("marked_range") is None, s)
+            d.cmd("focus key-profile")
+            s = ime("mark ying")
+            self.check("ime.keys_profile_mark_during_dropdown",
+                       s.get("value") == "工作ying" and s.get("marked_utf16") == [2, 6], s)
+            s = ime("commit 英")
+            self.check("ime.keys_profile_commit", s.get("value") == "工作英", s)
+            d.cmd("key escape")
+            s = ti()
+            self.check("ime.keys_profile_escape_keeps_text", s.get("value") == "工作英", s)
+        finally:
+            d.quit()
+
+        d, _ = self.start_fixture(fixture, "overview", "ime-frp")
+        try:
+            d.nav("tunnel")
+            d.cmd("frp-tab config")
+            d.cmd("focus frp-listen-host")
+            d.cmd("key left")
+            d.cmd("key left")
+            s = d.cmd("ime mark dian").get("text_input") or {}
+            self.check("ime.frp_config_mark_in_middle",
+                       s.get("field") == "frp-listen-host"
+                       and s.get("value") == "127.0.0dian.1", s)
+            s = d.cmd("ime commit 点").get("text_input") or {}
+            self.check("ime.frp_config_commit_in_middle",
+                       s.get("value") == "127.0.0点.1", s)
+        finally:
+            d.quit()
+
+    @staticmethod
+    def _bounds_inside_field(geometry, bounds):
+        return bool(
+            bounds
+            and geometry
+            and bounds.get("left", -1e9) >= geometry.get("left", 0) - 0.5
+            and bounds.get("right", 1e9) <= geometry.get("right", 0) + 0.5
+            and bounds.get("top", -1e9) >= geometry.get("top", 0) - 0.5
+            and bounds.get("bottom", 1e9) <= geometry.get("bottom", 0) + 0.5
+        )
+
+    def run_ime_long_text_regressions(self, fixture):
+        """Regression probes for long single-line inputs: click-to-caret
+        positioning after scrolling, caret visibility, and the candidate-window
+        rectangle (EntityInputHandler::bounds_for_range via `ime bounds`)."""
+        long_keys = (", ".join(
+            "long-hostname-%02d.acceptance-regression.example.com" % i
+            for i in range(1, 7)
+        ) + ", 中文测试.example.com")
+        d, _ = self.start_fixture(fixture, "keys", "ime-regress-keys-long")
+        try:
+            def ti():
+                return (d.state().get("theme") or {}).get("text_input") or {}
+
+            d.cmd("focus key-domains")
+            d.cmd("key cmd-a")
+            s = d.cmd("ime commit " + long_keys).get("text_input") or {}
+            g = s.get("geometry") or {}
+            self.check("ime_regress.keys_long_text_single_line",
+                       s.get("field") == "key-domains" and s.get("value") == long_keys
+                       and g.get("line_matches") is True and g.get("height", 999) < 30.0,
+                       {"height": g.get("height"), "line_width": g.get("line_width"),
+                        "viewport_width": g.get("viewport_width"),
+                        "scroll_x": g.get("scroll_x")})
+            self.check("ime_regress.keys_long_text_end_caret_and_candidate_inside",
+                       g.get("line_width", 0) > g.get("viewport_width", 0)
+                       and g.get("scroll_x", 0) > 0
+                       and g.get("left", 0) <= g.get("cursor_x", -1) <= g.get("right", 0) - 2.0 + 0.5
+                       and self._bounds_inside_field(g, g.get("caret_bounds")),
+                       {"geometry": g, "caret_bounds": g.get("caret_bounds")})
+            end_utf16 = (s.get("selected_utf16") or [0, 0])[0]
+            b_end = d.cmd("ime bounds %d %d" % (end_utf16, end_utf16)).get("bounds") or {}
+            self.check("ime_regress.keys_long_text_end_bounds_clamped",
+                       self._bounds_inside_field(g, b_end)
+                       and abs(b_end.get("left", -999) - g.get("cursor_x", 0)) <= 1.0,
+                       {"bounds": b_end, "cursor_x": g.get("cursor_x"),
+                        "left": g.get("left"), "right": g.get("right")})
+
+            d.cmd("key home")
+            s = ti()
+            g = s.get("geometry") or {}
+            self.check("ime_regress.keys_long_text_home_back_to_start",
+                       s.get("cursor_offset") == 0 and abs(g.get("scroll_x", -1)) < 0.01
+                       and abs(g.get("cursor_x", -999) - g.get("left", 0)) < 0.5,
+                       {"cursor_offset": s.get("cursor_offset"), "scroll_x": g.get("scroll_x"),
+                        "cursor_x": g.get("cursor_x"), "left": g.get("left")})
+            s = d.cmd("ime select 94 94").get("text_input") or {}
+            g = s.get("geometry") or {}
+            b_mid = d.cmd("ime bounds 94 95").get("bounds") or {}
+            self.check("ime_regress.keys_long_text_caret_and_candidate_bounds",
+                       s.get("selected_range") == [94, 94]
+                       and b_mid.get("width", 0) > 0
+                       and self._bounds_inside_field(g, b_mid)
+                       and abs(b_mid.get("left", -999) - g.get("cursor_x", 0)) <= 1.0,
+                       {"selected_range": s.get("selected_range"), "bounds": b_mid,
+                        "cursor_x": g.get("cursor_x"), "geometry": g})
+            # Click in the lower half of the field at the caret x: a wrapped
+            # two-line layout used to map this to byte 8 instead of byte 94.
+            d.cmd("click %.2f %.2f" % (g.get("cursor_x", 0) + 0.2,
+                                       g.get("bottom", 0) - 3.0))
+            s = ti()
+            self.check("ime_regress.keys_long_text_click_maps_visible_index",
+                       s.get("selected_range") == [94, 94] and s.get("cursor_offset") == 94,
+                       {"selected_range": s.get("selected_range"),
+                        "cursor_offset": s.get("cursor_offset"),
+                        "click_x": g.get("cursor_x", 0) + 0.2,
+                        "click_y": g.get("bottom", 0) - 3.0})
+
+            d.cmd("key end")
+            s = ti()
+            g = s.get("geometry") or {}
+            end_offset = s.get("cursor_offset")
+            d.cmd("click %.2f %.2f" % (g.get("cursor_x", 0) + 0.2,
+                                       g.get("top", 0) + 4.0))
+            s_click = ti()
+            self.check("ime_regress.keys_long_text_click_after_scroll_maps_end",
+                       s_click.get("cursor_offset") == end_offset
+                       and s_click.get("selected_range") == s.get("selected_range"),
+                       {"end_offset": end_offset, "cursor_offset": s_click.get("cursor_offset"),
+                        "selected_range": s_click.get("selected_range")})
+        finally:
+            d.quit()
+
+        long_filter = ("navigate-document-entire-website-super-long-filter-value-"
+                       "中文测试-1234567890-abcdefghij")
+        d, _ = self.start_fixture(fixture, "history", "ime-regress-history-long")
+        try:
+            def ti():
+                return (d.state().get("theme") or {}).get("text_input") or {}
+
+            d.cmd("focus audit-tool")
+            d.cmd("key cmd-a")
+            s = d.cmd("ime commit " + long_filter).get("text_input") or {}
+            g = s.get("geometry") or {}
+            self.check("ime_regress.history_long_filter_single_line_and_scrolled",
+                       s.get("field") == "audit-tool" and s.get("value") == long_filter
+                       and g.get("line_matches") is True and g.get("height", 999) < 30.0
+                       and g.get("line_width", 0) > g.get("viewport_width", 0)
+                       and g.get("scroll_x", 0) > 0
+                       and g.get("left", 0) <= g.get("cursor_x", -1) <= g.get("right", 0) - 2.0 + 0.5
+                       and self._bounds_inside_field(g, g.get("caret_bounds")),
+                       {"height": g.get("height"), "scroll_x": g.get("scroll_x"),
+                        "cursor_x": g.get("cursor_x"), "left": g.get("left"),
+                        "right": g.get("right"), "viewport_width": g.get("viewport_width")})
+            end_utf16 = (s.get("selected_utf16") or [0, 0])[0]
+            b_end = d.cmd("ime bounds %d %d" % (end_utf16, end_utf16)).get("bounds") or {}
+            b_last = d.cmd("ime bounds %d %d" % (end_utf16 - 1, end_utf16)).get("bounds") or {}
+            self.check("ime_regress.history_long_filter_candidate_bounds_inside",
+                       self._bounds_inside_field(g, b_end)
+                       and self._bounds_inside_field(g, b_last)
+                       and b_last.get("width", 0) > 0
+                       and abs(b_end.get("left", -999) - g.get("cursor_x", 0)) <= 1.0
+                       and abs(b_last.get("right", -999) - g.get("cursor_x", 0)) <= 1.0,
+                       {"end_bounds": b_end, "last_bounds": b_last,
+                        "cursor_x": g.get("cursor_x"), "left": g.get("left"),
+                        "right": g.get("right")})
+
+            shots_dir = self.out / "screenshots" / "ime"
+            shots_dir.mkdir(parents=True, exist_ok=True)
+            shot_end = shots_dir / "history-long-filter-end.png"
+            shot_left3 = shots_dir / "history-long-filter-left3.png"
+            d.shot(str(shot_end))
+            md5_end = hashlib.md5(shot_end.read_bytes()).hexdigest()
+            old_offset = s.get("cursor_offset")
+            old_cursor_x = g.get("cursor_x", 0)
+            old_scroll_x = g.get("scroll_x", 0)
+            for _ in range(3):
+                d.cmd("key left")
+            s = ti()
+            g = s.get("geometry") or {}
+            caret_utf16 = s.get("selected_utf16") or [0, 0]
+            b_left = d.cmd("ime bounds %d %d" % (caret_utf16[0], caret_utf16[1])).get("bounds") or {}
+            self.check("ime_regress.history_long_filter_left_moves_caret_visibly",
+                       s.get("cursor_offset") == old_offset - 3
+                       and g.get("cursor_x", 1e9) < old_cursor_x - 5.0
+                       and abs(g.get("scroll_x", -1) - old_scroll_x) < 0.01
+                       and g.get("left", 0) <= g.get("cursor_x", -1) <= g.get("right", 0) - 2.0 + 0.5
+                       and self._bounds_inside_field(g, b_left)
+                       and abs(b_left.get("left", -999) - g.get("cursor_x", 0)) <= 1.0,
+                       {"cursor_offset": s.get("cursor_offset"),
+                        "old_offset": old_offset,
+                        "cursor_x": g.get("cursor_x"), "old_cursor_x": old_cursor_x,
+                        "scroll_x": g.get("scroll_x"), "bounds": b_left})
+            d.shot(str(shot_left3))
+            md5_left3 = hashlib.md5(shot_left3.read_bytes()).hexdigest()
+            self.check("ime_regress.history_long_filter_left_repaints",
+                       md5_end != md5_left3,
+                       {"end_md5": md5_end, "left3_md5": md5_left3})
+            self.artifacts.setdefault("ime_regression_screenshots", []).extend(
+                [shot_end.name, shot_left3.name])
+        finally:
+            d.quit()
+
+    def run_ime_blur_refocus_regressions(self, fixture):
+        """Blur policy probe: clicking a History request row cancels active
+        composition (restoring pre-composition text/selection), clears the
+        active field/UI, and refocusing resumes editing with no stale mark."""
+        d, _ = self.start_fixture(fixture, "history", "ime-regress-blur")
+        try:
+            def ti():
+                return (d.state().get("theme") or {}).get("text_input") or {}
+
+            d.cmd("focus audit-tool")
+            s = d.cmd("ime mark shu").get("text_input") or {}
+            self.check("ime_regress.history_blur_mark_before_click",
+                       s.get("field") == "audit-tool" and s.get("value") == "navigateshu"
+                       and s.get("marked_utf16") == [8, 11], s)
+
+            _, row_bounds = self.click_control(
+                d, "audit-row-card-req_resume_01", 1280, 800,
+                "ime_regress.history_blur_click_row")
+            st = d.state()
+            th = st.get("theme") or {}
+            audit = st.get("audit") or {}
+            filter_form = audit.get("filter_form") or {}
+            self.check("ime_regress.history_row_blur_cancels_and_clears_field",
+                       th.get("text_input") is None
+                       and th.get("focused_field") is None
+                       and filter_form.get("tool") == "navigate"
+                       and audit.get("selected_id") == "req_resume_01",
+                       {"row_bounds": row_bounds, "text_input": th.get("text_input"),
+                        "focused_field": th.get("focused_field"),
+                        "model_tool": filter_form.get("tool"),
+                        "selected_id": audit.get("selected_id")})
+
+            _, field_bounds = self.click_control(
+                d, "audit-tool-field", 1280, 800,
+                "ime_regress.history_blur_refocus_field")
+            s = ti()
+            self.check("ime_regress.history_refocus_has_no_stale_mark",
+                       s.get("field") == "audit-tool" and s.get("value") == "navigate"
+                       and s.get("marked_range") is None and s.get("marked_utf16") is None,
+                       {"field_bounds": field_bounds, "text_input": s})
+            d.cmd("key end")
+            s = d.cmd("ime mark ce").get("text_input") or {}
+            self.check("ime_regress.history_refocus_ime_mark_works",
+                       s.get("value") == "navigatece"
+                       and s.get("marked_utf16") == [8, 10], s)
+            s = d.cmd("ime commit 测").get("text_input") or {}
+            self.check("ime_regress.history_refocus_ime_commit_works",
+                       s.get("value") == "navigate测" and s.get("marked_range") is None, s)
+        finally:
+            d.quit()
+
+    def run_ime_composition_cancel_regressions(self, fixture):
+        """BUG-04 probes: unconfirmed pre-edit is cancelled (restoring the
+        pre-composition text and selection), explicitly committed candidates
+        survive, and save/create/query requests never carry raw composing text
+        in either blur-then-action or direct-action ordering."""
+
+        def latest_request(state, kind):
+            requests = (state.get("model_meta") or {}).get("requests") or []
+            return next((r for r in reversed(requests) if r.get("kind") == kind), None)
+
+        # History: selection replacement restore, blur-then-query, and direct
+        # click query after an explicitly committed candidate.
+        d, _ = self.start_fixture(fixture, "history", "ime-cancel-history")
+        try:
+            def ti():
+                return (d.state().get("theme") or {}).get("text_input") or {}
+
+            d.cmd("focus audit-tool")
+            s = d.cmd("ime select 4 8").get("text_input") or {}
+            self.check("ime_cancel.selection_selected_gate",
+                       s.get("selected_range") == [4, 8], s)
+            s = d.cmd("ime mark shu").get("text_input") or {}
+            self.check("ime_cancel.selection_mark_replaces_selection",
+                       s.get("value") == "navishu"
+                       and s.get("marked_range") == [4, 7]
+                       and s.get("marked_utf16") == [4, 7], s)
+            s = d.cmd("ime unmark").get("text_input") or {}
+            self.check("ime_cancel.unmark_restores_text_and_selection",
+                       s.get("value") == "navigate"
+                       and s.get("selected_range") == [4, 8]
+                       and s.get("marked_range") is None
+                       and s.get("marked_utf16") is None, s)
+            st = d.state()
+            self.check("ime_cancel.unmark_restores_model_tool",
+                       (st.get("audit") or {}).get("filter_form", {}).get("tool") == "navigate",
+                       {"model_tool": (st.get("audit") or {}).get("filter_form")})
+
+            d.cmd("ime select 4 8")
+            s = d.cmd("ime mark shu").get("text_input") or {}
+            self.check("ime_cancel.selection_mark_before_blur",
+                       s.get("value") == "navishu", s)
+            _, row_bounds = self.click_control(
+                d, "audit-row-card-req_resume_01", 1280, 800,
+                "ime_cancel.history_blur_row")
+            st = d.state()
+            th = st.get("theme") or {}
+            audit = st.get("audit") or {}
+            self.check("ime_cancel.history_blur_restores_selection_replaced_text",
+                       th.get("text_input") is None and th.get("focused_field") is None
+                       and (audit.get("filter_form") or {}).get("tool") == "navigate"
+                       and audit.get("selected_id") == "req_resume_01",
+                       {"row_bounds": row_bounds, "model_tool": audit.get("filter_form"),
+                        "selected_id": audit.get("selected_id")})
+            seq = st["model_meta"]["next_request_seq"]
+            self.click_control(d, "audit-query", 1280, 800,
+                               "ime_cancel.history_blur_then_query")
+            st = d.state()
+            reqs = self.requests_after(st, seq)
+            query = next((r for r in reqs if r.get("kind") == "AuditQuery"), None)
+            stats = next((r for r in reqs if r.get("kind") == "AuditStats"), None)
+            query_params = (query or {}).get("params") or {}
+            stats_params = (stats or {}).get("params") or {}
+            self.check("ime_cancel.history_blur_then_query_only_confirmed_text",
+                       bool(query) and bool(stats)
+                       and query_params.get("tool") == "navigate"
+                       and stats_params.get("tool") == "navigate"
+                       and "shu" not in json.dumps(query_params, ensure_ascii=False),
+                       {"requests": reqs,
+                        "model_tool": (st.get("audit") or {}).get("filter_form")})
+
+            d.cmd("focus audit-tool")
+            d.cmd("key end")
+            s = d.cmd("ime commit 书").get("text_input") or {}
+            self.check("ime_cancel.history_commit_candidate_before_direct",
+                       s.get("value") == "navigate书" and s.get("marked_range") is None, s)
+            s = d.cmd("ime mark shu").get("text_input") or {}
+            self.check("ime_cancel.history_direct_mark_before_query",
+                       s.get("value") == "navigate书shu"
+                       and s.get("marked_utf16") == [9, 12], s)
+            st = d.state()
+            seq = st["model_meta"]["next_request_seq"]
+            self.click_control(d, "audit-query", 1280, 800,
+                               "ime_cancel.history_direct_query")
+            st = d.state()
+            reqs = self.requests_after(st, seq)
+            query = next((r for r in reqs if r.get("kind") == "AuditQuery"), None)
+            stats = next((r for r in reqs if r.get("kind") == "AuditStats"), None)
+            query_params = (query or {}).get("params") or {}
+            stats_params = (stats or {}).get("params") or {}
+            self.check("ime_cancel.history_direct_query_only_confirmed_text",
+                       bool(query) and bool(stats)
+                       and query_params.get("tool") == "navigate书"
+                       and stats_params.get("tool") == "navigate书"
+                       and "shu" not in json.dumps(query_params, ensure_ascii=False)
+                       and (st.get("audit") or {}).get("filter_form", {}).get("tool") == "navigate书",
+                       {"requests": reqs,
+                        "model_tool": (st.get("audit") or {}).get("filter_form")})
+            s = ti()
+            self.check("ime_cancel.history_direct_query_clears_mark",
+                       (s == {} or (s.get("value") == "navigate书"
+                                    and s.get("marked_range") is None)), s)
+        finally:
+            d.quit()
+
+        # Settings: blur-then-save keeps a committed candidate; direct save
+        # restores the empty pre-composition text.
+        d, _ = self.start_fixture(fixture, "settings", "ime-cancel-settings-blur")
+        try:
+            d.cmd("focus settings-allowed-hosts")
+            s = d.cmd("ime commit 书").get("text_input") or {}
+            self.check("ime_cancel.settings_commit_candidate_before_blur",
+                       s.get("value") == "书", s)
+            s = d.cmd("ime mark shu").get("text_input") or {}
+            self.check("ime_cancel.settings_mark_before_blur",
+                       s.get("field") == "settings-allowed-hosts"
+                       and s.get("value") == "书shu"
+                       and s.get("marked_utf16") == [1, 4], s)
+            d.cmd("focus settings-allowed-origins")
+            st = d.state()
+            th = st.get("theme") or {}
+            form = (st.get("settings") or {}).get("form") or {}
+            self.check("ime_cancel.settings_blur_restores_committed_candidate",
+                       form.get("allowed_hosts") == "书"
+                       and (th.get("text_input") or {}).get("field") == "settings-allowed-origins",
+                       {"allowed_hosts": form.get("allowed_hosts"),
+                        "text_input": th.get("text_input")})
+            seq = st["model_meta"]["next_request_seq"]
+            self.click_header_control(d, "settings-save", 1280, 800,
+                                      "ime_cancel.settings_blur_then_save")
+            st = d.state()
+            update = latest_request(st, "SettingsUpdate")
+            reqs = self.requests_after(st, seq)
+            params = (update or {}).get("params") or {}
+            self.check("ime_cancel.settings_blur_then_save_only_confirmed_text",
+                       bool(reqs) and params.get("allowed_hosts") == ["书"]
+                       and "shu" not in json.dumps(params, ensure_ascii=False),
+                       {"requests": reqs, "allowed_hosts": params.get("allowed_hosts")})
+        finally:
+            d.quit()
+
+        d, _ = self.start_fixture(fixture, "settings", "ime-cancel-settings-direct")
+        try:
+            d.cmd("focus settings-allowed-hosts")
+            s = d.cmd("ime mark shu").get("text_input") or {}
+            self.check("ime_cancel.settings_direct_mark_before_save",
+                       s.get("field") == "settings-allowed-hosts"
+                       and s.get("value") == "shu"
+                       and s.get("marked_utf16") == [0, 3], s)
+            st = d.state()
+            seq = st["model_meta"]["next_request_seq"]
+            self.click_header_control(d, "settings-save", 1280, 800,
+                                      "ime_cancel.settings_direct_save")
+            st = d.state()
+            reqs = self.requests_after(st, seq)
+            update = latest_request(st, "SettingsUpdate")
+            params = (update or {}).get("params") or {}
+            form = (st.get("settings") or {}).get("form") or {}
+            self.check("ime_cancel.settings_direct_save_only_confirmed_text",
+                       bool(reqs) and params.get("allowed_hosts") == []
+                       and form.get("allowed_hosts") == ""
+                       and "shu" not in json.dumps(params, ensure_ascii=False),
+                       {"requests": reqs, "allowed_hosts": params.get("allowed_hosts"),
+                        "form_allowed_hosts": form.get("allowed_hosts")})
+            th = st.get("theme") or {}
+            s = th.get("text_input") or {}
+            self.check("ime_cancel.settings_direct_save_clears_mark",
+                       s == {} or (s.get("field") == "settings-allowed-hosts"
+                                   and s.get("value") == ""
+                                   and s.get("marked_range") is None), s)
+        finally:
+            d.quit()
+
+        # Keys: blur-then-create restores the original domain list; direct
+        # create keeps an explicitly committed extra domain.
+        d, _ = self.start_fixture(fixture, "keys", "ime-cancel-keys-blur")
+        try:
+            d.cmd("focus key-domains")
+            d.cmd("key end")
+            s = d.cmd("ime mark shu").get("text_input") or {}
+            self.check("ime_cancel.keys_mark_before_blur",
+                       s.get("field") == "key-domains"
+                       and s.get("value").endswith("*.internal.testshu")
+                       and s.get("marked_utf16") == [37, 40], s)
+            d.cmd("focus key-name")
+            st = d.state()
+            wizard = (st.get("keys") or {}).get("wizard") or {}
+            self.check("ime_cancel.keys_blur_restores_original_domains",
+                       wizard.get("allowed_domains") == "intranet.example.com, *.internal.test"
+                       and ((st.get("theme") or {}).get("text_input") or {}).get("field") == "key-name",
+                       {"allowed_domains": wizard.get("allowed_domains"),
+                        "text_input": (st.get("theme") or {}).get("text_input")})
+            seq = st["model_meta"]["next_request_seq"]
+            self.click_control(d, "keys-create-submit", 1280, 800,
+                               "ime_cancel.keys_blur_then_create")
+            st = d.state()
+            reqs = self.requests_after(st, seq)
+            create = next((r for r in reqs if r.get("kind") == "KeyCreate"), None)
+            params = (create or {}).get("params") or {}
+            self.check("ime_cancel.keys_blur_then_create_only_confirmed_text",
+                       bool(create)
+                       and params.get("allowed_domains") == ["intranet.example.com", "*.internal.test"]
+                       and "shu" not in json.dumps(params, ensure_ascii=False),
+                       {"requests": reqs, "allowed_domains": params.get("allowed_domains")})
+        finally:
+            d.quit()
+
+        d, _ = self.start_fixture(fixture, "keys", "ime-cancel-keys-direct")
+        try:
+            d.cmd("focus key-domains")
+            d.cmd("key end")
+            s = d.cmd("ime commit 额外.example").get("text_input") or {}
+            self.check("ime_cancel.keys_commit_candidate_before_direct",
+                       s.get("value") == "intranet.example.com, *.internal.test额外.example", s)
+            s = d.cmd("ime mark shu").get("text_input") or {}
+            self.check("ime_cancel.keys_direct_mark_before_create",
+                       s.get("value") == "intranet.example.com, *.internal.test额外.exampleshu"
+                       and s.get("marked_range") is not None, s)
+            st = d.state()
+            seq = st["model_meta"]["next_request_seq"]
+            self.click_control(d, "keys-create-submit", 1280, 800,
+                               "ime_cancel.keys_direct_create")
+            st = d.state()
+            reqs = self.requests_after(st, seq)
+            create = next((r for r in reqs if r.get("kind") == "KeyCreate"), None)
+            params = (create or {}).get("params") or {}
+            wizard = (st.get("keys") or {}).get("wizard") or {}
+            self.check("ime_cancel.keys_direct_create_only_confirmed_text",
+                       bool(create)
+                       and params.get("allowed_domains")
+                       == ["intranet.example.com", "*.internal.test额外.example"]
+                       and wizard.get("allowed_domains")
+                       == "intranet.example.com, *.internal.test额外.example"
+                       and "shu" not in json.dumps(params, ensure_ascii=False),
+                       {"requests": reqs, "allowed_domains": params.get("allowed_domains"),
+                        "wizard_domains": wizard.get("allowed_domains")})
+        finally:
+            d.quit()
 
     def run_runtime_phase(self):
         if not self.args.egomcp or not self.args.ego_browser:
@@ -7004,6 +7588,10 @@ def main():
                 runner.run_remote_cancel_events(fixture)
             if not args.skip_persistence:
                 runner.run_persistence(fixture)
+            runner.run_ime_text_input(fixture)
+            runner.run_ime_long_text_regressions(fixture)
+            runner.run_ime_blur_refocus_regressions(fixture)
+            runner.run_ime_composition_cancel_regressions(fixture)
             if not args.skip_stress:
                 stress = Path(args.stress_fixture).resolve()
                 if stress.is_file():

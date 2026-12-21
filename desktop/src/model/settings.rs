@@ -548,6 +548,34 @@ impl SettingsForm {
         changed
     }
 
+    /// Replace a UTF-8 byte range in the custom listen-host draft (IME
+    /// composition/commit, selection replacement and clipboard edits).
+    /// Preset mode ignores edits; custom mode keeps `custom_listen_host` in
+    /// sync with `listen_host`, clears select-all, and stays in custom mode
+    /// even when the result equals a preset address.
+    pub fn replace_listen_host_range(
+        &mut self,
+        range: std::ops::Range<usize>,
+        replacement: &str,
+    ) -> bool {
+        if !self.is_custom_listen_host() {
+            return false;
+        }
+        let mut text = self.listen_host.clone();
+        let range = crate::text_edit::clamp_range(&text, range);
+        let changed = crate::text_edit::replace_in_string(&mut text, range.clone(), replacement);
+        let selection_changed = self.host_select_all;
+        if !changed && !selection_changed {
+            return false;
+        }
+        self.listen_host = text.clone();
+        self.custom_listen_host = Some(text.clone());
+        self.host_select_all = false;
+        self.host_cursor =
+            crate::text_edit::clamp_boundary(&text, range.start.saturating_add(replacement.len()));
+        true
+    }
+
     /// Edit the single-line custom listen-host draft. Preset mode ignores
     /// edits; custom mode applies one key, honoring select-all on the first
     /// edit and staying in custom mode even when the text equals a preset
@@ -1627,6 +1655,36 @@ mod tests {
             .expect("apply get");
         assert!(!state.listen_host_dropdown_open);
         assert_eq!(state.form.listen_host_mode, ListenHostSelection::Preset);
+    }
+
+    #[test]
+    fn replace_listen_host_range_syncs_draft_and_clears_select_all() {
+        let mut state = SettingsState::new();
+        assert!(state.choose_custom_listen_host());
+        assert!(state.form.host_select_all);
+        assert_eq!(state.form.listen_host, "127.0.0.1");
+        assert!(state
+            .form
+            .replace_listen_host_range(0..state.form.listen_host.len(), "192.168.1.8"));
+        assert_eq!(state.form.listen_host, "192.168.1.8");
+        assert_eq!(state.form.custom_listen_host.as_deref(), Some("192.168.1.8"));
+        assert_eq!(state.form.listen_host_mode, ListenHostSelection::Custom);
+        assert!(!state.form.host_select_all);
+        assert_eq!(state.form.host_cursor, 11);
+
+        // Range replacement in the middle (e.g. IME commit) updates both
+        // buffers and moves the painted byte cursor after the insertion.
+        assert!(state.form.replace_listen_host_range(3..3, "中"));
+        assert_eq!(state.form.listen_host, "192中.168.1.8");
+        assert_eq!(state.form.custom_listen_host.as_deref(), Some("192中.168.1.8"));
+        assert_eq!(state.form.host_cursor, 6);
+
+        // Replacing with a preset value still keeps custom mode.
+        assert!(state
+            .form
+            .replace_listen_host_range(0..state.form.listen_host.len(), "127.0.0.1"));
+        assert_eq!(state.form.listen_host_mode, ListenHostSelection::Custom);
+        assert_eq!(state.form.custom_listen_host.as_deref(), Some("127.0.0.1"));
     }
 
     #[test]

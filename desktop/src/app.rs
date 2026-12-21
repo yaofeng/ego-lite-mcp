@@ -23,12 +23,15 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[cfg(target_os = "macos")]
 use gpui::{MouseButton, MouseDownEvent};
+use std::ops::Range;
+
 use gpui::{
-    App, Bounds, ClipboardItem, Context, Entity, FocusHandle, Global, KeyDownEvent, Pixels, Point,
-    QuitMode, Render, ScrollHandle, ShapedLine, Subscription, TitlebarOptions, Window,
-    WindowAppearance, WindowBounds, WindowHandle, WindowId, WindowOptions, div, point, prelude::*,
-    px, rgb, size,
+    App, Bounds, ClipboardItem, Context, Entity, EntityInputHandler, FocusHandle, Global,
+    KeyDownEvent, Pixels, Point, QuitMode, Render, ScrollHandle, ShapedLine, Subscription,
+    TitlebarOptions, UTF16Selection, Window, WindowAppearance, WindowBounds, WindowHandle,
+    WindowId, WindowOptions, div, point, prelude::*, px, rgb, size,
 };
+use crate::text_edit::{self, FieldEdit};
 use gpui_platform::application;
 use serde_json::json;
 use tray_icon::TrayIcon;
@@ -182,11 +185,95 @@ impl SessionOverlay {
     }
 }
 
+/// Identifies any editable single-line input across the app: one of the 25
+/// named text fields or one cell of an FRP external-address row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum FieldRef {
+    Text(TextFieldId),
+    FrpAddress { index: usize, field: FrpAddressField },
+}
+
+impl FieldRef {
+    #[cfg_attr(not(feature = "acceptance"), allow(dead_code))]
+    pub(crate) fn key(self) -> String {
+        match self {
+            FieldRef::Text(id) => id.key().to_string(),
+            FieldRef::FrpAddress { index, field } => {
+                format!("frp-address-{}-{index}", field.key())
+            }
+        }
+    }
+}
+
+/// Width reserved for the painted caret so horizontal scrolling keeps the
+/// insertion point fully visible inside the input viewport.
+pub(crate) const TEXT_CARET_WIDTH: f32 = 2.0;
+
+/// Painted geometry of one text input, refreshed on every paint.
+#[derive(Clone)]
+pub(crate) struct FieldGeometry {
+    /// Shaped display text (placeholder when the value is empty).
+    pub(crate) line: ShapedLine,
+    /// Bounds of the visible text content area (inside the input padding).
+    pub(crate) bounds: Bounds<Pixels>,
+    /// Model value at the time `line` was shaped.
+    pub(crate) value: String,
+    /// Horizontal scroll offset applied to the single-line text in `bounds`.
+    pub(crate) scroll_x: Pixels,
+}
+
+impl FieldGeometry {
+    /// Clamp a byte range's horizontal extent into the visible viewport,
+    /// applying the current horizontal scroll offset.
+    pub(crate) fn bounds_for_byte_range(
+        &self,
+        range: Range<usize>,
+        element_bounds: Bounds<Pixels>,
+    ) -> Bounds<Pixels> {
+        let left = (element_bounds.left() + self.line.x_for_index(range.start) - self.scroll_x)
+            .clamp(element_bounds.left(), element_bounds.right());
+        let right = (element_bounds.left() + self.line.x_for_index(range.end) - self.scroll_x)
+            .clamp(element_bounds.left(), element_bounds.right());
+        let (start_x, end_x) = if left <= right {
+            (left, right)
+        } else {
+            (right, left)
+        };
+        Bounds::from_corners(
+            point(start_x, element_bounds.top()),
+            point(end_x, element_bounds.bottom()),
+        )
+    }
+
+    /// Map a window-space point inside the input to a UTF-8 byte offset.
+    pub(crate) fn byte_index_for_point(&self, value: &str, position: Point<Pixels>) -> Option<usize> {
+        if value.is_empty() {
+            return Some(0);
+        }
+        let x = position.x - self.bounds.left() + self.scroll_x;
+        let index = self.line.closest_index_for_x(x);
+        Some(text_edit::clamp_boundary(value, index))
+    }
+}
+
+#[cfg_attr(not(feature = "acceptance"), allow(dead_code))]
+fn bounds_json(bounds: Bounds<Pixels>) -> serde_json::Value {
+    json!({
+        "left": bounds.left().as_f32(),
+        "top": bounds.top().as_f32(),
+        "right": bounds.right().as_f32(),
+        "bottom": bounds.bottom().as_f32(),
+        "width": bounds.size.width.as_f32(),
+        "height": bounds.size.height.as_f32(),
+    })
+}
+
 pub(crate) struct AppView {
     pub(crate) model: SharedAppModel,
     pub(crate) slot: Arc<SidecarSlot>,
     pub(crate) focused_field: Option<TextFieldId>,
     pub(crate) frp_address_focused: Option<(usize, FrpAddressField)>,
+    last_window_active: bool,
     frp_address_focus_handles: HashMap<FrpAddressField, FocusHandle>,
     root_focus: FocusHandle,
     profile_dialog_return_focus: Option<TextFieldId>,
@@ -201,6 +288,11 @@ pub(crate) struct AppView {
     /// mouse-click caret placement and acceptance layout diagnostics).
     pub(crate) settings_host_input_metrics: Rc<RefCell<Option<SettingsHostInputMetrics>>>,
     field_focus: HashMap<TextFieldId, FocusHandle>,
+    /// Caret / selection / IME composition state for text inputs.
+    pub(crate) field_edits: HashMap<FieldRef, FieldEdit>,
+    /// Last shaped line and bounds of each text input, used for click-to-carets
+    /// and IME candidate-window positioning.
+    pub(crate) field_geometries: HashMap<FieldRef, FieldGeometry>,
     theme_state: ThemeState,
     appearance_sub: Option<Subscription>,
     appearance_window: Option<WindowId>,
@@ -285,6 +377,7 @@ impl AppView {
             slot,
             focused_field: None,
             frp_address_focused: None,
+            last_window_active: false,
             frp_address_focus_handles,
             root_focus: cx.focus_handle(),
             profile_dialog_return_focus: None,
@@ -295,6 +388,8 @@ impl AppView {
             settings_host_dropdown_bounds: Rc::new(RefCell::new(None)),
             settings_host_input_metrics: Rc::new(RefCell::new(None)),
             field_focus,
+            field_edits: HashMap::new(),
+            field_geometries: HashMap::new(),
             theme_state: ThemeState::new(prefs.theme, SystemAppearance::Light),
             appearance_sub: None,
             appearance_window: None,
@@ -896,17 +991,492 @@ impl AppView {
         )
     }
 
+    pub(crate) fn active_field_ref(&self) -> Option<FieldRef> {
+        if let Some((index, field)) = self.frp_address_focused {
+            Some(FieldRef::FrpAddress { index, field })
+        } else {
+            self.focused_field.map(FieldRef::Text)
+        }
+    }
+
+    pub(crate) fn field_ref_focus(&self, field: FieldRef) -> FocusHandle {
+        match field {
+            FieldRef::Text(id) => self.field_focus(id),
+            FieldRef::FrpAddress { field, .. } => self.frp_address_focus(field),
+        }
+    }
+
+    pub(crate) fn field_ref_value(&self, field: FieldRef) -> String {
+        match field {
+            FieldRef::Text(id) => self.model.borrow().field_text(id),
+            FieldRef::FrpAddress { index, field } => {
+                self.model.borrow().frp.address_text(index, field)
+            }
+        }
+    }
+
+    pub(crate) fn field_edit(&self, field: FieldRef) -> Option<&FieldEdit> {
+        self.field_edits.get(&field)
+    }
+
+    fn sync_field_edit(&mut self, field: FieldRef) {
+        let value = self.field_ref_value(field);
+        match self.field_edits.get_mut(&field) {
+            Some(edit) => {
+                edit.sync(&value);
+            }
+            None => {
+                self.field_edits.insert(field, FieldEdit::new(&value));
+            }
+        }
+    }
+
+    fn sync_active_field_edit(&mut self) {
+        if let Some(field) = self.active_field_ref() {
+            self.sync_field_edit(field);
+        }
+    }
+
+    /// End an active, unconfirmed IME composition on `field` by cancelling it:
+    /// restore the pre-composition text and selection into both the edit state
+    /// and the model buffer, clear the marked range, and notify the platform
+    /// when the field is still focused. Explicitly committed candidates have
+    /// already cleared the snapshot and are left untouched. Returns true when
+    /// an active composition was cancelled.
+    fn cancel_field_composition(&mut self, field: FieldRef, window: Option<&mut Window>) -> bool {
+        let Some(snapshot) = self
+            .field_edits
+            .get_mut(&field)
+            .and_then(FieldEdit::cancel_composition)
+        else {
+            return false;
+        };
+        let current = self.field_ref_value(field);
+        if current != snapshot.text {
+            self.replace_field_range_model(field, 0..current.len(), &snapshot.text);
+        }
+        if field == FieldRef::Text(TextFieldId::SettingsHost) {
+            let mut m = self.model.borrow_mut();
+            let select_all =
+                !snapshot.text.is_empty() && snapshot.selected_range == (0..snapshot.text.len());
+            m.settings.form.host_select_all = select_all;
+            m.settings.form.host_cursor =
+                text_edit::clamp_boundary(&snapshot.text, snapshot.selected_range.end);
+        }
+        if let Some(window) = window {
+            self.notify_field_text_changed(field, window);
+        }
+        true
+    }
+
+    fn cancel_active_field_composition(&mut self, window: Option<&mut Window>) -> bool {
+        let Some(field) = self.active_field_ref() else {
+            return false;
+        };
+        self.cancel_field_composition(field, window)
+    }
+
+    /// Reconcile the logical active field with the window's real keyboard
+    /// focus. Clicking a non-input control (for example a History request row)
+    /// moves keyboard focus without changing `focused_field`, so without this
+    /// check the field kept its focus ring, composition underline, marked
+    /// range and stale input-handler state.
+    fn sync_actual_focus(&mut self, window: &mut Window) {
+        let window_active = window.is_window_active();
+        let deactivated = self.last_window_active && !window_active;
+        self.last_window_active = window_active;
+        let Some(field) = self.active_field_ref() else {
+            return;
+        };
+        if !self.field_ref_focus(field).is_focused(window) {
+            self.cancel_field_composition(field, Some(window));
+            match field {
+                FieldRef::Text(id) => {
+                    if self.focused_field == Some(id) {
+                        self.focused_field = None;
+                    }
+                }
+                FieldRef::FrpAddress { index, field } => {
+                    if self.frp_address_focused == Some((index, field)) {
+                        self.frp_address_focused = None;
+                    }
+                }
+            }
+        } else if deactivated {
+            // Losing window activation cancels unconfirmed composition; keep
+            // the field focused so returning can continue from the restored
+            // text and selection.
+            self.cancel_field_composition(field, Some(window));
+        }
+    }
+
+    fn notify_field_text_changed(&self, field: FieldRef, window: &mut Window) {
+        let focus = self.field_ref_focus(field);
+        window.notify_text_input_changed(&focus);
+    }
+
+    fn notify_field_selection_changed(&self, field: FieldRef, window: &mut Window) {
+        let focus = self.field_ref_focus(field);
+        window.notify_text_selection_changed(&focus);
+    }
+
+    fn index_for_field_point(&self, field: FieldRef, position: Point<Pixels>) -> Option<usize> {
+        let geometry = self.field_geometries.get(&field)?;
+        let value = self.field_ref_value(field);
+        if geometry.value != value {
+            return None;
+        }
+        geometry.byte_index_for_point(&value, position)
+    }
+
+    fn replace_field_range_model(
+        &mut self,
+        field: FieldRef,
+        range: Range<usize>,
+        replacement: &str,
+    ) -> String {
+        match field {
+            FieldRef::Text(id) => {
+                self.model
+                    .borrow_mut()
+                    .replace_field_range(id, range, replacement);
+            }
+            FieldRef::FrpAddress { index, field } => {
+                self.model
+                    .borrow_mut()
+                    .frp
+                    .replace_address_range(index, field, range, replacement);
+            }
+        }
+        self.field_ref_value(field)
+    }
+
+    /// Replace the active text range (or an explicit range) and place the
+    /// caret after the inserted text.
+    fn replace_field_edit_range(
+        &mut self,
+        field: FieldRef,
+        explicit_range: Option<Range<usize>>,
+        replacement: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.sync_field_edit(field);
+        let Some(value_before) = self.field_edits.get(&field).map(|e| e.text.clone()) else {
+            return;
+        };
+        let range = explicit_range
+            .or_else(|| self.field_edits.get(&field).and_then(|e| e.marked_range.clone()))
+            .or_else(|| self.field_edits.get(&field).map(|e| e.selected_range.clone()))
+            .unwrap_or(value_before.len()..value_before.len());
+        let range = text_edit::clamp_range(&value_before, range);
+        let new_value = self.replace_field_range_model(field, range.clone(), replacement);
+        let caret = (range.start + replacement.len()).min(new_value.len());
+        if let Some(edit) = self.field_edits.get_mut(&field) {
+            edit.text = new_value;
+            edit.selected_range = caret..caret;
+            edit.reversed = false;
+            edit.clear_composition();
+        }
+        self.notify_field_text_changed(field, window);
+        cx.notify();
+    }
+
+    fn move_field_caret(
+        &mut self,
+        field: FieldRef,
+        offset: usize,
+        extend_selection: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.sync_field_edit(field);
+        if let Some(edit) = self.field_edits.get_mut(&field) {
+            if extend_selection {
+                edit.select_to(offset);
+            } else {
+                edit.set_caret(offset);
+            }
+        }
+        if field == FieldRef::Text(TextFieldId::SettingsHost) {
+            let cursor = self
+                .field_edits
+                .get(&field)
+                .map(FieldEdit::cursor_offset)
+                .unwrap_or(offset);
+            self.model
+                .borrow_mut()
+                .settings
+                .form
+                .set_listen_host_cursor(cursor);
+        }
+        self.notify_field_selection_changed(field, window);
+        cx.notify();
+    }
+
+    /// Mirror the custom listen-host model state (select-all / painted byte
+    /// cursor) into the shared field-edit state after a pointer or model-side
+    /// caret change.
+    pub(crate) fn sync_settings_host_field_edit(&mut self, window: &mut Window) {
+        if self.focused_field != Some(TextFieldId::SettingsHost) {
+            return;
+        }
+        let field = FieldRef::Text(TextFieldId::SettingsHost);
+        let (value, select_all, cursor) = {
+            let m = self.model.borrow();
+            (
+                m.field_text(TextFieldId::SettingsHost),
+                m.settings.form.host_select_all,
+                m.settings.form.host_cursor,
+            )
+        };
+        let edit = self
+            .field_edits
+            .entry(field)
+            .or_insert_with(|| FieldEdit::new(&value));
+        edit.sync(&value);
+        edit.clear_composition();
+        if select_all {
+            edit.select_all();
+        } else {
+            edit.set_caret(cursor);
+        }
+        self.notify_field_text_changed(field, window);
+        self.notify_field_selection_changed(field, window);
+    }
+
+    fn handle_edit_key(
+        &mut self,
+        field: FieldRef,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let key = event.keystroke.key.as_str();
+        let modifiers = event.keystroke.modifiers;
+        self.sync_field_edit(field);
+        let Some((text_len, selected, cursor, has_selection)) = self.field_edits.get(&field).map(
+            |e| {
+                (
+                    e.text.len(),
+                    e.selected_range.clone(),
+                    e.cursor_offset(),
+                    !e.selected_range.is_empty(),
+                )
+            },
+        ) else {
+            return false;
+        };
+
+        // Cmd shortcuts on macOS, Ctrl elsewhere; Ctrl+Alt is AltGr text input.
+        let command_modifier = modifiers.platform || (modifiers.control && !modifiers.alt);
+        if command_modifier && !modifiers.shift {
+            match key {
+                "a" => {
+                    if let Some(edit) = self.field_edits.get_mut(&field) {
+                        edit.select_all();
+                    }
+                    self.notify_field_selection_changed(field, window);
+                    cx.notify();
+                    return true;
+                }
+                "c" => {
+                    if let Some(text) = self
+                        .field_edits
+                        .get(&field)
+                        .and_then(|e| e.selected_text().map(str::to_string))
+                    {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    }
+                    return true;
+                }
+                "x" => {
+                    if let Some(text) = self
+                        .field_edits
+                        .get(&field)
+                        .and_then(|e| e.selected_text().map(str::to_string))
+                    {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                        self.replace_field_edit_range(field, None, "", window, cx);
+                    }
+                    return true;
+                }
+                "v" => {
+                    if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                        let text = text_edit::sanitize_single_line_input(&text);
+                        if !text.is_empty() {
+                            self.replace_field_edit_range(field, None, &text, window, cx);
+                        }
+                    }
+                    return true;
+                }
+                _ => {}
+            }
+        }
+
+        match key {
+            "backspace" | "delete" => {
+                let range = if has_selection {
+                    selected
+                } else if key == "backspace" {
+                    let prev = self
+                        .field_edits
+                        .get(&field)
+                        .map(|e| e.previous_boundary(cursor))
+                        .unwrap_or(cursor);
+                    prev..cursor
+                } else {
+                    let next = self
+                        .field_edits
+                        .get(&field)
+                        .map(|e| e.next_boundary(cursor))
+                        .unwrap_or(text_len);
+                    cursor..next
+                };
+                if !range.is_empty() {
+                    self.replace_field_edit_range(field, Some(range), "", window, cx);
+                }
+                return true;
+            }
+            "left" | "right" | "home" | "end" => {
+                let extend = modifiers.shift;
+                let line_start = key == "home" || (command_modifier && key == "left");
+                let line_end = key == "end" || (command_modifier && key == "right");
+                let target = if line_start {
+                    0
+                } else if line_end {
+                    text_len
+                } else if extend {
+                    self.field_edits
+                        .get(&field)
+                        .map(|e| {
+                            if key == "left" {
+                                e.previous_boundary(e.cursor_offset())
+                            } else {
+                                e.next_boundary(e.cursor_offset())
+                            }
+                        })
+                        .unwrap_or(cursor)
+                } else if has_selection {
+                    if key == "left" {
+                        selected.start
+                    } else {
+                        selected.end
+                    }
+                } else {
+                    self.field_edits
+                        .get(&field)
+                        .map(|e| {
+                            if key == "left" {
+                                e.previous_boundary(e.cursor_offset())
+                            } else {
+                                e.next_boundary(e.cursor_offset())
+                            }
+                        })
+                        .unwrap_or(cursor)
+                };
+                self.move_field_caret(field, target, extend, window, cx);
+                return true;
+            }
+            "enter" | "escape" | "tab" | "up" | "down" => return false,
+            _ => {}
+        }
+
+        let text_modifiers_allowed = !modifiers.platform
+            && !modifiers.function
+            && (!modifiers.control || modifiers.alt);
+        if text_modifiers_allowed {
+            if let Some(ch) = event.keystroke.key_char.as_deref().filter(|s| !s.is_empty()) {
+                let sanitized = text_edit::sanitize_single_line_input(ch);
+                if !sanitized.is_empty() {
+                    self.replace_field_edit_range(field, None, &sanitized, window, cx);
+                    return true;
+                }
+            } else if key == "space" {
+                self.replace_field_edit_range(field, None, " ", window, cx);
+                return true;
+            }
+        }
+        false
+    }
+
+    #[cfg_attr(not(feature = "acceptance"), allow(dead_code))]
     pub(crate) fn focus_field(
         &mut self,
         id: TextFieldId,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.focus_field_impl(id, None, window, cx);
+    }
+
+    pub(crate) fn focus_field_at(
+        &mut self,
+        id: TextFieldId,
+        position: Point<Pixels>,
+        extend_selection: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.focus_field_impl(id, Some((position, extend_selection)), window, cx);
+    }
+
+    fn focus_field_impl(
+        &mut self,
+        id: TextFieldId,
+        caret_from_point: Option<(Point<Pixels>, bool)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let field = FieldRef::Text(id);
+        let previous = self.active_field_ref();
+        if let Some(prev) = previous {
+            self.cancel_field_composition(prev, Some(window));
+        }
+        let was_active = previous == Some(field);
+        let caret_offset = caret_from_point.and_then(|(position, _)| {
+            self.index_for_field_point(field, position)
+        });
+        let extend_selection = caret_from_point
+            .map(|(_, extend)| extend)
+            .unwrap_or(false);
+        self.frp_address_focused = None;
         self.focused_field = Some(id);
+        let value = self.model.borrow().field_text(id);
+        if let Some(offset) = caret_offset {
+            let edit = self
+                .field_edits
+                .entry(field)
+                .or_insert_with(|| FieldEdit::new(&value));
+            edit.sync(&value);
+            edit.clear_composition();
+            if extend_selection && was_active {
+                edit.select_to(offset);
+            } else {
+                edit.set_caret(offset);
+            }
+        } else if id == TextFieldId::SettingsHost {
+            let (select_all, cursor) = {
+                let m = self.model.borrow();
+                (m.settings.form.host_select_all, m.settings.form.host_cursor)
+            };
+            let mut edit = FieldEdit::new(&value);
+            if select_all {
+                edit.select_all();
+            } else {
+                edit.set_caret(cursor);
+            }
+            self.field_edits.insert(field, edit);
+        } else {
+            // Programmatic focus starts editing at the end of existing text.
+            self.field_edits.insert(field, FieldEdit::new(&value));
+        }
         let handle = self.field_focus(id);
         window.focus(&handle, cx);
+        self.notify_field_selection_changed(field, window);
         self.model.borrow_mut().on_field_focused(id);
         self.flush_model_requests(cx);
+        cx.notify();
     }
 
     pub(crate) fn on_field_key(
@@ -920,7 +1490,20 @@ impl AppView {
         if self.model.borrow().keys.profile_dialog.is_some() {
             if key == "escape" {
                 self.profile_dialog_cancel(window, cx);
+                cx.stop_propagation();
             }
+            return;
+        }
+        let field = FieldRef::Text(id);
+        self.sync_field_edit(field);
+        if self
+            .field_edits
+            .get(&field)
+            .is_some_and(|edit| edit.has_marked_text())
+        {
+            // An IME composition is active; let the platform IME handle keys
+            // instead of inserting key_char a second time.
+            cx.stop_propagation();
             return;
         }
         let profile_field = match id {
@@ -935,14 +1518,13 @@ impl AppView {
                 .keys
                 .handle_profile_dropdown_key(field, key);
             if handled {
+                cx.stop_propagation();
                 cx.notify();
                 return;
             }
         }
-        let key_char = event.keystroke.key_char.as_deref();
-        let changed = self.model.borrow_mut().apply_text_key(id, key, key_char);
-        if changed {
-            cx.notify();
+        if self.handle_edit_key(field, event, window, cx) {
+            cx.stop_propagation();
         }
     }
 
@@ -1006,6 +1588,9 @@ impl AppView {
     fn focus_profile_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.profile_dialog_return_focus.is_none() {
             self.profile_dialog_return_focus = self.focused_field.take();
+        }
+        if let Some(field) = self.profile_dialog_return_focus {
+            self.cancel_field_composition(FieldRef::Text(field), Some(window));
         }
         let handle = self.root_focus.clone();
         window.focus(&handle, cx);
@@ -1129,6 +1714,9 @@ impl AppView {
         };
         if changed {
             self.reset_workspace_scroll();
+            if let Some(field) = self.active_field_ref() {
+                self.cancel_field_composition(field, None);
+            }
             self.frp_address_focused = None;
             self.focused_field = None;
         }
@@ -1290,6 +1878,9 @@ impl AppView {
     }
 
     pub(crate) fn create_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.cancel_active_field_composition(Some(window)) {
+            cx.notify();
+        }
         self.model.borrow_mut().submit_key_create();
         if self.model.borrow().keys.profile_dialog.is_some() {
             self.focus_profile_dialog(window, cx);
@@ -1325,6 +1916,9 @@ impl AppView {
     }
 
     pub(crate) fn save_key_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.cancel_active_field_composition(Some(window)) {
+            cx.notify();
+        }
         self.model.borrow_mut().submit_key_update();
         if self.model.borrow().keys.profile_dialog.is_some() {
             self.focus_profile_dialog(window, cx);
@@ -1483,6 +2077,7 @@ impl AppView {
             .unwrap_or_else(|| self.root_focus.clone())
     }
 
+    #[cfg_attr(not(feature = "acceptance"), allow(dead_code))]
     pub(crate) fn focus_frp_address(
         &mut self,
         index: usize,
@@ -1490,46 +2085,114 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.focus_frp_address_impl(index, field, None, window, cx);
+    }
+
+    pub(crate) fn focus_frp_address_at(
+        &mut self,
+        index: usize,
+        field: FrpAddressField,
+        position: Point<Pixels>,
+        extend_selection: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.focus_frp_address_impl(
+            index,
+            field,
+            Some((position, extend_selection)),
+            window,
+            cx,
+        );
+    }
+
+    fn focus_frp_address_impl(
+        &mut self,
+        index: usize,
+        field: FrpAddressField,
+        caret_from_point: Option<(Point<Pixels>, bool)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let field_ref = FieldRef::FrpAddress { index, field };
+        let previous = self.active_field_ref();
+        if let Some(prev) = previous {
+            self.cancel_field_composition(prev, Some(window));
+        }
+        let was_active = previous == Some(field_ref);
+        let caret_offset = caret_from_point.and_then(|(position, _)| {
+            self.index_for_field_point(field_ref, position)
+        });
+        let extend_selection = caret_from_point
+            .map(|(_, extend)| extend)
+            .unwrap_or(false);
         self.focused_field = None;
         self.frp_address_focused = Some((index, field));
+        let value = self.model.borrow().frp.address_text(index, field);
+        if let Some(offset) = caret_offset {
+            let edit = self
+                .field_edits
+                .entry(field_ref)
+                .or_insert_with(|| FieldEdit::new(&value));
+            edit.sync(&value);
+            edit.clear_composition();
+            if extend_selection && was_active {
+                edit.select_to(offset);
+            } else {
+                edit.set_caret(offset);
+            }
+        } else {
+            self.field_edits.insert(field_ref, FieldEdit::new(&value));
+        }
         if let Some(handle) = self.frp_address_focus_handles.get(&field).cloned() {
             window.focus(&handle, cx);
         }
+        self.notify_field_selection_changed(field_ref, window);
         cx.notify();
     }
 
     pub(crate) fn on_frp_address_key(
         &mut self,
         event: &KeyDownEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some((index, field)) = self.frp_address_focused else {
             return;
         };
+        let field_ref = FieldRef::FrpAddress { index, field };
+        self.sync_field_edit(field_ref);
+        if self
+            .field_edits
+            .get(&field_ref)
+            .is_some_and(|edit| edit.has_marked_text())
+        {
+            cx.stop_propagation();
+            return;
+        }
         let key = event.keystroke.key.as_str();
         if key == "escape" {
+            self.cancel_field_composition(field_ref, Some(window));
             self.frp_address_focused = None;
+            cx.stop_propagation();
             cx.notify();
             return;
         }
-        let key_char = event.keystroke.key_char.as_deref();
-        let changed = self
-            .model
-            .borrow_mut()
-            .frp
-            .apply_address_key(index, field, key, key_char);
-        if changed {
-            cx.notify();
+        if self.handle_edit_key(field_ref, event, window, cx) {
+            cx.stop_propagation();
         }
     }
 
-    pub(crate) fn frp_save_draft(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn frp_save_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.cancel_active_field_composition(Some(window)) {
+            cx.notify();
+        }
         let result = self.model.borrow().frp_save_draft_request();
         match result {
             Ok(spec) => self.send_spec(cx, spec),
             Err(err) => self.fail_frp_form(cx, err),
         }
+        cx.notify();
     }
 
     pub(crate) fn frp_discard_draft(&mut self, cx: &mut Context<Self>) {
@@ -1557,7 +2220,10 @@ impl AppView {
         cx.notify();
     }
 
-    pub(crate) fn frp_begin_apply(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn frp_begin_apply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.cancel_active_field_composition(Some(window)) {
+            cx.notify();
+        }
         let validation = self.model.borrow().frp.validate(true);
         if let Err(err) = validation {
             self.fail_frp_form(cx, err);
@@ -1581,7 +2247,10 @@ impl AppView {
         cx.notify();
     }
 
-    pub(crate) fn frp_confirm_primary(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn frp_confirm_primary(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.cancel_active_field_composition(Some(window)) {
+            cx.notify();
+        }
         let some_confirm = self.model.borrow_mut().frp.pending_confirm.take();
         let Some(confirm) = some_confirm else {
             return;
@@ -1615,9 +2284,13 @@ impl AppView {
         );
     }
 
-    pub(crate) fn settings_save(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn settings_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.cancel_active_field_composition(Some(window)) {
+            cx.notify();
+        }
         let result = self.model.borrow().settings_update_request();
         self.send_opt(cx, Workspace::Settings, result);
+        cx.notify();
     }
 
     pub(crate) fn set_network_mode(&mut self, cx: &mut Context<Self>, mode: &str) {
@@ -1695,7 +2368,10 @@ impl AppView {
 
     // ---- audit / history actions -------------------------------------------
 
-    pub(crate) fn audit_query(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn audit_query(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.cancel_active_field_composition(Some(window)) {
+            cx.notify();
+        }
         let (query, stats) = {
             let mut m = self.model.borrow_mut();
             let q = m.audit_query_request();
@@ -1829,7 +2505,10 @@ impl AppView {
 
     /// Clear restores every condition to its default and immediately refreshes
     /// the unfiltered list/stats.
-    pub(crate) fn audit_clear_filters(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn audit_clear_filters(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.cancel_active_field_composition(Some(window)) {
+            cx.notify();
+        }
         let (query, stats) = {
             let mut m = self.model.borrow_mut();
             m.audit.filter_form.clear();
@@ -1846,7 +2525,7 @@ impl AppView {
 
     /// Manual refresh for the History workspace: re-query the applied filter
     /// plus stats and the sessions/approvals lists.
-    #[allow(dead_code)]
+#[allow(dead_code)]
     pub(crate) fn history_refresh(&mut self, cx: &mut Context<Self>) {
         let specs = {
             let m = self.model.borrow();
@@ -2117,6 +2796,325 @@ impl AppView {
         })
         .detach();
     }
+
+    /// Acceptance/state-dump view of the focused text input: field identity,
+    /// buffer, caret/selection and active IME composition range (UTF-8 bytes
+    /// plus UTF-16 code units).
+    #[cfg_attr(not(feature = "acceptance"), allow(dead_code))]
+    pub(crate) fn text_input_state_json(&self) -> serde_json::Value {
+        let Some(field) = self.active_field_ref() else {
+            return serde_json::Value::Null;
+        };
+        let value = self.field_ref_value(field);
+        let Some(edit) = self.field_edits.get(&field) else {
+            return json!({
+                "field": field.key(),
+                "value": value,
+                "selected_range": null,
+                "marked_range": null,
+            });
+        };
+        let selected_utf16 = text_edit::byte_range_to_utf16_range(&value, edit.selected_range.clone());
+        let marked_utf16 = edit
+            .marked_range
+            .as_ref()
+            .map(|r| text_edit::byte_range_to_utf16_range(&value, r.clone()));
+        let geometry = self.field_geometries.get(&field).map(|g| {
+            let line_matches = g.value == value;
+            let cursor_byte = text_edit::clamp_boundary(&value, edit.cursor_offset());
+            let raw_cursor_x = line_matches.then(|| {
+                (g.bounds.left() + g.line.x_for_index(cursor_byte) - g.scroll_x).as_f32()
+            });
+            let cursor_x = raw_cursor_x.map(|x| {
+                x.clamp(
+                    g.bounds.left().as_f32(),
+                    (g.bounds.right().as_f32() - TEXT_CARET_WIDTH).max(g.bounds.left().as_f32()),
+                )
+            });
+            let caret_bounds = line_matches
+                .then(|| bounds_json(g.bounds_for_byte_range(cursor_byte..cursor_byte, g.bounds)));
+            json!({
+                "left": g.bounds.left().as_f32(),
+                "top": g.bounds.top().as_f32(),
+                "right": g.bounds.right().as_f32(),
+                "bottom": g.bounds.bottom().as_f32(),
+                "height": g.bounds.size.height.as_f32(),
+                "line_matches": line_matches,
+                "scroll_x": g.scroll_x.as_f32(),
+                "viewport_width": g.bounds.size.width.as_f32(),
+                "line_width": g.line.width().as_f32(),
+                "cursor_x": cursor_x,
+                "cursor_x_raw": raw_cursor_x,
+                "caret_bounds": caret_bounds,
+            })
+        });
+        json!({
+            "field": field.key(),
+            "value": value,
+            "text": edit.text,
+            "selected_range": [edit.selected_range.start, edit.selected_range.end],
+            "selected_utf16": [selected_utf16.start, selected_utf16.end],
+            "reversed": edit.reversed,
+            "cursor_offset": edit.cursor_offset(),
+            "marked_range": edit.marked_range.as_ref().map(|r| vec![r.start, r.end]),
+            "marked_utf16": marked_utf16.map(|r| vec![r.start, r.end]),
+            "geometry": geometry,
+        })
+    }
+
+    /// Acceptance/state-dump view of the candidate-window rectangle for a
+    /// UTF-16 range, computed by the same clipped/scroll-aware path used by
+    /// `EntityInputHandler::bounds_for_range`.
+    #[cfg_attr(not(feature = "acceptance"), allow(dead_code))]
+    pub(crate) fn ime_bounds_json(&self, range_utf16: Range<usize>) -> serde_json::Value {
+        let Some(field) = self.active_field_ref() else {
+            return serde_json::Value::Null;
+        };
+        let value = self.field_ref_value(field);
+        let Some(geometry) = self.field_geometries.get(&field) else {
+            return serde_json::Value::Null;
+        };
+        if geometry.value != value {
+            return serde_json::Value::Null;
+        }
+        let range = text_edit::clamp_range(
+            &value,
+            text_edit::utf16_range_to_byte_range(&value, range_utf16),
+        );
+        bounds_json(geometry.bounds_for_byte_range(range, geometry.bounds))
+    }
+
+    fn ime_target_range(
+        &self,
+        field: FieldRef,
+        value: &str,
+        range_utf16: Option<Range<usize>>,
+    ) -> Range<usize> {
+        let range = range_utf16
+            .map(|range| text_edit::utf16_range_to_byte_range(value, range))
+            .or_else(|| self.field_edits.get(&field).and_then(|e| e.marked_range.clone()))
+            .or_else(|| self.field_edits.get(&field).map(|e| e.selected_range.clone()))
+            .unwrap_or(value.len()..value.len());
+        text_edit::clamp_range(value, range)
+    }
+}
+
+impl EntityInputHandler for AppView {
+    fn text_for_range(
+        &mut self,
+        range_utf16: Range<usize>,
+        adjusted_range: &mut Option<Range<usize>>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<String> {
+        let field = self.active_field_ref()?;
+        let value = self.field_ref_value(field);
+        let range = text_edit::clamp_range(
+            &value,
+            text_edit::utf16_range_to_byte_range(&value, range_utf16),
+        );
+        adjusted_range.replace(text_edit::byte_range_to_utf16_range(&value, range.clone()));
+        value.get(range).map(str::to_string)
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _ignore_disabled_input: bool,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        let field = self.active_field_ref()?;
+        let value = self.field_ref_value(field);
+        self.sync_field_edit(field);
+        let edit = self.field_edits.get(&field)?;
+        Some(UTF16Selection {
+            range: text_edit::byte_range_to_utf16_range(&value, edit.selected_range.clone()),
+            reversed: edit.reversed,
+        })
+    }
+
+    fn marked_text_range(
+        &self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Range<usize>> {
+        let field = self.active_field_ref()?;
+        let value = self.field_ref_value(field);
+        let edit = self.field_edits.get(&field)?;
+        let marked = edit.marked_range.clone()?;
+        Some(text_edit::byte_range_to_utf16_range(&value, marked))
+    }
+
+    fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(field) = self.active_field_ref() else {
+            return;
+        };
+        // The platform unmarks unconfirmed composition (for example on a
+        // click outside the input) without delivering a committed candidate.
+        // Cancel the pre-edit so raw composing text never becomes model text.
+        if self.cancel_field_composition(field, Some(window)) {
+            cx.notify();
+        }
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        new_text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(field) = self.active_field_ref() else {
+            return;
+        };
+        self.sync_field_edit(field);
+        let value = self.field_ref_value(field);
+        let range = self.ime_target_range(field, &value, range_utf16);
+        let sanitized = text_edit::sanitize_single_line_input(new_text);
+        let new_value = self.replace_field_range_model(field, range.clone(), &sanitized);
+        let caret = (range.start + sanitized.len()).min(new_value.len());
+        if let Some(edit) = self.field_edits.get_mut(&field) {
+            edit.text = new_value;
+            edit.selected_range = caret..caret;
+            edit.reversed = false;
+            edit.clear_composition();
+        }
+        self.notify_field_text_changed(field, window);
+        cx.notify();
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        new_text: &str,
+        new_selected_range_utf16: Option<Range<usize>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(field) = self.active_field_ref() else {
+            return;
+        };
+        self.sync_field_edit(field);
+        let sanitized = text_edit::sanitize_single_line_input(new_text);
+        if sanitized.is_empty() {
+            // IME cleared the composition without committing a candidate.
+            if self.cancel_field_composition(field, Some(window)) {
+                cx.notify();
+            }
+            return;
+        }
+        if let Some(edit) = self.field_edits.get_mut(&field) {
+            edit.begin_composition();
+        }
+        let value = self.field_ref_value(field);
+        let range = self.ime_target_range(field, &value, range_utf16);
+        let new_value = self.replace_field_range_model(field, range.clone(), &sanitized);
+        let marked_start = range.start;
+        let marked_end = marked_start + sanitized.len();
+        if let Some(edit) = self.field_edits.get_mut(&field) {
+            edit.text = new_value.clone();
+            edit.marked_range = Some(marked_start..marked_end);
+            let mut selected = marked_end..marked_end;
+            if let Some(relative) = new_selected_range_utf16 {
+                let base_utf16 = text_edit::byte_to_utf16_offset(&new_value, marked_start);
+                let inserted_utf16 = sanitized.encode_utf16().count();
+                let start_utf16 = base_utf16 + relative.start.min(inserted_utf16);
+                let end_utf16 = base_utf16 + relative.end.min(inserted_utf16);
+                let start = text_edit::utf16_to_byte_offset(&new_value, start_utf16);
+                let end = text_edit::utf16_to_byte_offset(&new_value, end_utf16);
+                selected = start.min(end)..start.max(end);
+            }
+            edit.selected_range = selected;
+            edit.reversed = false;
+        }
+        self.notify_field_text_changed(field, window);
+        cx.notify();
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        range_utf16: Range<usize>,
+        element_bounds: Bounds<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        let field = self.active_field_ref()?;
+        let value = self.field_ref_value(field);
+        let geometry = self.field_geometries.get(&field)?;
+        if geometry.value != value {
+            return None;
+        }
+        let range = text_edit::clamp_range(
+            &value,
+            text_edit::utf16_range_to_byte_range(&value, range_utf16),
+        );
+        Some(geometry.bounds_for_byte_range(range, element_bounds))
+    }
+
+    fn selection_bounds_for_range(
+        &mut self,
+        range_utf16: Range<usize>,
+        element_bounds: Bounds<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<Bounds<Pixels>> {
+        self.bounds_for_range(range_utf16, element_bounds, window, cx)
+            .into_iter()
+            .collect()
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        position: Point<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        let field = self.active_field_ref()?;
+        let value = self.field_ref_value(field);
+        let geometry = self.field_geometries.get(&field)?;
+        if geometry.value != value {
+            return None;
+        }
+        let index = geometry.byte_index_for_point(&value, position)?;
+        Some(text_edit::byte_to_utf16_offset(&value, index))
+    }
+
+    fn set_selected_text_range(
+        &mut self,
+        range_utf16: Range<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(field) = self.active_field_ref() else {
+            return;
+        };
+        self.sync_field_edit(field);
+        let value = self.field_ref_value(field);
+        let range = text_edit::clamp_range(
+            &value,
+            text_edit::utf16_range_to_byte_range(&value, range_utf16),
+        );
+        if let Some(edit) = self.field_edits.get_mut(&field) {
+            edit.selected_range = range;
+            edit.reversed = false;
+        }
+        self.notify_field_selection_changed(field, window);
+        cx.notify();
+    }
+
+    fn text_length_utf16(
+        &mut self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        let field = self.active_field_ref()?;
+        let value = self.field_ref_value(field);
+        Some(value.encode_utf16().count())
+    }
+
+    fn accepts_text_input(&self, _window: &mut Window, _cx: &mut Context<Self>) -> bool {
+        self.active_field_ref().is_some()
+    }
 }
 
 impl Render for AppView {
@@ -2129,6 +3127,8 @@ impl Render for AppView {
             self.control_bounds.borrow_mut().clear();
         }
         self.ensure_appearance_observer(window, cx);
+        self.sync_actual_focus(window);
+        self.sync_active_field_edit();
         self.persist_notifications_if_needed();
         let reveal_more = self.apply_pending_row_reveal();
         if reveal_more {

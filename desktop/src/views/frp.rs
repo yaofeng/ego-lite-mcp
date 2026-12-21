@@ -9,9 +9,9 @@ use gpui::{
 use super::{
     approval_primary_button, badge, button, card_bg, checkbox_row, danger_button, error_box, faint,
     muted, named_id, overlay, secondary_button, selectable_chip, status_pill, subheading,
-    text_field,
+    text_field, text_input_overlay,
 };
-use crate::app::AppView;
+use crate::app::{AppView, FieldRef};
 use crate::model::{
     AppModel, FRP_MAX_LABEL_LEN, FrpAddressField, FrpConfirm, FrpTabs, StatusTone, TextFieldId,
     client_state_label, client_state_tone, format_unix_hms, proxy_protocol_label,
@@ -103,12 +103,13 @@ fn address_input(
     cx: &mut Context<AppView>,
 ) -> gpui::Stateful<Div> {
     let value = model.frp.address_text(index, field);
-    let focused = view.frp_address_focused == Some((index, field));
+    let field_ref = FieldRef::FrpAddress { index, field };
+    let focused = view.active_field_ref() == Some(field_ref);
     let empty = value.is_empty();
     let display: SharedString = if empty {
         placeholder.to_string().into()
     } else {
-        value.into()
+        value.clone().into()
     };
     let text_color = if empty {
         rgb(theme.text_muted)
@@ -125,6 +126,7 @@ fn address_input(
         rgb(theme.border_strong)
     };
     let focus = view.frp_address_focus(field);
+    let display_opacity = if focused { 0.0 } else { 1.0 };
     div()
         .id(ElementId::Name(SharedString::from(format!(
             "frp-address-{}-{index}",
@@ -133,8 +135,15 @@ fn address_input(
         .track_focus(&focus)
         .on_mouse_down(
             MouseButton::Left,
-            cx.listener(move |view, _: &gpui::MouseDownEvent, window, cx| {
-                view.focus_frp_address(index, field, window, cx);
+            cx.listener(move |view, event: &gpui::MouseDownEvent, window, cx| {
+                view.focus_frp_address_at(
+                    index,
+                    field,
+                    event.position,
+                    event.modifiers.shift,
+                    window,
+                    cx,
+                );
             }),
         )
         .on_key_down(cx.listener(move |view, event: &gpui::KeyDownEvent, window, cx| {
@@ -150,7 +159,29 @@ fn address_input(
         .border_color(border)
         .rounded(px(8.0))
         .cursor_text()
-        .child(display)
+        .child(
+            div()
+                .relative()
+                .w_full()
+                .min_w(px(0.0))
+                .truncate()
+                .child(
+                    div()
+                        .w_full()
+                        .min_w(px(0.0))
+                        .truncate()
+                        .opacity(display_opacity)
+                        .child(display),
+                )
+                .child(text_input_overlay(
+                    view,
+                    cx,
+                    field_ref,
+                    theme,
+                    placeholder,
+                    &value,
+                )),
+        )
 }
 
 fn address_field(
@@ -1138,7 +1169,7 @@ fn config_tab(
         .child(view.record_control_flex_none(
             "frp-save-draft",
             secondary_button("frp-save-draft", "保存草稿", theme)
-                .on_click(cx.listener(|view, _, _, cx| view.frp_save_draft(cx))),
+                .on_click(cx.listener(|view, _, window, cx| view.frp_save_draft(window, cx))),
         ))
         .child(view.record_control_flex_none(
             "frp-discard-draft",
@@ -1148,7 +1179,7 @@ fn config_tab(
         .child(view.record_control_flex_none(
             "frp-apply",
             button("frp-apply", "校验并应用", theme)
-                .on_click(cx.listener(|view, _, _, cx| view.frp_begin_apply(cx))),
+                .on_click(cx.listener(|view, _, window, cx| view.frp_begin_apply(window, cx))),
         ));
     if !frp.running {
         actions = actions.child(checkbox_row(
@@ -1329,7 +1360,7 @@ pub(crate) fn render_confirm_dialog(
                 .child(view.record_control_flex_none(
                     confirm_id.clone(),
                     confirm_button
-                        .on_click(cx.listener(|view, _, _, cx| view.frp_confirm_primary(cx))),
+                        .on_click(cx.listener(|view, _, window, cx| view.frp_confirm_primary(window, cx))),
                 )),
         );
     div()

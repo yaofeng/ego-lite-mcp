@@ -1142,6 +1142,35 @@ impl AppModel {
         changed
     }
 
+    /// Replace a UTF-8 byte range inside a text field buffer (caret/selection
+    /// editing and IME composition commits). Returns true when the text
+    /// changed. Ranges are clamped to character boundaries.
+    pub fn replace_field_range(
+        &mut self,
+        id: TextFieldId,
+        range: std::ops::Range<usize>,
+        replacement: &str,
+    ) -> bool {
+        if id == TextFieldId::SettingsHost {
+            return self
+                .settings
+                .form
+                .replace_listen_host_range(range, replacement);
+        }
+        let mut changed = false;
+        self.edit_field(id, |buf| {
+            changed = crate::text_edit::replace_in_string(buf, range, replacement);
+        });
+        if changed {
+            match id {
+                TextFieldId::KeyProfile => self.keys.on_profile_text_changed(ProfileField::Create),
+                TextFieldId::KeyEditProfile => self.keys.on_profile_text_changed(ProfileField::Edit),
+                _ => {}
+            }
+        }
+        changed
+    }
+
     // ---- request builders ---------------------------------------------------
 
     pub fn overview_today_request(now_ms: i64) -> RequestSpec {

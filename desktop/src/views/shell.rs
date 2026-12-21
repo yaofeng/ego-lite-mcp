@@ -446,10 +446,10 @@ pub(crate) fn page_header(
                 .child(view.record_control_flex_none(
                     "settings-save",
                     button("settings-save", "保存并应用", theme)
-                        .on_click(cx.listener(|view, _, _, cx| view.settings_save(cx))),
+                        .on_click(cx.listener(|view, _, window, cx| view.settings_save(window, cx))),
                 ));
         }
-        Workspace::History => {}
+Workspace::History => {}
     }
     let unread = model.notifications.unread_count();
     view.record_icon_hint("notifications-bell", "消息中心");

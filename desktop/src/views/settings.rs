@@ -334,6 +334,7 @@ fn host_custom_input(
                     let mut model = view.model.borrow_mut();
                     model.settings.form.set_listen_host_cursor(cursor);
                     drop(model);
+                    view.sync_settings_host_field_edit(window);
                     cx.notify();
                 }
             }),
