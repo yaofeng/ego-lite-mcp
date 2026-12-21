@@ -792,8 +792,8 @@ mod tests {
         let encoded = base64::engine::general_purpose::STANDARD.encode(png);
         audit
             .apply_screenshot_result(
-                "shot_1",
-                &json!({"id": "shot_1", "mime": "image/png", "size_bytes": png.len(), "data_base64": encoded}),
+                "shot_preview_decode",
+                &json!({"id": "shot_preview_decode", "mime": "image/png", "size_bytes": png.len(), "data_base64": encoded}),
             )
             .expect("preview");
         let preview = audit.screenshot.as_ref().expect("preview set");
