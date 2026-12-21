@@ -1,12 +1,12 @@
 //! Scheme-1 shell: 208px sidebar + 66px page header + content chrome.
 
 use gpui::{
-    AnyElement, Context, FontWeight, IntoElement, div, img, prelude::*, px, rgb,
+    AnyElement, Context, Div, FontWeight, IntoElement, div, img, prelude::*, px, rgb,
 };
 
-use super::{button, faint, named_id, secondary_button, status_pill};
+use super::{button, danger_button, faint, named_id, secondary_button, status_pill};
 use crate::app::AppView;
-use crate::model::{AppModel, StatusTone, Workspace};
+use crate::model::{AppModel, FrpConfirm, StatusTone, Workspace};
 use crate::theme::{Theme, ThemePreference};
 
 #[cfg(target_os = "macos")]
@@ -390,13 +390,249 @@ pub(crate) fn sidebar(
     sidebar.into_any_element()
 }
 
-pub(crate) fn page_header(
+fn page_title_block(ws: Workspace, theme: &Theme) -> Div {
+    let block = div()
+        .flex()
+        .flex_col()
+        .gap(px(2.0))
+        .child(
+            div()
+                .text_size(px(10.5))
+                .text_color(rgb(theme.text_faint))
+                .child(format!("工作区 / {}", ws.label())),
+        )
+        .child(super::heading(ws.label(), theme));
+    #[cfg(target_os = "macos")]
+    let block = block.flex_none();
+    block
+}
+
+fn notifications_bell(
     view: &AppView,
     model: &AppModel,
     theme: &Theme,
     cx: &mut Context<AppView>,
 ) -> AnyElement {
+    let unread = model.notifications.unread_count();
+    view.record_icon_hint("notifications-bell", "消息中心");
+    let mut bell = super::icon_button("notifications-bell", "🔔", "消息中心", theme)
+        .relative()
+        .on_click(cx.listener(|view, _, _, cx| view.toggle_notifications_drawer(cx)));
+    if unread > 0 {
+        let badge_text = if unread > 99 {
+            "99+".to_string()
+        } else {
+            unread.to_string()
+        };
+        bell = bell.child(view.record_control_in_wrapper(
+            "notifications-bell-badge",
+            div()
+                .absolute()
+                .top(px(-4.0))
+                .right(px(-4.0))
+                .flex_none(),
+            div()
+                .min_w(px(15.0))
+                .h(px(15.0))
+                .px(px(4.0))
+                .rounded(px(999.0))
+                .bg(rgb(theme.accent_soft))
+                .text_color(rgb(theme.accent))
+                .border_1()
+                .border_color(rgb(theme.accent))
+                .text_size(px(9.0))
+                .font_weight(FontWeight::BOLD)
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(badge_text),
+        ));
+    }
+    view.record_control_flex_none("notifications-bell", bell)
+        .into_any_element()
+}
+
+#[cfg(target_os = "macos")]
+#[allow(unused_variables)]
+fn header_drag_zone(
+    view: &AppView,
+    cx: &mut Context<AppView>,
+) -> AnyElement {
+    #[allow(unused_mut)]
+    let mut header_drag = div()
+        .flex_1()
+        .min_w(px(16.0))
+        .h(px(44.0))
+        .mx(px(8.0));
+    #[cfg(feature = "acceptance")]
+    {
+        let controls = view.control_bounds.clone();
+        header_drag = header_drag
+            .on_children_prepainted(move |children, _, _| {
+                if let Some(bounds) = children.first() {
+                    controls.borrow_mut().insert("drag-header".to_string(), *bounds);
+                }
+            })
+            .child(div().size_full());
+    }
+    header_drag
+        .id("drag-header")
+        .on_mouse_down(gpui::MouseButton::Left, cx.listener(|view, event, window, cx| {
+            view.window_drag_mouse_down("drag-header", event, window, cx);
+        }))
+        .into_any_element()
+}
+
+fn tunnel_page_header(
+    view: &AppView,
+    model: &AppModel,
+    theme: &Theme,
+    window_width: f32,
+    cx: &mut Context<AppView>,
+) -> AnyElement {
+    let content_width = window_width - 208.0 - 44.0;
+    let title = page_title_block(Workspace::Tunnel, theme);
+    let bell = notifications_bell(view, model, theme, cx);
+    let refresh = view.record_control_flex_none(
+        "frp-refresh",
+        secondary_button("frp-refresh", "刷新状态", theme)
+            .on_click(cx.listener(|view, _, _, cx| view.frp_refresh(cx))),
+    );
+    let config = view.record_control_flex_none(
+        "frp-header-config",
+        secondary_button("frp-header-config", "服务端配置", theme)
+            .on_click(cx.listener(|view, _, window, cx| view.frp_open_config(window, cx))),
+    );
+    let running = model.frp.running;
+    let narrow = running && content_width < 560.0;
+
+    if narrow {
+        let restart = view.record_control_flex_none(
+            "frp-restart",
+            secondary_button("frp-restart", "重启服务", theme)
+                .on_click(cx.listener(|view, _, _, cx| {
+                    view.frp_request_confirm(cx, FrpConfirm::Restart)
+                })),
+        );
+        let stop = view.record_control_flex_none(
+            "frp-stop",
+            danger_button("frp-stop", "停止服务", theme)
+                .on_click(cx.listener(|view, _, _, cx| {
+                    view.frp_request_confirm(cx, FrpConfirm::Stop)
+                })),
+        );
+        let row1_actions = div()
+            .flex()
+            .flex_none()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .child(refresh)
+            .child(config)
+            .child(bell);
+        #[allow(unused_mut)]
+        let mut row1 = div()
+            .h(px(44.0))
+            .w_full()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .child(title);
+        #[cfg(target_os = "macos")]
+        {
+            row1 = row1.child(header_drag_zone(view, cx));
+        }
+        let row1 = row1.child(row1_actions);
+        let row2 = div()
+            .w_full()
+            .h(px(32.0))
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_end()
+            .gap(px(8.0))
+            .child(restart)
+            .child(stop);
+        return div()
+            .id("page-header")
+            .h(px(96.0))
+            .flex_none()
+            .flex()
+            .flex_col()
+            .justify_center()
+            .gap(px(6.0))
+            .px(px(22.0))
+            .bg(rgb(theme.bg))
+            .border_b_1()
+            .border_color(rgb(theme.border))
+            .child(row1)
+            .child(row2)
+            .into_any_element();
+    }
+
+    let mut actions = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(8.0))
+        .flex_none()
+        .child(refresh)
+        .child(config);
+    if running {
+        let restart = view.record_control_flex_none(
+            "frp-restart",
+            secondary_button("frp-restart", "重启服务", theme)
+                .on_click(cx.listener(|view, _, _, cx| {
+                    view.frp_request_confirm(cx, FrpConfirm::Restart)
+                })),
+        );
+        let stop = view.record_control_flex_none(
+            "frp-stop",
+            danger_button("frp-stop", "停止服务", theme)
+                .on_click(cx.listener(|view, _, _, cx| {
+                    view.frp_request_confirm(cx, FrpConfirm::Stop)
+                })),
+        );
+        actions = actions.child(restart).child(stop);
+    }
+    actions = actions.child(bell);
+
+    #[allow(unused_mut)]
+    let mut header = div()
+        .id("page-header")
+        .h(px(66.0))
+        .flex_none()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .px(px(22.0))
+        .bg(rgb(theme.bg))
+        .border_b_1()
+        .border_color(rgb(theme.border))
+        .child(title);
+    // macOS scheme A: the 66px page header extends to the window top; the
+    // flexible whitespace between the page title and the right actions is a
+    // drag/double-click hot zone that shrinks with the real control bounds.
+    #[cfg(target_os = "macos")]
+    {
+        header = header.child(header_drag_zone(view, cx));
+    }
+    header.child(actions).into_any_element()
+}
+
+pub(crate) fn page_header(
+    view: &AppView,
+    model: &AppModel,
+    theme: &Theme,
+    window_width: f32,
+    cx: &mut Context<AppView>,
+) -> AnyElement {
     let ws = model.workspace;
+    if ws == Workspace::Tunnel {
+        return tunnel_page_header(view, model, theme, window_width, cx);
+    }
     let stopped = !model.sidecar_running && model.sidecar_line.contains("已停止");
     let mut actions = div().flex().flex_row().items_center().gap(px(8.0)).flex_none();
     match ws {
@@ -435,19 +671,7 @@ pub(crate) fn page_header(
                     .on_click(cx.listener(|view, _, _, cx| view.toggle_key_wizard(cx))),
                 ));
         }
-        Workspace::Tunnel => {
-            actions = actions
-                .child(view.record_control_flex_none(
-                    "frp-refresh",
-                    secondary_button("frp-refresh", "刷新状态", theme)
-                        .on_click(cx.listener(|view, _, _, cx| view.frp_refresh(cx))),
-                ))
-                .child(view.record_control_flex_none(
-                    "frp-header-config",
-                    secondary_button("frp-header-config", "服务端配置", theme)
-                        .on_click(cx.listener(|view, _, _, cx| view.frp_open_config(cx))),
-                ));
-        }
+        Workspace::Tunnel => unreachable!("tunnel header handled above"),
         Workspace::Settings => {
             actions = actions
                 .child(view.record_control_flex_none(
@@ -469,56 +693,9 @@ pub(crate) fn page_header(
             ));
         }
     }
-    let unread = model.notifications.unread_count();
-    view.record_icon_hint("notifications-bell", "消息中心");
-    let mut bell = super::icon_button("notifications-bell", "🔔", "消息中心", theme)
-        .relative()
-        .on_click(cx.listener(|view, _, _, cx| view.toggle_notifications_drawer(cx)));
-    if unread > 0 {
-        let badge_text = if unread > 99 {
-            "99+".to_string()
-        } else {
-            unread.to_string()
-        };
-        bell = bell.child(view.record_control_in_wrapper(
-            "notifications-bell-badge",
-            div()
-                .absolute()
-                .top(px(-4.0))
-                .right(px(-4.0))
-                .flex_none(),
-            div()
-                .min_w(px(15.0))
-                .h(px(15.0))
-                .px(px(4.0))
-                .rounded(px(999.0))
-                .bg(rgb(theme.accent_soft))
-                .text_color(rgb(theme.accent))
-                .border_1()
-                .border_color(rgb(theme.accent))
-                .text_size(px(9.0))
-                .font_weight(FontWeight::BOLD)
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(badge_text),
-        ));
-    }
-    actions = actions.child(view.record_control_flex_none("notifications-bell", bell));
+    let bell = notifications_bell(view, model, theme, cx);
+    let title_block = page_title_block(ws, theme);
 
-    let title_block = div()
-        .flex()
-        .flex_col()
-        .gap(px(2.0))
-        .child(
-            div()
-                .text_size(px(10.5))
-                .text_color(rgb(theme.text_faint))
-                .child(format!("工作区 / {}", ws.label())),
-        )
-        .child(super::heading(ws.label(), theme));
-    #[cfg(target_os = "macos")]
-    let title_block = title_block.flex_none();
     #[allow(unused_mut)]
     let mut header = div()
         .id("page-header")
@@ -533,34 +710,9 @@ pub(crate) fn page_header(
         .border_b_1()
         .border_color(rgb(theme.border))
         .child(title_block);
-    // macOS scheme A: the 66px page header extends to the window top; the
-    // flexible whitespace between the page title and the right actions is a
-    // drag/double-click hot zone that shrinks with the real control bounds.
     #[cfg(target_os = "macos")]
     {
-        #[allow(unused_mut)]
-        let mut header_drag = div()
-            .flex_1()
-            .min_w(px(16.0))
-            .h(px(44.0))
-            .mx(px(8.0));
-        #[cfg(feature = "acceptance")]
-        {
-            let controls = view.control_bounds.clone();
-            header_drag = header_drag
-                .on_children_prepainted(move |children, _, _| {
-                    if let Some(bounds) = children.first() {
-                        controls.borrow_mut().insert("drag-header".to_string(), *bounds);
-                    }
-                })
-                .child(div().size_full());
-        }
-        let header_drag = header_drag
-            .id("drag-header")
-            .on_mouse_down(gpui::MouseButton::Left, cx.listener(|view, event, window, cx| {
-                view.window_drag_mouse_down("drag-header", event, window, cx);
-            }));
-        header = header.child(header_drag);
+        header = header.child(header_drag_zone(view, cx));
     }
-    header.child(actions).into_any_element()
+    header.child(actions.child(bell)).into_any_element()
 }

@@ -2,20 +2,19 @@
 //! draft/applied server configuration with multiple frpc external addresses.
 
 use gpui::{
-    AnyElement, Context, Div, ElementId, FontWeight, IntoElement, MouseButton, SharedString,
-    div, prelude::*, px, rgb,
+    AnyElement, ClickEvent, Context, Div, ElementId, FontWeight, IntoElement, KeyDownEvent,
+    MouseButton, SharedString, div, prelude::*, px, rgb, rgba,
 };
 
 use super::{
     approval_primary_button, badge, button, card_bg, checkbox_row, danger_button, error_box, faint,
-    muted, named_id, overlay, secondary_button, selectable_chip, status_pill, subheading,
-    text_field,
+    muted, named_id, overlay, secondary_button, status_pill, subheading, text_field,
 };
-use crate::app::AppView;
+use crate::app::{AppView, FrpFocusTarget};
 use crate::model::{
-    AppModel, FRP_MAX_LABEL_LEN, FrpAddressField, FrpConfirm, FrpTabs, StatusTone, TextFieldId,
-    client_state_label, client_state_tone, format_unix_hms, proxy_protocol_label,
-    proxy_state_label, proxy_state_tone,
+    AppModel, FRP_MAX_LABEL_LEN, FrpAddressField, FrpClientView, FrpConfirm, FrpProxyView, FrpState,
+    FrpTabs, StatusTone, TextFieldId, client_state_label, client_state_tone, format_unix_hms,
+    proxy_protocol_label, proxy_state_label, proxy_state_tone,
 };
 use crate::theme::Theme;
 
@@ -36,22 +35,24 @@ fn metric_card(
     id: &str,
     label: &str,
     value: String,
+    width: f32,
     theme: &Theme,
 ) -> impl IntoElement {
     view.record_control_in_wrapper(
         format!("frp-metric-{id}"),
-        div().flex_1().min_w(px(130.0)).flex(),
+        div().w(px(width)).flex_none().flex(),
         div()
-            .flex_1()
+            .w_full()
             .min_w(px(0.0))
-            .p(px(11.0))
+            .px(px(11.0))
+            .py(px(6.0))
             .bg(rgb(theme.surface_alt))
             .border_1()
             .border_color(rgb(theme.border))
             .rounded(px(10.0))
             .flex()
             .flex_col()
-            .gap(px(3.0))
+            .gap(px(2.0))
             .child(faint(label, theme))
             .child(
                 div()
@@ -259,14 +260,16 @@ fn hero(
     view: &AppView,
     model: &AppModel,
     theme: &Theme,
+    window_width: f32,
     cx: &mut Context<AppView>,
 ) -> Div {
     let frp = &model.frp;
     let mut hero = card_bg(theme)
-        .p(px(16.0))
+        .px(px(16.0))
+        .py(px(10.0))
         .flex()
         .flex_col()
-        .gap(px(12.0));
+        .gap(px(6.0));
     let mut top = div()
         .flex()
         .flex_row()
@@ -285,23 +288,7 @@ fn hero(
         top = top.child(badge("有未保存的表单修改", theme.accent, theme.accent_soft));
     }
     top = top.child(div().flex_1());
-    if frp.running {
-        top = top
-            .child(view.record_control_flex_none(
-                "frp-restart",
-                secondary_button("frp-restart", "重启服务", theme)
-                    .on_click(cx.listener(|view, _, _, cx| {
-                        view.frp_request_confirm(cx, FrpConfirm::Restart)
-                    })),
-            ))
-            .child(view.record_control_flex_none(
-                "frp-stop",
-                danger_button("frp-stop", "停止服务", theme)
-                    .on_click(cx.listener(|view, _, _, cx| {
-                        view.frp_request_confirm(cx, FrpConfirm::Stop)
-                    })),
-            ));
-    } else if frp.applied.is_some() && frp.status != "starting" {
+    if !frp.running && frp.applied.is_some() && frp.status != "starting" {
         if frp.status == "failed" {
             top = top.child(view.record_control_flex_none(
                 "frp-restore-start",
@@ -316,36 +303,68 @@ fn hero(
             button("frp-start", "启动服务", theme)
                 .on_click(cx.listener(|view, _, _, cx| view.frp_start(cx))),
         ));
-    } else if frp.is_first_enable() {
+    } else if !frp.running && frp.is_first_enable() {
         top = top.child(view.record_control_flex_none(
             "frp-start-config",
             button("frp-start-config", "开始配置", theme)
-                .on_click(cx.listener(|view, _, _, cx| view.frp_open_config(cx))),
+                .on_click(cx.listener(|view, _, window, cx| view.frp_open_config(window, cx))),
         ));
     }
     hero = hero.child(top);
-    hero = hero.child(faint(frp.applied_summary(), theme));
-    if !frp.started_at.is_empty() {
+
+    let started_text = if frp.started_at.is_empty() {
+        None
+    } else {
         let offset = model.utc_offset_seconds();
-        hero = hero.child(faint(
-            format!(
-                "本次启动时间：{}（服务端重启后离线记录清空）",
-                format_rfc3339_hms(&frp.started_at, offset)
-            ),
-            theme,
-        ));
+        Some(format!(
+            "本次启动时间：{}（服务端重启后离线记录清空）",
+            format_rfc3339_hms(&frp.started_at, offset)
+        ))
+    };
+    let mut meta_row = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .flex_wrap()
+        .gap_x(px(12.0))
+        .gap_y(px(2.0))
+        .child(
+            div()
+                .flex_none()
+                .max_w_full()
+                .child(faint(frp.applied_summary(), theme)),
+        );
+    if let Some(started) = started_text {
+        meta_row = meta_row.child(
+            div()
+                .flex_none()
+                .max_w_full()
+                .child(faint(started, theme)),
+        );
     }
+    hero = hero.child(meta_row);
+    // Three metrics share one width per row; when the card is too narrow
+    // they wrap to 2 or 1 columns without the wrapped item stretching wider.
+    let hero_inner_width = (window_width - 208.0 - 44.0 - 34.0).max(0.0);
+    let metric_width = if hero_inner_width >= 3.0 * 130.0 + 16.0 {
+        (hero_inner_width - 16.0) / 3.0
+    } else if hero_inner_width >= 2.0 * 130.0 + 8.0 {
+        (hero_inner_width - 8.0) / 2.0
+    } else {
+        hero_inner_width
+    };
     hero = hero.child(
         div()
             .flex()
             .flex_row()
             .flex_wrap()
-            .gap(px(10.0))
+            .gap(px(8.0))
             .child(metric_card(
                 view,
                 "online-clients",
                 "在线客户端",
                 frp.metrics.online_clients.to_string(),
+                metric_width,
                 theme,
             ))
             .child(metric_card(
@@ -353,6 +372,7 @@ fn hero(
                 "registered-proxies",
                 "已注册服务",
                 frp.metrics.registered_proxies.to_string(),
+                metric_width,
                 theme,
             ))
             .child(metric_card(
@@ -360,6 +380,7 @@ fn hero(
                 "offline-proxies",
                 "已下线代理（本次运行观察）",
                 frp.metrics.offline_proxies.to_string(),
+                metric_width,
                 theme,
             )),
     );
@@ -409,36 +430,436 @@ fn tab_bar(
     cx: &mut Context<AppView>,
 ) -> Div {
     let frp = &model.frp;
-    let mut tabs = div().flex().flex_row().items_center().gap(px(8.0));
+    let mut tabs = div()
+        .w_full()
+        .h(px(36.0))
+        .flex()
+        .flex_row()
+        .items_stretch()
+        .gap(px(2.0))
+        .border_b_1()
+        .border_color(rgb(theme.border));
     for tab in FrpTabs::ALL {
-        let count = match tab {
-            FrpTabs::Services => Some(frp.proxies.len()),
-            FrpTabs::Clients => Some(frp.clients.len()),
-            FrpTabs::Config => None,
-        };
-        let label = match count {
-            Some(n) => format!("{} ({n})", tab.label()),
-            None => tab.label().to_string(),
-        };
         let selected = frp.active_tab == tab;
-        let chip = selectable_chip(
-            named_id("frp-tab", tab.id()),
-            label,
-            selected,
-            theme,
-            cx.listener(move |view, _, _, cx| view.frp_set_tab(cx, tab)),
-        );
+        let focus = view.frp_tab_focus(tab);
+        let mut item = div()
+            .id(named_id("frp-tab", tab.id()))
+            .track_focus(&focus)
+            .relative()
+            .h_full()
+            .px(px(12.0))
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_center()
+            .rounded(px(4.0))
+            .cursor_pointer()
+            .text_size(px(12.5))
+            .font_weight(if selected {
+                FontWeight::SEMIBOLD
+            } else {
+                FontWeight::MEDIUM
+            })
+            .text_color(rgb(if selected {
+                theme.accent
+            } else {
+                theme.text_muted
+            }))
+            .on_key_down(cx.listener(move |view, event: &KeyDownEvent, window, cx| {
+                view.frp_tab_key(tab, event, window, cx);
+            }))
+            .on_click(cx.listener(move |view, _: &ClickEvent, window, cx| {
+                cx.stop_propagation();
+                view.frp_set_tab(window, cx, tab);
+            }))
+            .child(tab.label());
+        if !selected {
+            item = item.hover(|style| {
+                style
+                    .bg(rgb(theme.hover))
+                    .text_color(rgb(theme.text))
+            });
+        } else {
+            item = item.child(
+                div()
+                    .absolute()
+                    .left(px(8.0))
+                    .right(px(8.0))
+                    .bottom(px(0.0))
+                    .h(px(2.0))
+                    .rounded(px(1.0))
+                    .bg(rgb(theme.accent)),
+            );
+        }
         tabs = tabs.child(view.record_control_in_wrapper(
             format!("frp-tab-{}", tab.id()),
-            div().flex_none(),
-            chip,
+            div().flex_none().h_full().flex().flex_row(),
+            item,
         ));
     }
     tabs
 }
 
-fn services_tab(model: &AppModel, theme: &Theme) -> Div {
+const FRP_TABLE_MIN_WIDTH: f32 = 780.0;
+
+fn table_scroll(id: &'static str, inner: Div) -> impl IntoElement {
+    div()
+        .id(id)
+        .w_full()
+        .min_w(px(0.0))
+        .overflow_x_scroll()
+        .child(inner)
+}
+
+fn history_toggle(
+    view: &AppView,
+    theme: &Theme,
+    target: FrpFocusTarget,
+    label: &str,
+    section: &'static str,
+    expanded: bool,
+    cx: &mut Context<AppView>,
+) -> AnyElement {
+    let focus = match target {
+        FrpFocusTarget::ServicesHistory => view.frp_services_history_focus(),
+        FrpFocusTarget::ClientsHistory => view.frp_clients_history_focus(),
+        FrpFocusTarget::Tab(_) => view.root_focus_handle(),
+    };
+    let focused = view.frp_focused == Some(target);
+    let arrow = if expanded { "▾" } else { "▸" };
+    let toggle = div()
+        .id(format!("frp-history-toggle-{section}"))
+        .track_focus(&focus)
+        .h(px(36.0))
+        .w_full()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_start()
+        .px(px(10.0))
+        .border_2()
+        .border_color(if focused {
+            rgb(theme.accent)
+        } else {
+            rgba(0x00000000)
+        })
+        .rounded(px(6.0))
+        .cursor_pointer()
+        .text_size(px(12.0))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(rgb(if expanded {
+            theme.text
+        } else {
+            theme.text_muted
+        }))
+        .hover(move |style| style.bg(rgb(theme.surface_alt)))
+        .on_click(cx.listener(move |view, _: &ClickEvent, window, cx| {
+            cx.stop_propagation();
+            view.frp_history_focus(window, cx, target);
+            view.frp_toggle_history(cx, target);
+        }))
+        .on_key_down(cx.listener(move |view, event: &KeyDownEvent, _window, cx| {
+            view.frp_history_key(target, event, cx);
+        }))
+        .child(format!("{label} {arrow}"));
+    view.record_control_in_wrapper(
+        format!("frp-history-{section}-toggle"),
+        div().w_full().min_w(px(0.0)).flex().flex_col(),
+        toggle,
+    )
+    .into_any_element()
+}
+
+fn services_table_header(theme: &Theme) -> Div {
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(8.0))
+        .px(px(10.0))
+        .py(px(6.0))
+        .bg(rgb(theme.surface_alt))
+        .rounded(px(8.0))
+        .child(faint("服务名", theme).flex_1().min_w(px(120.0)))
+        .child(faint("协议", theme).w(px(52.0)).flex_none())
+        .child(faint("访问入口", theme).flex_1().min_w(px(170.0)))
+        .child(faint("所属客户端", theme).flex_1().min_w(px(110.0)))
+        .child(faint("客户端连接", theme).w(px(78.0)).flex_none())
+        .child(faint("代理状态", theme).w(px(72.0)).flex_none())
+}
+
+fn service_row(frp: &FrpState, proxy: &FrpProxyView, theme: &Theme) -> Div {
+    let protocol = proxy_protocol_label(proxy);
+    let entry = if proxy.entry.trim().is_empty() {
+        "—".to_string()
+    } else {
+        proxy.entry.clone()
+    };
+    let entry_note = if proxy.entry.trim().is_empty() {
+        "尚未建立访问入口".to_string()
+    } else if proxy.private {
+        "私有代理（访问端需配对）· 业务可达性：未检测".to_string()
+    } else {
+        "业务可达性：未检测".to_string()
+    };
+    let client_name = frp.proxy_client_name(proxy);
+    let (conn_label, conn_tone) = if proxy.client_known {
+        if proxy.client_online {
+            ("已连接", StatusTone::Success)
+        } else {
+            ("已断开", StatusTone::Neutral)
+        }
+    } else {
+        ("未知", StatusTone::Warning)
+    };
+    let proxy_state = proxy_state_label(proxy);
+    let proxy_tone = proxy_state_tone(proxy);
+    let mut row = div()
+        .p(px(10.0))
+        .bg(rgb(theme.surface))
+        .border_1()
+        .border_color(rgb(theme.border))
+        .rounded(px(10.0))
+        .flex()
+        .flex_col()
+        .gap(px(5.0))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(120.0))
+                        .truncate()
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(theme.text))
+                        .child(proxy.name.clone()),
+                )
+                .child(
+                    div()
+                        .w(px(52.0))
+                        .flex_none()
+                        .text_size(px(12.0))
+                        .text_color(rgb(theme.text))
+                        .child(protocol),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(170.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(1.0))
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(rgb(theme.text))
+                                .truncate()
+                                .child(entry),
+                        )
+                        .child(faint(entry_note, theme)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(110.0))
+                        .truncate()
+                        .text_size(px(12.0))
+                        .text_color(rgb(theme.text))
+                        .child(client_name),
+                )
+                .child(
+                    status_pill(conn_label, conn_tone, theme)
+                        .flex_none()
+                        .w(px(78.0)),
+                )
+                .child(
+                    status_pill(proxy_state, proxy_tone, theme)
+                        .flex_none()
+                        .w(px(72.0)),
+                ),
+        )
+        .child(faint(
+            format!(
+                "当前连接 {} · 今日流量 入 {} B / 出 {} B · 最近启动 {} · 最近关闭 {}",
+                proxy.conns,
+                proxy.today_traffic_in,
+                proxy.today_traffic_out,
+                format_unix_hms(proxy.last_start_at, 0),
+                format_unix_hms(proxy.last_close_at, 0)
+            ),
+            theme,
+        ));
+    if proxy.domains.len() > 0 {
+        row = row.child(faint(format!("域名：{}", proxy.domains.join(", ")), theme));
+    }
+    row
+}
+
+fn services_table(frp: &FrpState, proxies: &[&FrpProxyView], theme: &Theme) -> Div {
+    let mut table = div()
+        .min_w(px(FRP_TABLE_MIN_WIDTH))
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .child(services_table_header(theme));
+    for proxy in proxies {
+        table = table.child(service_row(frp, proxy, theme));
+    }
+    table
+}
+
+fn clients_table_header(theme: &Theme) -> Div {
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(8.0))
+        .px(px(10.0))
+        .py(px(6.0))
+        .bg(rgb(theme.surface_alt))
+        .rounded(px(8.0))
+        .child(faint("客户端", theme).flex_1().min_w(px(150.0)))
+        .child(faint("连接状态", theme).w(px(76.0)).flex_none())
+        .child(faint("来源地址", theme).flex_1().min_w(px(110.0)))
+        .child(faint("上线 / 断开", theme).flex_1().min_w(px(150.0)))
+        .child(faint("已注册 / 全部", theme).w(px(92.0)).flex_none())
+        .child(faint("关联服务", theme).flex_1().min_w(px(130.0)))
+}
+
+fn client_row(
+    frp: &FrpState,
+    client: &FrpClientView,
+    offset: i64,
+    theme: &Theme,
+) -> Div {
+    let state_label = client_state_label(client);
+    let tone = client_state_tone(client);
+    let mut name_block = div()
+        .flex_1()
+        .min_w(px(150.0))
+        .flex()
+        .flex_col()
+        .gap(px(2.0))
+        .child(
+            div()
+                .truncate()
+                .text_size(px(12.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(theme.text))
+                .child(if client.name.trim().is_empty() {
+                    "未命名客户端".to_string()
+                } else {
+                    client.name.clone()
+                }),
+        );
+    let mut meta = Vec::new();
+    if !client.client_id.is_empty() {
+        meta.push(format!("id {}", client.client_id));
+    }
+    if !client.hostname.is_empty() && client.hostname != client.name {
+        meta.push(client.hostname.clone());
+    }
+    if !client.version.is_empty() {
+        meta.push(format!("v{}", client.version));
+    }
+    if !meta.is_empty() {
+        name_block = name_block.child(faint(meta.join(" · "), theme));
+    }
+    let source = if client.client_ip.trim().is_empty() {
+        "—".to_string()
+    } else {
+        client.client_ip.clone()
+    };
+    let times = format!(
+        "上线 {} · 断开 {}",
+        format_unix_hms(client.last_connected_at, offset),
+        format_unix_hms(client.disconnected_at, offset)
+    );
+    let services = frp.client_proxy_names(client);
+    let services_text = if services.is_empty() {
+        "—".to_string()
+    } else {
+        services.join("、")
+    };
+    div()
+        .p(px(10.0))
+        .bg(rgb(theme.surface))
+        .border_1()
+        .border_color(rgb(theme.border))
+        .rounded(px(10.0))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(8.0))
+        .child(name_block)
+        .child(status_pill(state_label, tone, theme).flex_none().w(px(76.0)))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(110.0))
+                .text_size(px(12.0))
+                .text_color(rgb(theme.text))
+                .truncate()
+                .child(source),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(150.0))
+                .text_size(px(11.0))
+                .text_color(rgb(theme.text_muted))
+                .child(times),
+        )
+        .child(
+            div()
+                .w(px(92.0))
+                .flex_none()
+                .text_size(px(12.0))
+                .text_color(rgb(theme.text))
+                .child(format!("{}/{}", client.registered, client.total)),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(130.0))
+                .text_size(px(12.0))
+                .text_color(rgb(theme.text_muted))
+                .truncate()
+                .child(services_text),
+        )
+}
+
+fn clients_table(frp: &FrpState, clients: &[&FrpClientView], offset: i64, theme: &Theme) -> Div {
+    let mut table = div()
+        .min_w(px(FRP_TABLE_MIN_WIDTH))
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .child(clients_table_header(theme));
+    for client in clients {
+        table = table.child(client_row(frp, client, offset, theme));
+    }
+    table
+}
+
+fn section_divider(theme: &Theme) -> Div {
+    div().w_full().h(px(1.0)).flex_none().bg(rgb(theme.border))
+}
+
+fn services_tab(
+    view: &AppView,
+    model: &AppModel,
+    theme: &Theme,
+    cx: &mut Context<AppView>,
+) -> Div {
     let frp = &model.frp;
+    let current = frp.current_proxies();
+    let history = frp.history_proxies();
     let mut card = card_bg(theme)
         .p(px(14.0))
         .flex()
@@ -451,7 +872,7 @@ fn services_tab(model: &AppModel, theme: &Theme) -> Div {
                 .items_center()
                 .gap(px(8.0))
                 .child(subheading("接入服务", theme))
-                .child(faint(format!("{} 个", frp.proxies.len()), theme)),
+                .child(faint(format!("当前 {}", current.len()), theme)),
         );
     if frp.proxies.is_empty() {
         let hint = if !frp.running {
@@ -470,134 +891,49 @@ fn services_tab(model: &AppModel, theme: &Theme) -> Div {
                 .child(faint(hint, theme)),
         );
     }
-    let header = div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(8.0))
-        .px(px(10.0))
-        .py(px(6.0))
-        .bg(rgb(theme.surface_alt))
-        .rounded(px(8.0));
-    card = card.child(
-        header
-            .child(faint("服务名", theme).flex_1().min_w(px(120.0)))
-            .child(faint("协议", theme).w(px(52.0)).flex_none())
-            .child(faint("访问入口", theme).flex_1().min_w(px(170.0)))
-            .child(faint("所属客户端", theme).flex_1().min_w(px(110.0)))
-            .child(faint("客户端连接", theme).w(px(78.0)).flex_none())
-            .child(faint("代理状态", theme).w(px(72.0)).flex_none()),
-    );
-    for proxy in &frp.proxies {
-        let protocol = proxy_protocol_label(proxy);
-        let entry = if proxy.entry.trim().is_empty() {
-            "—".to_string()
-        } else {
-            proxy.entry.clone()
-        };
-        let entry_note = if proxy.entry.trim().is_empty() {
-            "尚未建立访问入口".to_string()
-        } else if proxy.private {
-            "私有代理（访问端需配对）· 业务可达性：未检测".to_string()
-        } else {
-            "业务可达性：未检测".to_string()
-        };
-        let client_name = frp.proxy_client_name(proxy);
-        let (conn_label, conn_tone) = if proxy.client_known {
-            if proxy.client_online {
-                ("已连接", StatusTone::Success)
-            } else {
-                ("已断开", StatusTone::Neutral)
-            }
-        } else {
-            ("未知", StatusTone::Warning)
-        };
-        let proxy_state = proxy_state_label(proxy);
-        let proxy_tone = proxy_state_tone(proxy);
-        let mut row = div()
-            .p(px(10.0))
-            .bg(rgb(theme.surface))
-            .border_1()
-            .border_color(rgb(theme.border))
-            .rounded(px(10.0))
-            .flex()
-            .flex_col()
-            .gap(px(5.0))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(120.0))
-                            .truncate()
-                            .text_size(px(12.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(theme.text))
-                            .child(proxy.name.clone()),
-                    )
-                    .child(
-                        div()
-                            .w(px(52.0))
-                            .flex_none()
-                            .text_size(px(12.0))
-                            .text_color(rgb(theme.text))
-                            .child(protocol),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(170.0))
-                            .flex()
-                            .flex_col()
-                            .gap(px(1.0))
-                            .child(
-                                div()
-                                    .text_size(px(12.0))
-                                    .text_color(rgb(theme.text))
-                                    .truncate()
-                                    .child(entry),
-                            )
-                            .child(faint(entry_note, theme)),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(110.0))
-                            .truncate()
-                            .text_size(px(12.0))
-                            .text_color(rgb(theme.text))
-                            .child(client_name),
-                    )
-                    .child(
-                        status_pill(conn_label, conn_tone, theme)
-                            .flex_none()
-                            .w(px(78.0)),
-                    )
-                    .child(
-                        status_pill(proxy_state, proxy_tone, theme)
-                            .flex_none()
-                            .w(px(72.0)),
-                    ),
-            )
-            .child(faint(
-                format!(
-                    "当前连接 {} · 今日流量 入 {} B / 出 {} B · 最近启动 {} · 最近关闭 {}",
-                    proxy.conns,
-                    proxy.today_traffic_in,
-                    proxy.today_traffic_out,
-                    format_unix_hms(proxy.last_start_at, 0),
-                    format_unix_hms(proxy.last_close_at, 0)
-                ),
+    if current.is_empty() {
+        card = card.child(
+            div()
+                .w_full()
+                .py(px(18.0))
+                .flex()
+                .flex_col()
+                .items_center()
+                .child(muted("当前暂无已注册服务", theme)),
+        );
+    } else {
+        card = card.child(view.record_control_in_wrapper(
+            "frp-services-current-table",
+            div().w_full().min_w(px(0.0)).flex().flex_col(),
+            table_scroll(
+                "frp-services-current-scroll",
+                services_table(frp, &current, theme),
+            ),
+        ));
+    }
+    if !history.is_empty() {
+        let expanded = frp.services_history_expanded;
+        card = card
+            .child(section_divider(theme))
+            .child(history_toggle(
+                view,
                 theme,
+                FrpFocusTarget::ServicesHistory,
+                "历史服务",
+                "services",
+                expanded,
+                cx,
             ));
-        if proxy.domains.len() > 0 {
-            row = row.child(faint(format!("域名：{}", proxy.domains.join(", ")), theme));
+        if expanded {
+            card = card.child(view.record_control_in_wrapper(
+                "frp-services-history-table",
+                div().w_full().min_w(px(0.0)).flex().flex_col(),
+                table_scroll(
+                    "frp-services-history-scroll",
+                    services_table(frp, &history, theme),
+                ),
+            ));
         }
-        card = card.child(row);
     }
     card
 }
@@ -635,9 +971,16 @@ fn events_card(model: &AppModel, theme: &Theme) -> Div {
     card
 }
 
-fn clients_tab(model: &AppModel, theme: &Theme) -> Div {
+fn clients_tab(
+    view: &AppView,
+    model: &AppModel,
+    theme: &Theme,
+    cx: &mut Context<AppView>,
+) -> Div {
     let frp = &model.frp;
     let offset = model.utc_offset_seconds();
+    let current = frp.current_clients();
+    let history = frp.history_clients();
     let mut card = card_bg(theme)
         .p(px(14.0))
         .flex()
@@ -650,7 +993,7 @@ fn clients_tab(model: &AppModel, theme: &Theme) -> Div {
                 .items_center()
                 .gap(px(8.0))
                 .child(subheading("frpc 客户端", theme))
-                .child(faint(format!("{} 个", frp.clients.len()), theme)),
+                .child(faint(format!("当前 {}", current.len()), theme)),
         );
     if frp.clients.is_empty() {
         return card.child(
@@ -667,122 +1010,49 @@ fn clients_tab(model: &AppModel, theme: &Theme) -> Div {
                 )),
         );
     }
-    let header = div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(8.0))
-        .px(px(10.0))
-        .py(px(6.0))
-        .bg(rgb(theme.surface_alt))
-        .rounded(px(8.0));
-    card = card.child(
-        header
-            .child(faint("客户端", theme).flex_1().min_w(px(150.0)))
-            .child(faint("连接状态", theme).w(px(76.0)).flex_none())
-            .child(faint("来源地址", theme).flex_1().min_w(px(110.0)))
-            .child(faint("上线 / 断开", theme).flex_1().min_w(px(150.0)))
-            .child(faint("已注册 / 全部", theme).w(px(92.0)).flex_none())
-            .child(faint("关联服务", theme).flex_1().min_w(px(130.0))),
-    );
-    for client in &frp.clients {
-        let state_label = client_state_label(client);
-        let tone = client_state_tone(client);
-        let mut name_block = div()
-            .flex_1()
-            .min_w(px(150.0))
-            .flex()
-            .flex_col()
-            .gap(px(2.0))
-            .child(
-                div()
-                    .truncate()
-                    .text_size(px(12.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(theme.text))
-                    .child(if client.name.trim().is_empty() {
-                        "未命名客户端".to_string()
-                    } else {
-                        client.name.clone()
-                    }),
-            );
-        let mut meta = Vec::new();
-        if !client.client_id.is_empty() {
-            meta.push(format!("id {}", client.client_id));
-        }
-        if !client.hostname.is_empty() && client.hostname != client.name {
-            meta.push(client.hostname.clone());
-        }
-        if !client.version.is_empty() {
-            meta.push(format!("v{}", client.version));
-        }
-        if !meta.is_empty() {
-            name_block = name_block.child(faint(meta.join(" · "), theme));
-        }
-        let source = if client.client_ip.trim().is_empty() {
-            "—".to_string()
-        } else {
-            client.client_ip.clone()
-        };
-        let times = format!(
-            "上线 {} · 断开 {}",
-            format_unix_hms(client.last_connected_at, offset),
-            format_unix_hms(client.disconnected_at, offset)
-        );
-        let services = frp.client_proxy_names(client);
-        let services_text = if services.is_empty() {
-            "—".to_string()
-        } else {
-            services.join("、")
-        };
+    if current.is_empty() {
         card = card.child(
             div()
-                .p(px(10.0))
-                .bg(rgb(theme.surface))
-                .border_1()
-                .border_color(rgb(theme.border))
-                .rounded(px(10.0))
+                .w_full()
+                .py(px(18.0))
                 .flex()
-                .flex_row()
+                .flex_col()
                 .items_center()
-                .gap(px(8.0))
-                .child(name_block)
-                .child(status_pill(state_label, tone, theme).flex_none().w(px(76.0)))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(110.0))
-                        .text_size(px(12.0))
-                        .text_color(rgb(theme.text))
-                        .truncate()
-                        .child(source),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(150.0))
-                        .text_size(px(11.0))
-                        .text_color(rgb(theme.text_muted))
-                        .child(times),
-                )
-                .child(
-                    div()
-                        .w(px(92.0))
-                        .flex_none()
-                        .text_size(px(12.0))
-                        .text_color(rgb(theme.text))
-                        .child(format!("{}/{}", client.registered, client.total)),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(130.0))
-                        .text_size(px(12.0))
-                        .text_color(rgb(theme.text_muted))
-                        .truncate()
-                        .child(services_text),
-                ),
+                .child(muted("当前暂无已连接客户端", theme)),
         );
+    } else {
+        card = card.child(view.record_control_in_wrapper(
+            "frp-clients-current-table",
+            div().w_full().min_w(px(0.0)).flex().flex_col(),
+            table_scroll(
+                "frp-clients-current-scroll",
+                clients_table(frp, &current, offset, theme),
+            ),
+        ));
+    }
+    if !history.is_empty() {
+        let expanded = frp.clients_history_expanded;
+        card = card
+            .child(section_divider(theme))
+            .child(history_toggle(
+                view,
+                theme,
+                FrpFocusTarget::ClientsHistory,
+                "历史客户端",
+                "clients",
+                expanded,
+                cx,
+            ));
+        if expanded {
+            card = card.child(view.record_control_in_wrapper(
+                "frp-clients-history-table",
+                div().w_full().min_w(px(0.0)).flex().flex_col(),
+                table_scroll(
+                    "frp-clients-history-scroll",
+                    clients_table(frp, &history, offset, theme),
+                ),
+            ));
+        }
     }
     card
 }
@@ -1194,6 +1464,7 @@ pub(crate) fn render(
     model: &AppModel,
     theme: &Theme,
     cx: &mut Context<AppView>,
+    window_width: f32,
 ) -> impl IntoElement {
     let frp = &model.frp;
     let mut content = div().flex().flex_col().gap(px(14.0)).w_full();
@@ -1223,13 +1494,20 @@ pub(crate) fn render(
             theme,
         ));
     }
-    content = content.child(hero(view, model, theme, cx));
+    content = content.child(hero(view, model, theme, window_width, cx));
     content = content.child(tab_bar(view, model, theme, cx));
     let body = match frp.active_tab {
-        FrpTabs::Services => div().flex().flex_col().gap(px(14.0))
-            .child(services_tab(model, theme))
+        FrpTabs::Services => div()
+            .flex()
+            .flex_col()
+            .gap(px(14.0))
+            .child(services_tab(view, model, theme, cx))
             .child(events_card(model, theme)),
-        FrpTabs::Clients => div().flex().flex_col().gap(px(14.0)).child(clients_tab(model, theme)),
+        FrpTabs::Clients => div()
+            .flex()
+            .flex_col()
+            .gap(px(14.0))
+            .child(clients_tab(view, model, theme, cx)),
         FrpTabs::Config => div()
             .flex()
             .flex_col()

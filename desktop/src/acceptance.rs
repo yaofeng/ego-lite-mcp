@@ -26,7 +26,7 @@ use gpui::{
 use gpui_platform::current_platform;
 use serde_json::{Value, json};
 
-use crate::app::{AppView, SharedAppModel, build_tray, wire_status_loop};
+use crate::app::{AppView, FrpFocusTarget, SharedAppModel, build_tray, wire_status_loop};
 use crate::instance::SingleInstance;
 use crate::ipc::IpcError;
 use crate::model::fixture::{FixtureScreen, UiFixture, parse_text_field};
@@ -89,8 +89,67 @@ fn model_json(m: &AppModel) -> Value {
         .iter()
         .map(|n| n.id)
         .collect();
+    let frp_services_current: Vec<Value> = m
+        .frp
+        .current_proxies()
+        .iter()
+        .map(|p| json!({
+            "name": p.name, "state": p.state, "client": m.frp.proxy_client_name(p),
+        }))
+        .collect();
+    let frp_services_history: Vec<Value> = m
+        .frp
+        .history_proxies()
+        .iter()
+        .map(|p| json!({
+            "name": p.name, "state": p.state, "client": m.frp.proxy_client_name(p),
+        }))
+        .collect();
+    let frp_clients_current: Vec<Value> = m
+        .frp
+        .current_clients()
+        .iter()
+        .map(|c| json!({
+            "name": c.name, "client_id": c.client_id, "online": c.online,
+            "first_connected_at": c.first_connected_at, "disconnected_at": c.disconnected_at,
+        }))
+        .collect();
+    let frp_clients_history: Vec<Value> = m
+        .frp
+        .history_clients()
+        .iter()
+        .map(|c| json!({
+            "name": c.name, "client_id": c.client_id, "online": c.online,
+            "first_connected_at": c.first_connected_at, "disconnected_at": c.disconnected_at,
+        }))
+        .collect();
     json!({
         "workspace": format!("{:?}", m.workspace),
+        "frp": {
+            "active_tab": m.frp.active_tab.id(),
+            "running": m.frp.running,
+            "status": m.frp.status,
+            "status_label": m.frp.status_label(),
+            "stale": m.frp.stale,
+            "snapshot_error": m.frp.snapshot_error,
+            "applied_summary": m.frp.applied_summary(),
+            "started_at": m.frp.started_at,
+            "services_history_expanded": m.frp.services_history_expanded,
+            "clients_history_expanded": m.frp.clients_history_expanded,
+            "services_current": frp_services_current,
+            "services_history": frp_services_history,
+            "clients_current": frp_clients_current,
+            "clients_history": frp_clients_history,
+            "metrics": {
+                "online_clients": m.frp.metrics.online_clients,
+                "registered_proxies": m.frp.metrics.registered_proxies,
+                "offline_proxies": m.frp.metrics.offline_proxies,
+            },
+            "pending_confirm": m.frp.pending_confirm.as_ref().map(|c| c.id()),
+            "token_visible": m.frp.one_time_token.is_some(),
+            "error": m.frp.display_error(),
+            "last_result": m.frp.last_result,
+        },
         "model_meta": {
             "next_request_seq": m.next_request_seq,
             "last_feedback_seq": m.last_feedback_seq,
@@ -775,10 +834,11 @@ pub fn run_cli() {
                             m.apply_response(&spec, Ok(response));
                             m.take_queued_requests()
                         };
-                        let _ = window.update(&mut cx, |view, _window, cx| {
+                        let _ = window.update(&mut cx, |view, window, cx| {
                             if !queued.is_empty() {
                                 view.send_specs(cx, queued);
                             }
+                            view.reconcile_frp_focus(window, cx);
                             cx.notify();
                         });
                         cx.run_until_parked();
@@ -1020,6 +1080,11 @@ fn window_theme_json(window: &WindowHandle<AppView>, cx: &mut VisualTestAppConte
                 "mode": view.theme_mode().as_str(),
                 "system_mode": view.system_mode().as_str(),
                 "focused_field": view.focused_field.map(|f| f.key()),
+                "frp_focused": view.frp_focused.map(|target| match target {
+                    FrpFocusTarget::Tab(tab) => format!("tab:{}", tab.id()),
+                    FrpFocusTarget::ServicesHistory => "services-history".to_string(),
+                    FrpFocusTarget::ClientsHistory => "clients-history".to_string(),
+                }),
                 "notifications_open": view.notifications_open,
                 "notification_filter": view.notification_filter.map(|l| l.id()),
                 "audit_filter_panel_open": view.audit_filter_panel_open,

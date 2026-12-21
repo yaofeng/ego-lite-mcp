@@ -54,6 +54,13 @@ const SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
 
 pub(crate) type SharedAppModel = Rc<RefCell<AppModel>>;
 
+fn next_frp_tab(tab: FrpTabs, delta: i32) -> FrpTabs {
+    let tabs = FrpTabs::ALL;
+    let index = tabs.iter().position(|item| *item == tab).unwrap_or(0) as i32;
+    let len = tabs.len() as i32;
+    tabs[((index + delta).rem_euclid(len)) as usize]
+}
+
 const TEXT_FIELDS: [TextFieldId; 25] = [
     TextFieldId::KeyName,
     TextFieldId::KeyProfile,
@@ -155,6 +162,15 @@ pub(crate) enum SessionOverlay {
     Preview,
 }
 
+/// Keyboard focus targets inside the Tunnel workspace that keep explicit
+/// focus handles (page tabs and the two history collapse entries).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum FrpFocusTarget {
+    Tab(FrpTabs),
+    ServicesHistory,
+    ClientsHistory,
+}
+
 impl SessionOverlay {
     #[cfg_attr(not(feature = "acceptance"), allow(dead_code))]
     pub(crate) fn as_str(self) -> &'static str {
@@ -171,6 +187,11 @@ pub(crate) struct AppView {
     pub(crate) focused_field: Option<TextFieldId>,
     pub(crate) frp_address_focused: Option<(usize, FrpAddressField)>,
     frp_address_focus_handles: HashMap<FrpAddressField, FocusHandle>,
+    frp_tab_focus_handles: HashMap<FrpTabs, FocusHandle>,
+    frp_services_history_focus: FocusHandle,
+    frp_clients_history_focus: FocusHandle,
+    frp_tab_stop_tab: Option<FrpTabs>,
+    pub(crate) frp_focused: Option<FrpFocusTarget>,
     root_focus: FocusHandle,
     profile_dialog_return_focus: Option<TextFieldId>,
     profile_field_bounds: Rc<RefCell<HashMap<ProfileField, Bounds<gpui::Pixels>>>>,
@@ -245,11 +266,16 @@ impl AppView {
         let prefs = UiPrefs::load(&prefs_path);
         let mut field_focus = HashMap::new();
         for id in TEXT_FIELDS {
-            field_focus.insert(id, cx.focus_handle());
+            field_focus.insert(id, cx.focus_handle().tab_stop(true));
         }
         let mut frp_address_focus_handles = HashMap::new();
         for field in FrpAddressField::ALL {
             frp_address_focus_handles.insert(field, cx.focus_handle());
+        }
+        let mut frp_tab_focus_handles = HashMap::new();
+        for tab in FrpTabs::ALL {
+            let tab_stop = tab == FrpTabs::Services;
+            frp_tab_focus_handles.insert(tab, cx.focus_handle().tab_stop(tab_stop));
         }
         Self {
             model,
@@ -257,6 +283,11 @@ impl AppView {
             focused_field: None,
             frp_address_focused: None,
             frp_address_focus_handles,
+            frp_tab_focus_handles,
+            frp_services_history_focus: cx.focus_handle().tab_stop(true),
+            frp_clients_history_focus: cx.focus_handle().tab_stop(true),
+            frp_tab_stop_tab: Some(FrpTabs::Services),
+            frp_focused: None,
             root_focus: cx.focus_handle(),
             profile_dialog_return_focus: None,
             profile_field_bounds: Rc::new(RefCell::new(HashMap::new())),
@@ -823,6 +854,29 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if event.keystroke.key.as_str() == "tab" {
+            let model = self.model.borrow();
+            let tunnel_tab_order = model.workspace == Workspace::Tunnel
+                && model.frp.pending_confirm.is_none()
+                && model.keys.profile_dialog.is_none()
+                && model.keys.profile_dropdown.is_none()
+                && model.sessions.dialog.is_none()
+                && self.session_confirm.is_none()
+                && self.session_overlay.is_none()
+                && !self.notifications_open;
+            drop(model);
+            if tunnel_tab_order {
+                if event.keystroke.modifiers.shift {
+                    window.focus_prev(cx);
+                } else {
+                    window.focus_next(cx);
+                }
+                cx.stop_propagation();
+                self.sync_tunnel_focus_state(window, cx);
+                cx.notify();
+                return;
+            }
+        }
         if event.keystroke.key.as_str() == "escape" {
             let had_dialog = self.model.borrow().keys.profile_dialog.is_some();
             if self.handle_escape() {
@@ -1021,6 +1075,9 @@ impl AppView {
                 }
                 view.persist_notifications_if_needed();
                 view.flush_model_requests(cx);
+            });
+            let _ = this.update_in(cx, |view, window, cx| {
+                view.reconcile_frp_focus(window, cx);
             });
         })
         .detach();
@@ -1266,15 +1323,231 @@ impl AppView {
         self.send_spec(cx, AppModel::frp_refresh_request());
     }
 
-    pub(crate) fn frp_set_tab(&mut self, cx: &mut Context<Self>, tab: FrpTabs) {
+    pub(crate) fn frp_set_tab(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        tab: FrpTabs,
+    ) {
         self.model.borrow_mut().frp.active_tab = tab;
         self.frp_address_focused = None;
+        self.sync_frp_tab_stop(tab);
+        self.focus_frp_tab_handle(window, cx, tab);
         cx.notify();
     }
 
-    pub(crate) fn frp_open_config(&mut self, cx: &mut Context<Self>) {
-        self.model.borrow_mut().frp.active_tab = FrpTabs::Config;
+    pub(crate) fn frp_open_config(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.frp_set_tab(window, cx, FrpTabs::Config);
+    }
+
+    pub(crate) fn root_focus_handle(&self) -> FocusHandle {
+        self.root_focus.clone()
+    }
+
+    pub(crate) fn frp_tab_focus(&self, tab: FrpTabs) -> FocusHandle {
+        self.frp_tab_focus_handles
+            .get(&tab)
+            .cloned()
+            .unwrap_or_else(|| self.root_focus.clone())
+    }
+
+    pub(crate) fn frp_services_history_focus(&self) -> FocusHandle {
+        self.frp_services_history_focus.clone()
+    }
+
+    pub(crate) fn frp_clients_history_focus(&self) -> FocusHandle {
+        self.frp_clients_history_focus.clone()
+    }
+
+    fn sync_frp_tab_stop(&mut self, active: FrpTabs) {
+        if self.frp_tab_stop_tab == Some(active) {
+            return;
+        }
+        for tab in FrpTabs::ALL {
+            if let Some(handle) = self.frp_tab_focus_handles.remove(&tab) {
+                let handle = handle.tab_stop(tab == active);
+                self.frp_tab_focus_handles.insert(tab, handle);
+            }
+        }
+        self.frp_tab_stop_tab = Some(active);
+    }
+
+    fn focus_frp_tab_handle(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        tab: FrpTabs,
+    ) {
+        let handle = self.frp_tab_focus(tab);
+        window.focus(&handle, cx);
+        self.focused_field = None;
+        self.frp_address_focused = None;
+        self.frp_focused = Some(FrpFocusTarget::Tab(tab));
+    }
+
+    fn frp_focus_for(&self, focused: &FocusHandle) -> Option<FrpFocusTarget> {
+        for tab in FrpTabs::ALL {
+            if self
+                .frp_tab_focus_handles
+                .get(&tab)
+                .is_some_and(|handle| handle == focused)
+            {
+                return Some(FrpFocusTarget::Tab(tab));
+            }
+        }
+        if self.frp_services_history_focus == *focused {
+            return Some(FrpFocusTarget::ServicesHistory);
+        }
+        if self.frp_clients_history_focus == *focused {
+            return Some(FrpFocusTarget::ClientsHistory);
+        }
+        None
+    }
+
+    fn frp_focus_from_window(&self, window: &Window, cx: &App) -> Option<FrpFocusTarget> {
+        let focused = window.focused(cx)?;
+        self.frp_focus_for(&focused)
+    }
+
+    /// Keep `focused_field` / `frp_focused` in sync after keyboard Tab moves
+    /// focus inside the Tunnel workspace.
+    fn sync_tunnel_focus_state(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let focused = window.focused(cx);
+        self.frp_focused = focused.as_ref().and_then(|h| self.frp_focus_for(h));
+        if self.frp_focused.is_some() {
+            self.focused_field = None;
+            self.frp_address_focused = None;
+            return;
+        }
+        let field = focused.as_ref().and_then(|handle| {
+            TEXT_FIELDS.iter().copied().find(|id| {
+                self.field_focus
+                    .get(id)
+                    .is_some_and(|candidate| candidate == handle)
+            })
+        });
+        if let Some(field) = field {
+            self.focused_field = Some(field);
+            self.frp_address_focused = None;
+            self.model.borrow_mut().on_field_focused(field);
+            self.flush_model_requests(cx);
+        } else {
+            self.focused_field = None;
+            self.frp_address_focused = None;
+        }
+    }
+
+    pub(crate) fn frp_tab_key(
+        &mut self,
+        tab: FrpTabs,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = event.keystroke.key.as_str();
+        let next = match key {
+            "right" => Some(next_frp_tab(tab, 1)),
+            "left" => Some(next_frp_tab(tab, -1)),
+            _ => None,
+        };
+        if let Some(next) = next {
+            cx.stop_propagation();
+            self.frp_set_tab(window, cx, next);
+        }
+    }
+
+    pub(crate) fn frp_history_focus(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        target: FrpFocusTarget,
+    ) {
+        let handle = match target {
+            FrpFocusTarget::ServicesHistory => self.frp_services_history_focus.clone(),
+            FrpFocusTarget::ClientsHistory => self.frp_clients_history_focus.clone(),
+            FrpFocusTarget::Tab(tab) => self.frp_tab_focus(tab),
+        };
+        window.focus(&handle, cx);
+        self.focused_field = None;
+        self.frp_address_focused = None;
+        self.frp_focused = Some(target);
+    }
+
+    pub(crate) fn frp_toggle_history(
+        &mut self,
+        cx: &mut Context<Self>,
+        target: FrpFocusTarget,
+    ) {
+        match target {
+            FrpFocusTarget::ServicesHistory => {
+                self.model.borrow_mut().frp.toggle_services_history();
+            }
+            FrpFocusTarget::ClientsHistory => {
+                self.model.borrow_mut().frp.toggle_clients_history();
+            }
+            FrpFocusTarget::Tab(_) => return,
+        }
         cx.notify();
+    }
+
+    pub(crate) fn frp_history_key(
+        &mut self,
+        target: FrpFocusTarget,
+        event: &KeyDownEvent,
+        cx: &mut Context<Self>,
+    ) {
+        let key = event.keystroke.key.as_str();
+        if key == "enter" || key == "space" {
+            // Swallow the key so Space never scrolls the workspace, and ignore
+            // key-repeat so holding Enter/Space toggles exactly once.
+            cx.stop_propagation();
+            if !event.is_held {
+                self.frp_toggle_history(cx, target);
+            }
+        }
+    }
+
+    /// Move focus back to the selected tab when a refresh or state change
+    /// removes the history entry that currently owns keyboard focus.
+    pub(crate) fn reconcile_frp_focus(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let active = self.model.borrow().frp.active_tab;
+        self.sync_frp_tab_stop(active);
+        let focused = window.focused(cx);
+        let Some(focused) = focused else {
+            self.frp_focused = None;
+            return;
+        };
+        let in_tunnel = self.model.borrow().workspace == Workspace::Tunnel;
+        if !in_tunnel {
+            self.frp_focused = None;
+            return;
+        }
+        if self.frp_focused != Some(FrpFocusTarget::Tab(active)) {
+            let services_visible = {
+                let m = self.model.borrow();
+                in_tunnel
+                    && m.frp.active_tab == FrpTabs::Services
+                    && !m.frp.history_proxies().is_empty()
+            };
+            let clients_visible = {
+                let m = self.model.borrow();
+                in_tunnel
+                    && m.frp.active_tab == FrpTabs::Clients
+                    && !m.frp.history_clients().is_empty()
+            };
+            let stale_services =
+                self.frp_services_history_focus == focused && !services_visible;
+            let stale_clients = self.frp_clients_history_focus == focused && !clients_visible;
+            if stale_services || stale_clients {
+                self.focus_frp_tab_handle(window, cx, active);
+                return;
+            }
+        }
+        self.frp_focused = self.frp_focus_for(&focused);
     }
 
     pub(crate) fn frp_toggle_tls_force(&mut self, cx: &mut Context<Self>) {
@@ -1917,10 +2190,23 @@ impl Render for AppView {
             self.control_bounds.borrow_mut().clear();
         }
         self.ensure_appearance_observer(window, cx);
+        let focus_missing = match window.focused(cx) {
+            None => true,
+            Some(handle) => !handle.is_rendered(window),
+        };
+        if focus_missing {
+            let root_focus = self.root_focus.clone();
+            window.focus(&root_focus, cx);
+        }
         self.persist_notifications_if_needed();
         let reveal_more = self.apply_pending_row_reveal();
         if reveal_more {
             cx.notify();
+        }
+        {
+            let active_tab = self.model.borrow().frp.active_tab;
+            self.sync_frp_tab_stop(active_tab);
+            self.frp_focused = self.frp_focus_from_window(window, cx);
         }
         let model = self.snapshot();
         let theme = self.theme_state.theme.clone();
@@ -1989,7 +2275,13 @@ impl Render for AppView {
             .flex()
             .flex_col()
             .overflow_hidden()
-            .child(views::shell::page_header(self, &model, &theme, cx))
+            .child(views::shell::page_header(
+                self,
+                &model,
+                &theme,
+                window_width,
+                cx,
+            ))
             .child(toasts)
             .child(workspace_body);
 
