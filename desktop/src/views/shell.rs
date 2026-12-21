@@ -399,23 +399,9 @@ pub(crate) fn page_header(
     let ws = model.workspace;
     let mut actions = div().flex().flex_row().items_center().gap(px(8.0)).flex_none();
     match ws {
-        Workspace::Overview => {
-            actions = actions
-                .child(
-                    div()
-                        .flex_none()
-                        .text_size(px(10.5))
-                        .text_color(rgb(theme.text_faint))
-                        .child("自动更新中"),
-                )
-                .child(
-                    div()
-                        .flex_none()
-                        .text_size(px(10.5))
-                        .text_color(rgb(theme.border))
-                        .child("｜"),
-                );
-        }
+        // Overview/Tunnel/History refresh in the background without routine
+        // header copy or a dedicated refresh icon; only the shared bell stays.
+        Workspace::Overview | Workspace::Tunnel | Workspace::History => {}
         Workspace::Keys => {
             actions = actions
                 .child(view.record_control_flex_none(
@@ -433,7 +419,6 @@ pub(crate) fn page_header(
                     .on_click(cx.listener(|view, _, _, cx| view.toggle_key_wizard(cx))),
                 ));
         }
-        Workspace::Tunnel => {}
         Workspace::Settings => {
             actions = actions
                 .child(view.record_control_flex_none(
@@ -447,7 +432,6 @@ pub(crate) fn page_header(
                         .on_click(cx.listener(|view, _, _, cx| view.settings_save(cx))),
                 ));
         }
-        Workspace::History => {}
     }
     let unread = model.notifications.unread_count();
     view.record_icon_hint("notifications-bell", "消息中心");

@@ -87,6 +87,13 @@ fn model_json(m: &AppModel) -> Value {
     let mcp_status = crate::model::overview::mcp_status_view(m);
     let browser_check = crate::model::overview::browser_check_view(m, overview_offset);
     let frp_card = crate::model::overview::frp_card_view(m, overview_offset);
+    let risk = crate::model::network_mode_risk(
+        m.overview
+            .status
+            .as_ref()
+            .map(|s| s.network_mode.as_str())
+            .unwrap_or("loopback"),
+    );
     let toast_ids: Vec<u64> = m
         .notifications
         .toasts(m.now_unix_ms())
@@ -159,6 +166,9 @@ fn model_json(m: &AppModel) -> Value {
                 "mcp_stale_time": crate::model::overview::mcp_stale_time(m, overview_offset),
                 "browser_label": browser_check.label,
                 "browser_compatible": browser_check.compatible,
+                "risk_mode": risk.mode,
+                "risk_label": risk.short_label(),
+                "risk_level": format!("{:?}", risk.level),
                 "frp_status_label": frp_card.status_label,
                 "frp_tone": format!("{:?}", frp_card.tone),
                 "frp_stale": frp_card.stale,
@@ -1146,7 +1156,16 @@ fn window_theme_json(window: &WindowHandle<AppView>, cx: &mut VisualTestAppConte
     window
         .read_with(cx, |view, _cx| {
             let icon_hints = view.icon_hints.borrow().clone();
+            let palette = view.theme();
             json!({
+                "palette": {
+                    "surface": palette.surface,
+                    "success": palette.success,
+                    "warning": palette.warning,
+                    "danger": palette.danger,
+                    "text": palette.text,
+                    "text_muted": palette.text_muted,
+                },
                 "preference": view.theme_preference().as_str(),
                 "mode": view.theme_mode().as_str(),
                 "system_mode": view.system_mode().as_str(),

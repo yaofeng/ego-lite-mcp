@@ -249,38 +249,27 @@ pub(crate) fn render(
                 .on_click(cx.listener(|view, _, _, cx| view.copy_url(cx))),
         ));
 
-    let (risk_fg, risk_bg, risk_border) = match risk.level {
-        RiskLevel::Info => (theme.text_muted, theme.surface_alt, theme.border),
-        RiskLevel::Warning => (theme.warning, theme.warning_soft, theme.warning_border),
-        RiskLevel::Danger => (theme.danger, theme.danger_soft, theme.danger),
+    let risk_color = match risk.level {
+        RiskLevel::Info => theme.success,
+        RiskLevel::Warning => theme.warning,
+        RiskLevel::Danger => theme.danger,
     };
     let risk_el = view.record_control_in_wrapper(
         "overview-service-mcp-risk",
-        div().w_full().min_w(px(0.0)).flex().flex_col(),
+        div().flex_none().flex().flex_row().items_center(),
         div()
-            .w_full()
-            .min_w(px(0.0))
-            .px(px(10.0))
-            .py(px(8.0))
-            .rounded(px(9.0))
-            .bg(rgb(risk_bg))
-            .border_1()
-            .border_color(rgb(risk_border))
-            .child(
-                div()
-                    .w_full()
-                    .min_w(px(0.0))
-                    .whitespace_normal()
-                    .text_size(px(11.5))
-                    .text_color(rgb(risk_fg))
-                    .child(format!("{} · {}", risk.title, risk.body)),
-            ),
+            .flex_none()
+            .whitespace_nowrap()
+            .text_size(px(11.0))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(rgb(risk_color))
+            .child(risk.short_label()),
     );
 
     let browser_color = tone_color(theme, browser.tone);
     let browser_el = view.record_control_in_wrapper(
         "overview-browser-check",
-        div().w_full().min_w(px(0.0)).flex().flex_col(),
+        div().flex_1().min_w(px(0.0)).flex().flex_col(),
         div()
             .w_full()
             .min_w(px(0.0))
@@ -306,6 +295,16 @@ pub(crate) fn render(
                     .child(browser.label.clone()),
             ),
     );
+    let browser_row = div()
+        .w_full()
+        .min_w(px(0.0))
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(8.0))
+        .child(browser_el)
+        .child(risk_el);
 
     let mut mcp_body = div()
         .w_full()
@@ -321,8 +320,7 @@ pub(crate) fn render(
         .child(mcp_title_row)
         .child(mcp_meta)
         .child(mcp_url_row)
-        .child(risk_el)
-        .child(browser_el);
+        .child(browser_row);
     if mcp_stale {
         mcp_body = mcp_body.child(
             div()

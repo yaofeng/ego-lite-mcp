@@ -72,6 +72,21 @@ def rgb_tuple(v):
     return ((v >> 16) & 255, (v >> 8) & 255, v & 255)
 
 
+def wcag_contrast(fg, bg):
+    """WCAG 2.1 relative-luminance contrast ratio for two 0xRRGGBB colors."""
+    def linear(channel):
+        c = channel / 255.0
+        return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+
+    def luminance(value):
+        r, g, b = rgb_tuple(value)
+        return 0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
+
+    a, b = luminance(fg), luminance(bg)
+    hi, lo = max(a, b), min(a, b)
+    return (hi + 0.05) / (lo + 0.05)
+
+
 def close_rgb(a, b, tol=5):
     return abs(a[0] - b[0]) <= tol and abs(a[1] - b[1]) <= tol and abs(a[2] - b[2]) <= tol
 
@@ -3773,15 +3788,23 @@ class Runner:
                 d.quit()
 
     def run_overview_service_cards(self, fixture):
-        """PPY-54: dual service cards, aligned status/metrics dividers for
-        long wrapped copy, FRP disabled and stale states, plus nav-return
-        immediate refresh and FRP card actions."""
+        """PPY-54: dual service cards, compact coloured risk label beside the
+        browser check (AA readable in light/dark, no narrow overflow), aligned
+        status/metrics dividers for long wrapped copy, FRP disabled/stale
+        states, reduced card height, plus nav-return immediate refresh and FRP
+        card actions."""
         base = json.loads(Path(fixture).read_text(encoding="utf-8"))
         long_error = (
             "启动失败：listen tcp 127.0.0.1:7000: bind: address already in use；"
             "端口仍被其他进程占用，请停止占用该端口的进程并确认 TLS 强制配置后重试。"
             "错误详情：无法绑定监听端口，frps 未开始监听，客户端接入将失败。"
         )
+        risk_cases = {
+            "loopback": ("低风险｜本地回环", "Info", "success"),
+            "vpn": ("中风险｜VPN/内网明文", "Warning", "warning"),
+            "reverse_proxy": ("中风险｜HTTPS 反向代理", "Warning", "warning"),
+            "dev_plaintext": ("高风险｜局域网明文", "Danger", "danger"),
+        }
 
         def write_variant(name, mutate):
             fx = json.loads(json.dumps(base))
@@ -3858,18 +3881,68 @@ class Runner:
                                    - (frp_card["y1"] - frp_div["y0"])) <= 0.5,
                            {"mcp_divider": mcp_div, "frp_divider": frp_div,
                             "mcp_card": mcp_card, "frp_card": frp_card})
+                self.check(prefix + ".cards_reduced_height",
+                           mcp_card["h"] <= 265.0 and frp_card["h"] <= 265.0,
+                           {"mcp_h": mcp_card["h"], "frp_h": frp_card["h"],
+                            "baseline_h": 281.0})
             else:
                 self.check(prefix + ".cards_stacked",
                            frp_card["y0"] >= mcp_card["y1"] - 0.5
                            and abs(mcp_card["x0"] - frp_card["x0"]) <= 0.5
                            and abs(mcp_card["w"] - frp_card["w"]) <= 0.5,
                            {"mcp": mcp_card, "frp": frp_card})
+                self.check(prefix + ".cards_reduced_height",
+                           mcp_card["h"] <= 265.0 and frp_card["h"] <= 265.0,
+                           {"mcp_h": mcp_card["h"], "frp_h": frp_card["h"],
+                            "baseline_mcp_h": 281.0})
             for name, div, card in (("mcp", mcp_div, mcp_card), ("frp", frp_div, frp_card)):
                 self.check(prefix + ".%s_divider_inside_card" % name,
                            div["x0"] >= card["x0"] - 0.5 and div["x1"] <= card["x1"] + 0.5
                            and div["y0"] >= card["y0"] and div["y1"] <= card["y1"]
                            and 55.0 <= (card["y1"] - div["y0"]) <= 80.0,
                            {"divider": div, "card": card})
+
+        def check_risk_row(prefix, st, cb, W, H, mode):
+            label, level, token = risk_cases[mode]
+            sc = (st.get("overview") or {}).get("service_cards") or {}
+            palette = (st.get("theme") or {}).get("palette") or {}
+            surface = palette.get("surface")
+            fg = palette.get(token)
+            ratio = (wcag_contrast(fg, surface)
+                     if isinstance(fg, int) and isinstance(surface, int) else None)
+            card = cb.get("overview-service-card-mcp")
+            browser = cb.get("overview-browser-check")
+            risk = cb.get("overview-service-mcp-risk")
+            divider = cb.get("overview-service-mcp-divider")
+            self.check(prefix + ".risk_label_copy_and_level",
+                       sc.get("risk_mode") == mode
+                       and sc.get("risk_label") == label
+                       and sc.get("risk_level") == level,
+                       {"risk_mode": sc.get("risk_mode"),
+                        "risk_label": sc.get("risk_label"),
+                        "risk_level": sc.get("risk_level")})
+            self.check(prefix + ".risk_label_contrast_" + token,
+                       ratio is not None and ratio >= 4.5,
+                       {"level": level, "token": token, "fg": fg,
+                        "surface": surface, "ratio": ratio})
+            self.check(prefix + ".risk_label_same_row_right_of_browser",
+                       bool(card) and bool(browser) and bool(risk) and bool(divider)
+                       and risk["w"] > 0.0 and 8.0 <= risk["h"] <= 22.0
+                       and browser["x0"] >= card["x0"] + 15.0
+                       and risk["x0"] >= browser["x1"] - 0.5
+                       and risk["x0"] - browser["x1"] <= 12.0
+                       and abs((risk["y0"] + risk["y1"]) / 2.0
+                               - (browser["y0"] + browser["y1"]) / 2.0) <= 2.0
+                       and risk["x1"] <= card["x1"] - 15.5
+                       and risk["x1"] >= card["x1"] - 20.0
+                       and risk["x0"] >= card["x0"] + 15.0
+                       and risk["y0"] >= card["y0"]
+                       and risk["y1"] <= divider["y0"] + 0.5
+                       and risk["x1"] <= W - 6.0 + 0.5
+                       and risk["y1"] <= H - 6.0 + 0.5,
+                       {"risk": risk, "browser": browser, "card": card,
+                        "divider": divider, "W": W, "H": H})
+            return sc
 
         # ---- Default running/idle fixture ----
         prefix = "overview.service_cards.default"
@@ -3909,10 +3982,35 @@ class Runner:
                        and sc.get("frp_current_connections") == 0,
                        {"service_cards": sc})
             check_cards(prefix, cb, 1280, True)
+            mcp_card_b = cb.get("overview-service-card-mcp")
+            frp_card_b = cb.get("overview-service-card-frp")
+            mcp_div_b = cb.get("overview-service-mcp-divider")
+            self.check(prefix + ".cards_height_reduced_from_baseline",
+                       bool(mcp_card_b) and bool(frp_card_b) and bool(mcp_div_b)
+                       and mcp_card_b["h"] <= 230.0 and frp_card_b["h"] <= 230.0
+                       and mcp_div_b["y0"] <= 240.0,
+                       {"mcp_h": (mcp_card_b or {}).get("h"),
+                        "frp_h": (frp_card_b or {}).get("h"),
+                        "divider_y": (mcp_div_b or {}).get("y0"),
+                        "baseline_h": 281.0, "baseline_divider_y": 292.0})
+            check_risk_row(prefix + ".light", st, cb, 1280, 800, "loopback")
             p = shots_dir / "overview-service-cards-1280x800.png"
             r = d.shot(str(p))
             self.check(prefix + ".screenshot_dims", r.get("dims") == [2560, 1600], r)
             self.artifacts.setdefault("overview_service_screenshots", []).append(p.name)
+
+            # Dark theme: same compact label, AA contrast on the dark surface.
+            d.theme("dark")
+            st_dark = d.state()
+            cb_dark = d.layout().get("control_bounds") or {}
+            check_cards(prefix + ".dark", cb_dark, 1280, True)
+            check_risk_row(prefix + ".dark", st_dark, cb_dark, 1280, 800, "loopback")
+            p_dark = shots_dir / "overview-service-cards-dark-1280x800.png"
+            r_dark = d.shot(str(p_dark))
+            self.check(prefix + ".dark.screenshot_dims",
+                       r_dark.get("dims") == [2560, 1600], r_dark)
+            self.artifacts.setdefault("overview_service_screenshots", []).append(p_dark.name)
+            d.theme("light")
 
             # Returning to Overview refreshes all visible data immediately.
             seq0 = st["model_meta"]["next_request_seq"]
@@ -3940,8 +4038,8 @@ class Runner:
         finally:
             d.quit()
 
-        # ---- Long wrapped explanation copy ----
-        for W, H in ((1280, 800), (1000, 800), (760, 800)):
+        # ---- Long wrapped explanation copy + long-risk short label ----
+        for W, H in ((1280, 800), (1000, 800), (760, 800), (720, 800)):
             prefix = "overview.service_cards.wrap.%dx%d" % (W, H)
             d, _ = self.start_fixture(wrap_path, "overview", "overview-wrap-%dx%d" % (W, H),
                                       width=W, height=H)
@@ -3951,11 +4049,12 @@ class Runner:
                 cb = d.layout().get("control_bounds") or {}
                 sc = (st.get("overview") or {}).get("service_cards") or {}
                 check_cards(prefix, cb, W, W >= 1000)
+                check_risk_row(prefix + ".light", st, cb, W, H, "dev_plaintext")
                 risk = cb.get("overview-service-mcp-risk")
                 frp_body = cb.get("overview-service-frp-body")
-                self.check(prefix + ".copy_wraps_multi_line",
+                self.check(prefix + ".frp_copy_wraps_and_risk_is_short_label",
                            bool(risk) and bool(frp_body)
-                           and risk["h"] >= 40.0 and frp_body["h"] >= 70.0,
+                           and 8.0 <= risk["h"] <= 22.0 and frp_body["h"] >= 70.0,
                            {"risk": risk, "frp_body": frp_body})
                 self.check(prefix + ".frp_failed_withdraws_numbers",
                            sc.get("frp_status_label") == "启动失败"
@@ -3975,6 +4074,47 @@ class Runner:
                     p = shots_dir / "overview-service-cards-stacked-760x800.png"
                     r = d.shot(str(p))
                     self.check(prefix + ".screenshot_dims", r.get("dims") == [1520, 1600], r)
+                    self.artifacts.setdefault("overview_service_screenshots", []).append(p.name)
+                # Dark theme at every width: contrast + narrow overflow.
+                d.theme("dark")
+                st_d = d.state()
+                cb_d = d.layout().get("control_bounds") or {}
+                check_cards(prefix + ".dark", cb_d, W, W >= 1000)
+                check_risk_row(prefix + ".dark", st_d, cb_d, W, H, "dev_plaintext")
+                if W == 1280:
+                    p_d = shots_dir / "overview-service-cards-wrap-dark-1280x800.png"
+                    r_d = d.shot(str(p_d))
+                    self.check(prefix + ".dark.screenshot_dims",
+                               r_d.get("dims") == [2560, 1600], r_d)
+                    self.artifacts.setdefault("overview_service_screenshots", []).append(p_d.name)
+                if W == 760:
+                    p_d = shots_dir / "overview-service-cards-stacked-dark-760x800.png"
+                    r_d = d.shot(str(p_d))
+                    self.check(prefix + ".dark.screenshot_dims",
+                               r_d.get("dims") == [1520, 1600], r_d)
+                    self.artifacts.setdefault("overview_service_screenshots", []).append(p_d.name)
+            finally:
+                d.quit()
+
+        # ---- VPN and reverse-proxy medium-risk labels (light + dark) ----
+        for mode in ("vpn", "reverse_proxy"):
+            path = write_variant("risk-" + mode,
+                                 lambda fx, mode=mode: fx["status"].__setitem__(
+                                     "network_mode", mode))
+            prefix = "overview.service_cards.risk.%s" % mode
+            d, _ = self.start_fixture(path, "overview", "overview-risk-" + mode,
+                                      width=1280, height=800)
+            try:
+                d.theme("light")
+                st = d.state()
+                cb = d.layout().get("control_bounds") or {}
+                check_cards(prefix + ".light", cb, 1280, True)
+                check_risk_row(prefix + ".light", st, cb, 1280, 800, mode)
+                d.theme("dark")
+                st_d = d.state()
+                cb_d = d.layout().get("control_bounds") or {}
+                check_cards(prefix + ".dark", cb_d, 1280, True)
+                check_risk_row(prefix + ".dark", st_d, cb_d, 1280, 800, mode)
             finally:
                 d.quit()
 
@@ -3989,6 +4129,7 @@ class Runner:
                 cb = d.layout().get("control_bounds") or {}
                 sc = (st.get("overview") or {}).get("service_cards") or {}
                 check_cards(prefix, cb, W, W >= 1000)
+                check_risk_row(prefix + ".light", st, cb, W, H, "loopback")
                 self.check(prefix + ".frp_disabled_hides_numbers_with_settings_link",
                            sc.get("frp_status_label") == "未启用"
                            and sc.get("frp_tone") == "Neutral"
@@ -4035,6 +4176,7 @@ class Runner:
                 cb = d.layout().get("control_bounds") or {}
                 sc = (st.get("overview") or {}).get("service_cards") or {}
                 check_cards(prefix, cb, W, W >= 1000)
+                check_risk_row(prefix + ".light", st, cb, W, H, "loopback")
                 self.check(prefix + ".frp_stale_keeps_dimmed_values",
                            sc.get("frp_status_label") == "数据已过期"
                            and sc.get("frp_tone") == "Warning"

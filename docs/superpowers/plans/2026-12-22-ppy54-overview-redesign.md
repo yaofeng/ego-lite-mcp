@@ -43,12 +43,12 @@
 ### Task 2: 视图层 — 双服务卡片与页头清理
 
 **Files:**
-- Modify: `desktop/src/views/shell.rs`（Overview 页头 only：移除 `hdr-copy-url`/`hdr-refresh`/停止胶囊，加 faint「自动更新中」，保留铃铛）
+- Modify: `desktop/src/views/shell.rs`（Overview 页头 only：移除 `hdr-copy-url`/`hdr-refresh`/停止胶囊，不显示常规刷新文案/专用图标，保留铃铛）
 - Modify: `desktop/src/views/overview.rs`（重写顶部英雄区与 4 卡片为双服务卡片 + 底部指标区；保留下方会话/最近活动/审批/接入端）
 
 - [ ] 页头 Overview 分支不再渲染 `hdr-copy-url`/`hdr-refresh`/`ov-refresh`；保留 `notifications-bell`。移除 `app.rs` 中不再使用的 `refresh_overview`/`refresh_all`（或确认无引用后删除）。
 - [ ] `overview.rs`：`narrow_cards = window_width < 1000.0`；两卡并排用 `.flex().flex_row().items_stretch().gap(15)`，堆叠用 `.flex().flex_col().gap(15)`；卡片 wrapper `flex_1 min_w(0)`，卡片 `flex_col`、状态区 `.p(16).flex_1().min_w(0)`、指标区固定高度 `h(76)` + `border_t_1` 且记录 `overview-service-mcp-divider`/`overview-service-frp-divider`、卡片 `overview-service-card-*`。
-- [ ] MCP 卡片：标题+状态胶囊（运行中/已暂停/已停止/数据已过期/启动中）、`egomcp · v… · PID … · 活跃子进程 …`、图标按钮 `ov-doctor`/`ov-pause`/`ov-restart`（无 `ov-refresh`）、`overview-url`+`ov-copy-url`、风险提示自动换行（不截断）、浏览器诊断行；指标区 4 列保留控制 id `overview-metric-{sessions,approvals,calls,avg}` 及 `-value/-helper`。
+- [ ] MCP 卡片：标题+状态胶囊（运行中/已暂停/已停止/数据已过期/启动中）、`egomcp · v… · PID … · 活跃子进程 …`、图标按钮 `ov-doctor`/`ov-pause`/`ov-restart`（无 `ov-refresh`）、`overview-url`+`ov-copy-url`、浏览器诊断行与同一行右侧的按风险等级着色短标签（如「低风险｜本地回环」）；指标区 4 列保留控制 id `overview-metric-{sessions,approvals,calls,avg}` 及 `-value/-helper`。
 - [ ] FRP 卡片：标题+状态胶囊、说明主副文案（运行空闲/暂无客户端/未启用/启动中/已停止/启动失败/数据过期）、动作链接 `overview-frp-settings-link`（打开内网穿透配置页）或 `overview-frp-details-link`（切到内网穿透）、指标区 3 列 `overview-frp-metric-{online,registered,connections}` + `-value`（`—` 占位、stale 淡化）。
 - [ ] 下方主区域沿用现有布局与 id，窄窗 `window_width < 925` 堆叠保持。
 - [ ] `cargo check --manifest-path desktop/Cargo.toml --all-targets` 通过。
