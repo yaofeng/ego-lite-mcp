@@ -19,10 +19,12 @@ pub mod shell;
 use gpui::{
     Bounds, ClickEvent, Context, Div, ElementId, ElementInputHandler, FontWeight, KeyDownEvent,
     MouseButton, Pixels, Render, Rgba, SharedString, ShapedLine, Stateful, TextAlign, TextRun,
-    Window, canvas, div, fill, point, prelude::*, px, rgb, size,
+    Window, canvas, div, fill, point, prelude::*, px, rgb,
 };
 
-use crate::app::{AppView, FieldGeometry, FieldRef, TEXT_CARET_WIDTH};
+use crate::app::{
+    AppView, FieldGeometry, FieldRef, TEXT_CARET_PAINT_WIDTH, caret_paint_bounds,
+};
 use crate::model::{AppModel, RiskLevel, StatusTone, TextFieldId};
 use crate::text_edit::{self, FieldEdit};
 use crate::theme::Theme;
@@ -264,6 +266,8 @@ fn with_alpha(hex: u32, alpha: f32) -> Rgba {
 struct TextInputOverlayPrepaint {
     line: ShapedLine,
     line_height: Pixels,
+    font_size: Pixels,
+    run: TextRun,
     value: String,
     scroll_x: Pixels,
     cursor_x: Pixels,
@@ -321,7 +325,7 @@ pub(crate) fn text_input_overlay(
             };
             let line = window
                 .text_system()
-                .shape_line(display, font_size, &[run], None);
+                .shape_line(display, font_size, &[run.clone()], None);
 
             let state = prepaint_entity.read(cx);
             let is_active = state.active_field_ref() == Some(field);
@@ -334,7 +338,7 @@ pub(crate) fn text_input_overlay(
             let cursor_byte = cursor_edit
                 .map(|e| text_edit::clamp_boundary(&value, e.cursor_offset()))
                 .unwrap_or(value.len());
-            let visible_width = (bounds.size.width - px(TEXT_CARET_WIDTH)).max(px(0.0));
+            let visible_width = (bounds.size.width - px(TEXT_CARET_PAINT_WIDTH)).max(px(0.0));
             let max_scroll = (line.width() - visible_width).max(px(0.0));
             let mut scroll_x = px(0.0);
             if is_active && !value.is_empty() {
@@ -371,6 +375,8 @@ pub(crate) fn text_input_overlay(
             TextInputOverlayPrepaint {
                 line,
                 line_height,
+                font_size,
+                run,
                 value: value.clone(),
                 scroll_x,
                 cursor_x,
@@ -388,6 +394,9 @@ pub(crate) fn text_input_overlay(
                         bounds,
                         value: prepaint.value.clone(),
                         scroll_x: prepaint.scroll_x,
+                        line_height: prepaint.line_height,
+                        font_size: prepaint.font_size,
+                        run: prepaint.run.clone(),
                     },
                 );
             });
@@ -440,14 +449,12 @@ pub(crate) fn text_input_overlay(
                 }
 
                 if focus.is_focused(window) {
-                    let max_x = (bounds.right() - px(TEXT_CARET_WIDTH)).max(bounds.left());
-                    let x = (bounds.left() + prepaint.cursor_x).clamp(bounds.left(), max_x);
-                    let top = bounds.top() + px(1.0);
-                    let bottom = (bounds.bottom() - px(1.0)).max(top + px(1.0));
-                    window.paint_quad(fill(
-                        Bounds::new(point(x, top), size(px(TEXT_CARET_WIDTH), bottom - top)),
-                        caret_color,
-                    ));
+                    let caret_bounds = caret_paint_bounds(
+                        bounds,
+                        prepaint.line_height,
+                        bounds.left() + prepaint.cursor_x,
+                    );
+                    window.paint_quad(fill(caret_bounds, caret_color));
                 }
             }
         },

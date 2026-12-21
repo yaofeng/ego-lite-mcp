@@ -28,7 +28,7 @@ use std::ops::Range;
 use gpui::{
     App, Bounds, ClipboardItem, Context, Entity, EntityInputHandler, FocusHandle, Global,
     KeyDownEvent, Pixels, Point, QuitMode, Render, ScrollHandle, ShapedLine, Subscription,
-    TitlebarOptions, UTF16Selection, Window, WindowAppearance, WindowBounds, WindowHandle,
+    TextRun, TitlebarOptions, UTF16Selection, Window, WindowAppearance, WindowBounds, WindowHandle,
     WindowId, WindowOptions, div, point, prelude::*, px, rgb, size,
 };
 use crate::text_edit::{self, FieldEdit};
@@ -72,6 +72,10 @@ pub(crate) struct SettingsHostInputMetrics {
     pub(crate) scroll_x: f32,
     pub(crate) text_width: f32,
     pub(crate) view_width: f32,
+    /// Shaping inputs from the last paint, used to re-shape restored text
+    /// after cancelling IME composition on the same click event.
+    pub(crate) font_size: Pixels,
+    pub(crate) run: TextRun,
 }
 
 const TEXT_FIELDS: [TextFieldId; 25] = [
@@ -205,9 +209,32 @@ impl FieldRef {
     }
 }
 
-/// Width reserved for the painted caret so horizontal scrolling keeps the
-/// insertion point fully visible inside the input viewport.
-pub(crate) const TEXT_CARET_WIDTH: f32 = 2.0;
+/// Painted insertion-caret width in logical pixels. This is a paint-only
+/// metric: click positioning uses the full field geometry and the IME
+/// candidate anchor uses `FieldGeometry::bounds_for_byte_range`.
+pub(crate) const TEXT_CARET_PAINT_WIDTH: f32 = 1.0;
+/// Painted insertion-caret height as a fraction of the shaped text line height.
+pub(crate) const TEXT_CARET_PAINT_HEIGHT_RATIO: f32 = 0.75;
+
+/// Compute the painted insertion-caret rectangle from the shaped line height
+/// and insertion point. Kept separate from click hit-testing and IME candidate
+/// anchoring so changing its visual size cannot move either of those.
+pub(crate) fn caret_paint_bounds(
+    bounds: Bounds<Pixels>,
+    line_height: Pixels,
+    cursor_left: Pixels,
+) -> Bounds<Pixels> {
+    let width = px(TEXT_CARET_PAINT_WIDTH);
+    let x = cursor_left.clamp(bounds.left(), (bounds.right() - width).max(bounds.left()));
+    let line_height = if line_height > px(0.0) {
+        line_height
+    } else {
+        bounds.size.height
+    };
+    let caret_height = (line_height * TEXT_CARET_PAINT_HEIGHT_RATIO).min(bounds.size.height);
+    let top = bounds.top() + (bounds.size.height - caret_height) / 2.0;
+    Bounds::new(point(x, top), size(width, caret_height))
+}
 
 /// Painted geometry of one text input, refreshed on every paint.
 #[derive(Clone)]
@@ -220,11 +247,19 @@ pub(crate) struct FieldGeometry {
     pub(crate) value: String,
     /// Horizontal scroll offset applied to the single-line text in `bounds`.
     pub(crate) scroll_x: Pixels,
+    /// Shaped text line height, used only for painted caret geometry.
+    pub(crate) line_height: Pixels,
+    /// Shaping inputs from the last paint, used to re-shape restored text
+    /// when a click cancels an unconfirmed IME pre-edit.
+    pub(crate) font_size: Pixels,
+    pub(crate) run: TextRun,
 }
 
 impl FieldGeometry {
     /// Clamp a byte range's horizontal extent into the visible viewport,
-    /// applying the current horizontal scroll offset.
+    /// applying the current horizontal scroll offset. The result spans the
+    /// full text-line height and is the IME candidate-window anchor; it is
+    /// independent of the painted caret width/height.
     pub(crate) fn bounds_for_byte_range(
         &self,
         range: Range<usize>,
@@ -245,7 +280,20 @@ impl FieldGeometry {
         )
     }
 
+    /// Painted caret rectangle for `cursor_byte`, using the shared paint-only
+    /// sizing rules (1 logical px wide, 75% of line height, vertically centered).
+    pub(crate) fn caret_paint_bounds(
+        &self,
+        cursor_byte: usize,
+        element_bounds: Bounds<Pixels>,
+    ) -> Bounds<Pixels> {
+        let cursor_left = element_bounds.left() + self.line.x_for_index(cursor_byte) - self.scroll_x;
+        caret_paint_bounds(element_bounds, self.line_height, cursor_left)
+    }
+
     /// Map a window-space point inside the input to a UTF-8 byte offset.
+    /// Uses the full field geometry and is independent of the painted caret
+    /// width and height.
     pub(crate) fn byte_index_for_point(&self, value: &str, position: Point<Pixels>) -> Option<usize> {
         if value.is_empty() {
             return Some(0);
@@ -903,22 +951,48 @@ impl AppView {
     }
 
     /// Map a click position over the custom listen-host input to a byte
-    /// cursor index using the last painted shaped line and scroll offset.
-    pub(crate) fn settings_host_cursor_at(&self, position: Point<Pixels>) -> Option<usize> {
+    /// cursor index using the current model text and the last painted scroll
+    /// offset. When a click cancels an unconfirmed pre-edit, the last painted
+    /// line still contains the pre-edit text, so re-shape the restored text
+    /// with the same style before resolving the clicked byte.
+    pub(crate) fn settings_host_cursor_at(
+        &self,
+        position: Point<Pixels>,
+        window: &Window,
+    ) -> Option<usize> {
         let current = self.model.borrow().settings.form.listen_host.clone();
         let metrics = self.settings_host_input_metrics.borrow();
         let metrics = metrics.as_ref()?;
-        if metrics.text != current {
-            return None;
-        }
         if current.is_empty() {
             return Some(0);
         }
+        let display_text = if current.contains('\n') || current.contains('\r') {
+            current
+                .chars()
+                .map(|ch| if matches!(ch, '\n' | '\r') { ' ' } else { ch })
+                .collect::<String>()
+        } else {
+            current.clone()
+        };
+        let reshaped;
+        let line = if metrics.text == display_text {
+            &metrics.line
+        } else {
+            let mut run = metrics.run.clone();
+            run.len = display_text.len();
+            reshaped = window.text_system().shape_line(
+                display_text.into(),
+                metrics.font_size,
+                &[run],
+                None,
+            );
+            &reshaped
+        };
         let left = metrics.content_bounds.left().as_f32();
         let right = metrics.content_bounds.right().as_f32();
         let click_x = position.x.as_f32().clamp(left, right);
         let local_x = px(click_x - left + metrics.scroll_x);
-        Some(metrics.line.closest_index_for_x(local_x))
+        Some(line.closest_index_for_x(local_x))
     }
 
     fn render_settings_host_dropdown_overlay(
@@ -1120,13 +1194,35 @@ impl AppView {
         window.notify_text_selection_changed(&focus);
     }
 
-    fn index_for_field_point(&self, field: FieldRef, position: Point<Pixels>) -> Option<usize> {
+    fn index_for_field_point(
+        &self,
+        field: FieldRef,
+        position: Point<Pixels>,
+        window: &Window,
+    ) -> Option<usize> {
         let geometry = self.field_geometries.get(&field)?;
         let value = self.field_ref_value(field);
-        if geometry.value != value {
-            return None;
+        if geometry.value == value {
+            return geometry.byte_index_for_point(&value, position);
         }
-        geometry.byte_index_for_point(&value, position)
+        if value.is_empty() {
+            return Some(0);
+        }
+        // A click that just cancelled an IME pre-edit still has the previous
+        // paint's shaped line. Re-shape the restored text with the same style
+        // and resolve the clicked byte against the current scroll offset so
+        // this same click places the caret correctly.
+        let mut run = geometry.run.clone();
+        run.len = value.len();
+        let line = window.text_system().shape_line(
+            value.clone().into(),
+            geometry.font_size,
+            &[run],
+            None,
+        );
+        let x = position.x - geometry.bounds.left() + geometry.scroll_x;
+        let index = line.closest_index_for_x(x);
+        Some(text_edit::clamp_boundary(&value, index))
     }
 
     fn replace_field_range_model(
@@ -1435,7 +1531,7 @@ impl AppView {
         }
         let was_active = previous == Some(field);
         let caret_offset = caret_from_point.and_then(|(position, _)| {
-            self.index_for_field_point(field, position)
+            self.index_for_field_point(field, position, window)
         });
         let extend_selection = caret_from_point
             .map(|(_, extend)| extend)
@@ -2121,7 +2217,7 @@ impl AppView {
         }
         let was_active = previous == Some(field_ref);
         let caret_offset = caret_from_point.and_then(|(position, _)| {
-            self.index_for_field_point(field_ref, position)
+            self.index_for_field_point(field_ref, position, window)
         });
         let extend_selection = caret_from_point
             .map(|(_, extend)| extend)
@@ -2828,17 +2924,22 @@ impl AppView {
             let cursor_x = raw_cursor_x.map(|x| {
                 x.clamp(
                     g.bounds.left().as_f32(),
-                    (g.bounds.right().as_f32() - TEXT_CARET_WIDTH).max(g.bounds.left().as_f32()),
+                    (g.bounds.right().as_f32() - TEXT_CARET_PAINT_WIDTH)
+                        .max(g.bounds.left().as_f32()),
                 )
             });
-            let caret_bounds = line_matches
-                .then(|| bounds_json(g.bounds_for_byte_range(cursor_byte..cursor_byte, g.bounds)));
+            let caret_bounds =
+                line_matches.then(|| bounds_json(g.caret_paint_bounds(cursor_byte, g.bounds)));
+            let ime_anchor_bounds = line_matches.then(|| {
+                bounds_json(g.bounds_for_byte_range(cursor_byte..cursor_byte, g.bounds))
+            });
             json!({
                 "left": g.bounds.left().as_f32(),
                 "top": g.bounds.top().as_f32(),
                 "right": g.bounds.right().as_f32(),
                 "bottom": g.bounds.bottom().as_f32(),
                 "height": g.bounds.size.height.as_f32(),
+                "line_height": g.line_height.as_f32(),
                 "line_matches": line_matches,
                 "scroll_x": g.scroll_x.as_f32(),
                 "viewport_width": g.bounds.size.width.as_f32(),
@@ -2846,6 +2947,7 @@ impl AppView {
                 "cursor_x": cursor_x,
                 "cursor_x_raw": raw_cursor_x,
                 "caret_bounds": caret_bounds,
+                "ime_anchor_bounds": ime_anchor_bounds,
             })
         });
         json!({

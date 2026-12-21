@@ -254,7 +254,7 @@ fn host_custom_input(
             let run = style.to_run(display_text.len());
             let line = window
                 .text_system()
-                .shape_line(display_text, font_size, &[run], None);
+                .shape_line(display_text, font_size, &[run.clone()], None);
             let text_width = line.width().as_f32();
             let view_width = bounds.size.width.as_f32();
             let caret_x = if value_for_paint.is_empty() {
@@ -289,6 +289,8 @@ fn host_custom_input(
                 scroll_x,
                 text_width,
                 view_width,
+                font_size,
+                run,
             });
             HostInputPaint {
                 line,
@@ -330,7 +332,7 @@ fn host_custom_input(
             MouseButton::Left,
             cx.listener(|view, event: &gpui::MouseDownEvent, window, cx| {
                 view.focus_field(TextFieldId::SettingsHost, window, cx);
-                if let Some(cursor) = view.settings_host_cursor_at(event.position) {
+                if let Some(cursor) = view.settings_host_cursor_at(event.position, window) {
                     let mut model = view.model.borrow_mut();
                     model.settings.form.set_listen_host_cursor(cursor);
                     drop(model);
