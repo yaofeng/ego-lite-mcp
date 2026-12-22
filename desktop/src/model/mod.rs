@@ -34,10 +34,12 @@ pub use keys::{
     PROFILE_UNSUPPORTED_TEXT,
 };
 pub use overview::{
-    ApprovalCardView, ClientCount, OverviewMetrics, SessionRowView, StatusTone,
-    approval_cards, client_counts, compute_metrics_from_stats, format_local_hms,
-    local_day_bounds_ms, local_utc_offset_seconds, metrics as overview_metrics,
-    recent_rows, session_display_title, session_rows, short_token, url_host,
+    ApprovalCardView, BrowserCheckView, ClientCount, FrpCardAction, FrpCardView, OverviewMetrics,
+    SessionRowView, StatusTone, approval_cards, browser_check_view, client_counts,
+    compute_metrics_from_stats, format_local_hms, frp_card_view, frp_current_connections,
+    frp_stale_time, local_day_bounds_ms, local_utc_offset_seconds, mcp_stale_time,
+    mcp_status_view, metrics as overview_metrics, recent_rows, session_display_title,
+    session_rows, short_token, url_host,
 };
 pub use sessions::{
     ApprovalDialog, ApprovalDialogView, ApprovalRecord, SessionDetailTab, SessionRecord,

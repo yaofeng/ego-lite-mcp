@@ -9,8 +9,11 @@ use gpui::{
     img, prelude::*, px, rgb,
 };
 
-use super::{card_bg, error_box, faint, info_box, muted, named_id, secondary_button, status_pill, subheading};
-use crate::app::AppView;
+use super::{
+    card_bg, error_box, faint, info_box, muted, named_id, secondary_button, subheading,
+    text_input_overlay,
+};
+use crate::app::{AppView, FieldRef};
 use crate::model::audit::{
     AUDIT_DECISION_VALUES, AUDIT_STATUS_VALUES, AuditFilterForm, audit_match_count_label,
     audit_status_label,
@@ -60,19 +63,21 @@ fn compact_filter_text_field(
     cx: &mut Context<AppView>,
 ) -> Stateful<Div> {
     let value = model.field_text(id);
-    let focused = view.focused_field == Some(id);
+    let field_ref = FieldRef::Text(id);
+    let focused = view.active_field_ref() == Some(field_ref);
     let focus = view.field_focus(id);
     let empty = value.is_empty();
     let display: gpui::SharedString = if empty {
         placeholder.to_string().into()
     } else {
-        value.into()
+        value.clone().into()
     };
     let text_color = if empty {
         rgb(theme.text_muted)
     } else {
         rgb(theme.text)
     };
+    let display_opacity = if focused { 0.0 } else { 1.0 };
     div()
         .id(gpui::ElementId::Name(gpui::SharedString::from(format!(
             "field-{}",
@@ -81,8 +86,8 @@ fn compact_filter_text_field(
         .track_focus(&focus)
         .on_mouse_down(
             MouseButton::Left,
-            cx.listener(move |view, _: &gpui::MouseDownEvent, window, cx| {
-                view.focus_field(id, window, cx);
+            cx.listener(move |view, event: &gpui::MouseDownEvent, window, cx| {
+                view.focus_field_at(id, event.position, event.modifiers.shift, window, cx);
             }),
         )
         .on_key_down(cx.listener(move |view, event: &KeyDownEvent, window, cx| {
@@ -105,7 +110,24 @@ fn compact_filter_text_field(
         })
         .rounded(px(7.0))
         .cursor_text()
-        .child(div().min_w(px(0.0)).flex_1().truncate().child(display))
+        .child(
+            div()
+                .min_w(px(0.0))
+                .flex_1()
+                .relative()
+                .truncate()
+                .child(
+                    div()
+                        .w_full()
+                        .min_w(px(0.0))
+                        .truncate()
+                        .opacity(display_opacity)
+                        .child(display),
+                )
+                .child(text_input_overlay(
+                    view, cx, field_ref, theme, placeholder, &value,
+                )),
+        )
 }
 
 fn filter_dropdown_control(
@@ -423,12 +445,6 @@ fn stat_tile(label: &str, value: String, tone: StatusTone, theme: &Theme) -> imp
         )
 }
 
-fn local_hms_ms(ts_ms: i64, utc_offset_seconds: i64) -> String {
-    let local = ts_ms / 1000 + utc_offset_seconds;
-    let rem = local.rem_euclid(86_400);
-    format!("{:02}:{:02}:{:02}", rem / 3600, (rem % 3600) / 60, rem % 60)
-}
-
 fn audit_tone(row: &AuditRecord) -> StatusTone {
     if row.decision == "deny" || row.result_status == "denied" {
         StatusTone::Danger
@@ -718,12 +734,12 @@ fn render_filter_toolbar(
             .child(view.record_control_flex_none(
                 "audit-query",
                 super::button("audit-query", "查询", theme)
-                    .on_click(cx.listener(|view, _, _, cx| view.audit_query(cx))),
+                    .on_click(cx.listener(|view, _, window, cx| view.audit_query(window, cx))),
             ))
             .child(view.record_control_flex_none(
                 "audit-clear",
                 secondary_button("audit-clear", "清除", theme)
-                    .on_click(cx.listener(|view, _, _, cx| view.audit_clear_filters(cx))),
+                    .on_click(cx.listener(|view, _, window, cx| view.audit_clear_filters(window, cx))),
             ))
             .child(match_count_block(view, audit.page.total, theme));
         card = card.child(row);
@@ -840,12 +856,12 @@ fn render_filter_toolbar(
             .child(view.record_control_flex_none(
                 "audit-query",
                 super::button("audit-query", "查询", theme)
-                    .on_click(cx.listener(|view, _, _, cx| view.audit_query(cx))),
+                    .on_click(cx.listener(|view, _, window, cx| view.audit_query(window, cx))),
             ))
             .child(view.record_control_flex_none(
                 "audit-clear",
                 secondary_button("audit-clear", "清除", theme)
-                    .on_click(cx.listener(|view, _, _, cx| view.audit_clear_filters(cx))),
+                    .on_click(cx.listener(|view, _, window, cx| view.audit_clear_filters(window, cx))),
             ))
             .child(match_count_block(view, audit.page.total, theme));
         card = card.child(row);
@@ -930,18 +946,32 @@ pub(crate) fn render(
         root = root.child(error_box(err, theme).w_full().min_w(px(0.0)));
     }
 
-    // ---- Realtime header line ----
-    let last_updated = if audit.last_refreshed_ms > 0 {
-        format!("最近更新 {}", local_hms_ms(audit.last_refreshed_ms, offset))
-    } else {
-        "等待刷新".to_string()
-    };
+    // ---- History header line ----
+    let last_updated = audit.last_updated_label(offset);
     let header_meta = if compact_header {
-        last_updated.clone()
+        last_updated
     } else {
         format!("{last_updated} · 最近 500 条")
     };
-    root = root.child(
+    let header_title = view.record_control_flex_none(
+        "history-header-title",
+        subheading("活动历史与会话", theme),
+    );
+    let header_meta_el = view.record_control_in_wrapper(
+        "history-header-meta",
+        div().min_w(px(0.0)).flex(),
+        faint(header_meta, theme).truncate(),
+    );
+    let header_group = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(8.0))
+        .min_w(px(0.0))
+        .child(header_title)
+        .child(header_meta_el);
+    root = root.child(view.record_control_in_wrapper(
+        "history-header-row",
         div()
             .flex_none()
             .w_full()
@@ -951,19 +981,9 @@ pub(crate) fn render(
             .flex_wrap()
             .items_center()
             .justify_between()
-            .gap(px(6.0))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.0))
-                    .min_w(px(0.0))
-                    .child(subheading("活动历史与会话", theme).flex_none())
-                    .child(status_pill("实时", StatusTone::Success, theme).flex_none())
-                    .child(faint(header_meta, theme).truncate()),
-            ),
-    );
+            .gap(px(6.0)),
+        header_group,
+    ));
 
     // ---- Stats tiles ----
     let stats = audit

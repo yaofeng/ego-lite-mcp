@@ -859,6 +859,30 @@ impl FrpState {
         changed
     }
 
+    /// Replace a UTF-8 byte range inside one external address input. Returns
+    /// true when the text changed.
+    pub fn replace_address_range(
+        &mut self,
+        index: usize,
+        field: FrpAddressField,
+        range: std::ops::Range<usize>,
+        replacement: &str,
+    ) -> bool {
+        let Some(addr) = self.form.external_addresses.get_mut(index) else {
+            return false;
+        };
+        let buffer = match field {
+            FrpAddressField::Label => &mut addr.label,
+            FrpAddressField::Host => &mut addr.host,
+            FrpAddressField::Port => &mut addr.port,
+        };
+        let changed = crate::text_edit::replace_in_string(buffer, range, replacement);
+        if changed {
+            self.on_form_edited();
+        }
+        changed
+    }
+
     pub fn field_has_error(&self, field: &str) -> bool {
         self.error_field.as_deref().is_some_and(|f| {
             f == field || f.starts_with(&format!("{field}[")) || f.starts_with(&format!("{field}."))

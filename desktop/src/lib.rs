@@ -14,6 +14,7 @@ pub mod model;
 pub mod notifications;
 pub mod sidecar;
 pub mod sidecar_slot;
+pub mod text_edit;
 pub mod theme;
 pub mod tray_protocol;
 pub mod ui_model;

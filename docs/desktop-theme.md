@@ -47,7 +47,7 @@
 - 壳层：208px 侧栏（品牌、本机工作区卡、四个导航项与待审批角标、ego-browser 连接卡、跟随系统/浅色/深色三态外观选择、版本）；右侧 66px 页头（面包屑/标题/页面操作）；全局横幅保留。
 - 概览：98px 服务英雄卡（状态、版本/pid/活跃子进程、MCP 地址复制、网络模式说明、暂停/恢复/刷新/Doctor/重启）、4 指标卡（活跃会话、待审批、今日调用+成功率、平均耗时+昨日环比；无数据显示 `—`）、活动会话列表（最多展示非终态会话，空态提示）、最近活动（`audit.query limit=5`）、待审批卡（倒计时 + “查看会话”/“审核授权”）、接入端统计。`audit.stats` 今日/昨日按本地日界查询（Unix：`libc::localtime_r` 的 `tm_gmtoff`；Windows：`GetTimeZoneInformation`；无新增第三方日期库依赖）；每 4 次 1.5s 状态轮询（约 6s）刷新，事件触发后台刷新且不覆盖用户操作提示。
 - API Key 与接入端 / 监听与权限：沿用原模型、校验、操作回调与全部 ElementId；仅改为方案 1 卡片布局与主题取色；缺数据时显示空态/占位。
-- 活动历史：统计卡、筛选条、游标分页、记录详情与截图预览、会话/待审批段。
+- 活动历史：统计卡、筛选条、游标分页、记录详情与截图预览、会话/待审批段；标题行不显示常驻「实时」标签，首次取数显示「加载中…」，成功刷新后显示「最近更新 HH:MM:SS · 最近 500 条」，失败时保留更新时间与页内提示。
 - 会话详情：独立子页面（返回保留选中会话、不请求）；标题+状态 pill、摘要条（已持续、调用次数=`audit.session.total`、Profile、脱敏说明；有待审批时显示琥珀倒计时摘要）、四个页签（活动时间线 / 工具调用 / 页面与快照 / 审计详情）及筛选计数、右栏会话信息（当前页面只显示 host+path 去 query）与页面预览（未加载截图时占位“仅临时预览 · 未持久化保存”）。
 - 授权确认框：620px 居中全局模态（遮罩、顶部 5px 琥珀渐变、图标、标题、理由框、5 项详情、蓝底快照提示、倒计时、`拒绝恢复` / `授权并继续`；过期态仅“关闭”）；挂载在根节点最后一层，任何页面/主题切换下保持打开。
 
@@ -98,5 +98,5 @@
   - 侧栏：macOS 使用 34px 顶部保留行（替换原 18px 顶内边距，工作区卡片/导航下移 16px，卡片上沿约 y=95 与概览首卡 y≈94 对齐）；行内左侧留给原生信号灯，右侧为 `drag-sidebar` 热区（108×28，x≈84..192、y≈3..31），避开信号灯、窗口边缘与导航；品牌/导航/底部连接卡-主题切换-版本行在 1100×720 下不重叠不裁切；全屏时保留同样顶部占位，品牌/导航不随信号灯显隐跳动。
   - 页头：标题区 `flex_none`，右侧操作区 `flex_none`，中间为自适应 `drag-header` 热区（`flex_1 + min_w(16) + h44 + mx8`，随标题/按钮实际边界收缩，避开窗口边缘与按钮）；在会话详情中“返回/刷新”仍在正文内，不进入拖拽热区。
   - 拖拽/双击：`window_drag_mouse_down` 在 `click_count >= 2` 时调用 `Window::titlebar_double_click()`（遵循系统 AppleActionOnDoubleClick：填充/缩放还原/最小化/无操作），否则调用 `Window::start_window_move()`；Windows 不绑定这些热区。
-- **验收覆盖**：`acceptance` 的 `layout.control_bounds` 暴露 `drag-sidebar`、`drag-header`、`nav-*` 与页头按钮 `hdr-copy-url/hdr-refresh/keys-refresh/keys-toggle-wizard/settings-refresh/settings-save/sessions-refresh`；`state.drag_events` 记录热区点击（acceptance 构建不触发真实 AppKit 拖拽/缩放）；`scripts/ui-theme-acceptance.py` 的 `shell_chrome.*` 在 1280×800/1100×720 × 亮/暗下断言热区边界与留白、不覆盖页头按钮/侧栏导航、点击导航/各工作区页头按钮生效、拖拽热区命中（单击=move、双击=titlebar_double_click）且不产生额外 IPC。原有主题/草稿/焦点/倒计时/历史滚动/审批/外观断言保留。
+- **验收覆盖**：`acceptance` 的 `layout.control_bounds` 暴露 `drag-sidebar`、`drag-header`、`nav-*` 与页头按钮 `notifications-bell/keys-refresh/keys-toggle-wizard/settings-refresh/settings-save/sessions-refresh`（概览页头自 PPY-54 起仅保留通知铃铛，不再有 `hdr-copy-url/hdr-refresh`，也不显示「自动更新中」等常规刷新文案或专用刷新图标）；活动历史额外暴露 `history-header-title/meta/row` 与 `audit.last_updated_label`，`theme.palette` 暴露 `bg` / `text_faint` / `success_soft` 供标题行对比度与无「实时」胶囊像素检查；`state.drag_events` 记录热区点击（acceptance 构建不触发真实 AppKit 拖拽/缩放）；`scripts/ui-theme-acceptance.py` 的 `shell_chrome.*` 在 1280×800/1100×720 × 亮/暗下断言热区边界与留白、不覆盖页头按钮/侧栏导航、点击导航/各工作区页头按钮生效（概览为铃铛开关消息中心）、拖拽热区命中（单击=move、双击=titlebar_double_click）且不产生额外 IPC；`history_title.*` 在 1280×800 × 亮/暗下验证标题行加载/成功/失败三态、对比度、失败提示位于标题上方并导出 `history-title-{loading,success,failure}-{light,dark}.png`。原有主题/草稿/焦点/倒计时/历史滚动/审批/外观断言保留。
 - **仍需 Intel Mac 实机确认**：原生信号灯实际中心/间距与悬停/失焦外观（GPUI 不暴露按钮几何，`traffic_light_position` 可能需要 ±1–2px 微调）、`drag-sidebar`/`drag-header` 真实拖拽与双击系统偏好动作、全屏进入/退出及悬停显示信号灯时的占位与重贴、原生边缘缩放、强制亮暗下透明标题栏背景；离屏截图只含内容视图，不包含 AppKit 绘制的信号灯。

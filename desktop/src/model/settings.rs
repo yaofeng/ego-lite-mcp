@@ -34,6 +34,20 @@ pub struct NetworkRisk {
     pub body: &'static str,
 }
 
+impl NetworkRisk {
+    /// Compact risk label for surfaces that only have one line (overview card
+    /// browser row). It keeps the level words while colour conveys severity.
+    pub fn short_label(&self) -> &'static str {
+        match self.mode {
+            "loopback" => "低风险｜本地回环",
+            "vpn" => "中风险｜VPN/内网明文",
+            "reverse_proxy" => "中风险｜HTTPS 反向代理",
+            "dev_plaintext" => "高风险｜局域网明文",
+            _ => "高风险｜未知网络模式",
+        }
+    }
+}
+
 pub const NETWORK_MODES: [&str; 4] = ["loopback", "vpn", "reverse_proxy", "dev_plaintext"];
 
 /// Preset listen addresses offered by the settings dropdown, in display order.
@@ -546,6 +560,34 @@ impl SettingsForm {
         self.host_cursor = cursor;
         self.host_select_all = false;
         changed
+    }
+
+    /// Replace a UTF-8 byte range in the custom listen-host draft (IME
+    /// composition/commit, selection replacement and clipboard edits).
+    /// Preset mode ignores edits; custom mode keeps `custom_listen_host` in
+    /// sync with `listen_host`, clears select-all, and stays in custom mode
+    /// even when the result equals a preset address.
+    pub fn replace_listen_host_range(
+        &mut self,
+        range: std::ops::Range<usize>,
+        replacement: &str,
+    ) -> bool {
+        if !self.is_custom_listen_host() {
+            return false;
+        }
+        let mut text = self.listen_host.clone();
+        let range = crate::text_edit::clamp_range(&text, range);
+        let changed = crate::text_edit::replace_in_string(&mut text, range.clone(), replacement);
+        let selection_changed = self.host_select_all;
+        if !changed && !selection_changed {
+            return false;
+        }
+        self.listen_host = text.clone();
+        self.custom_listen_host = Some(text.clone());
+        self.host_select_all = false;
+        self.host_cursor =
+            crate::text_edit::clamp_boundary(&text, range.start.saturating_add(replacement.len()));
+        true
     }
 
     /// Edit the single-line custom listen-host draft. Preset mode ignores
@@ -1065,6 +1107,7 @@ mod tests {
                 RiskLevel::Info,
                 "提示",
                 "低风险：仅本机回环",
+                "低风险｜本地回环",
                 "仅监听回环地址（如 127.0.0.1），只有本机进程可访问 MCP 服务。",
             ),
             (
@@ -1072,6 +1115,7 @@ mod tests {
                 RiskLevel::Warning,
                 "注意",
                 "中风险：VPN/内网明文",
+                "中风险｜VPN/内网明文",
                 "服务将监听非回环地址且使用明文 HTTP；请确保仅在可信 VPN 或内网内可达，并用防火墙限制来源。",
             ),
             (
@@ -1079,6 +1123,7 @@ mod tests {
                 RiskLevel::Warning,
                 "注意",
                 "中风险：HTTPS 反向代理",
+                "中风险｜HTTPS 反向代理",
                 "服务只监听回环地址；请在反向代理终止 TLS（HTTPS），转发 Authorization 与 MCP-Protocol-Version，并限制代理来源。",
             ),
             (
@@ -1086,20 +1131,23 @@ mod tests {
                 RiskLevel::Danger,
                 "高风险",
                 "高风险：局域网明文开发模式",
+                "高风险｜局域网明文",
                 "仅供开发测试：非回环地址上的明文 HTTP，任何能访问该地址的设备都可能连接；切勿在生产环境使用。",
             ),
         ];
-        for (mode, level, label, title, body) in cases {
+        for (mode, level, label, title, short_label, body) in cases {
             let risk = network_mode_risk(mode);
             assert_eq!(risk.mode, mode);
             assert_eq!(risk.level, level, "level for {mode}");
             assert_eq!(risk.level.label(), label, "label for {mode}");
             assert_eq!(risk.title, title, "title for {mode}");
+            assert_eq!(risk.short_label(), short_label, "short label for {mode}");
             assert_eq!(risk.body, body, "body for {mode}");
         }
         let unknown = network_mode_risk("bogus");
         assert_eq!(unknown.level, RiskLevel::Danger);
         assert_eq!(unknown.title, "未知网络模式");
+        assert_eq!(unknown.short_label(), "高风险｜未知网络模式");
     }
 
     #[test]
@@ -1627,6 +1675,36 @@ mod tests {
             .expect("apply get");
         assert!(!state.listen_host_dropdown_open);
         assert_eq!(state.form.listen_host_mode, ListenHostSelection::Preset);
+    }
+
+    #[test]
+    fn replace_listen_host_range_syncs_draft_and_clears_select_all() {
+        let mut state = SettingsState::new();
+        assert!(state.choose_custom_listen_host());
+        assert!(state.form.host_select_all);
+        assert_eq!(state.form.listen_host, "127.0.0.1");
+        assert!(state
+            .form
+            .replace_listen_host_range(0..state.form.listen_host.len(), "192.168.1.8"));
+        assert_eq!(state.form.listen_host, "192.168.1.8");
+        assert_eq!(state.form.custom_listen_host.as_deref(), Some("192.168.1.8"));
+        assert_eq!(state.form.listen_host_mode, ListenHostSelection::Custom);
+        assert!(!state.form.host_select_all);
+        assert_eq!(state.form.host_cursor, 11);
+
+        // Range replacement in the middle (e.g. IME commit) updates both
+        // buffers and moves the painted byte cursor after the insertion.
+        assert!(state.form.replace_listen_host_range(3..3, "中"));
+        assert_eq!(state.form.listen_host, "192中.168.1.8");
+        assert_eq!(state.form.custom_listen_host.as_deref(), Some("192中.168.1.8"));
+        assert_eq!(state.form.host_cursor, 6);
+
+        // Replacing with a preset value still keeps custom mode.
+        assert!(state
+            .form
+            .replace_listen_host_range(0..state.form.listen_host.len(), "127.0.0.1"));
+        assert_eq!(state.form.listen_host_mode, ListenHostSelection::Custom);
+        assert_eq!(state.form.custom_listen_host.as_deref(), Some("127.0.0.1"));
     }
 
     #[test]

@@ -28,6 +28,7 @@ only checks theme switching (it does not create sessions/keys).
 """
 import argparse
 import base64
+import hashlib
 import json
 import os
 import queue
@@ -70,6 +71,21 @@ SCREEN_WORKSPACE = {
 
 def rgb_tuple(v):
     return ((v >> 16) & 255, (v >> 8) & 255, v & 255)
+
+
+def wcag_contrast(fg, bg):
+    """WCAG 2.1 relative-luminance contrast ratio for two 0xRRGGBB colors."""
+    def linear(channel):
+        c = channel / 255.0
+        return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+
+    def luminance(value):
+        r, g, b = rgb_tuple(value)
+        return 0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
+
+    a, b = luminance(fg), luminance(bg)
+    hi, lo = max(a, b), min(a, b)
+    return (hi + 0.05) / (lo + 0.05)
 
 
 def close_rgb(a, b, tol=5):
@@ -1500,11 +1516,20 @@ class Runner:
                 return not (a["x1"] <= b["x0"] or b["x1"] <= a["x0"]
                             or a["y1"] <= b["y0"] or b["y1"] <= a["y0"])
 
+            # PPY-54: the overview page header no longer carries manual
+            # "复制 URL" / "全部刷新" buttons; only the bell stays on the right.
+            bell = controls.get("notifications-bell")
+            self.check(prefix + ".header_manual_buttons_removed",
+                       controls.get("hdr-copy-url") is None
+                       and controls.get("hdr-refresh") is None
+                       and bool(bell),
+                       {"hdr_copy_url": controls.get("hdr-copy-url"),
+                        "hdr_refresh": controls.get("hdr-refresh"),
+                        "bell": bell})
             # Drag hot zones must not overlap header action buttons or sidebar nav rows.
-            hdr_actions = [controls.get(k) for k in ("hdr-copy-url", "hdr-refresh")
-                           if controls.get(k)]
+            hdr_actions = [b for b in (bell,) if b]
             self.check(prefix + ".drag_header_clear_of_actions",
-                       bool(hd) and len(hdr_actions) == 2
+                       bool(hd) and len(hdr_actions) == 1
                        and all(hd["x1"] <= b["x0"] - 8.0 + 0.5 for b in hdr_actions),
                        {"drag_header": hd, "actions": hdr_actions})
             nav_bounds = [controls.get("nav-" + k) for k in
@@ -1541,28 +1566,26 @@ class Runner:
                            and st["model_meta"]["next_request_seq"] == seq0,
                            {"events": ev})
 
-            # Overview header actions: copy URL (no IPC) + refresh (Status request).
+            # Overview header action: the bell opens the notification drawer
+            # (no IPC, not swallowed by the drag header). The address copy icon
+            # lives in the MCP card and is covered by run_overview_icon_actions.
             drag_count = len(d.state().get("drag_events") or [])
-            result, _ = self.click_header_control(d, "hdr-copy-url", W, H,
-                                                  prefix + ".hdr_copy_url")
+            result, _ = self.click_header_control(d, "notifications-bell", W, H,
+                                                  prefix + ".hdr_bell")
             st = d.state()
-            self.check(prefix + ".hdr_copy_url_click_works",
+            self.check(prefix + ".hdr_bell_click_works",
                        result is not None
-                       and st.get("clipboard_notice") == "已复制接入 URL：" + url
+                       and (st.get("theme") or {}).get("notifications_open") is True
                        and st["model_meta"]["next_request_seq"] == seq0
                        and len(st.get("drag_events") or []) == drag_count,
-                       {"clipboard_notice": st.get("clipboard_notice"),
-                        "seq": st["model_meta"]["next_request_seq"]})
-            seq_before = st["model_meta"]["next_request_seq"]
-            result, _ = self.click_header_control(d, "hdr-refresh", W, H,
-                                                  prefix + ".hdr_refresh")
-            st = d.state()
-            reqs = self.requests_after(st, seq_before)
-            self.check(prefix + ".hdr_refresh_click_works",
-                       result is not None and any(r.get("kind") == "Status" for r in reqs)
-                       and len(st.get("drag_events") or []) == drag_count,
-                       {"requests": [r.get("kind") for r in reqs[:6]],
+                       {"notifications_open": (st.get("theme") or {}).get("notifications_open"),
+                        "seq": st["model_meta"]["next_request_seq"],
                         "drag_events": st.get("drag_events")})
+            self.click_recorded(d, "notifications-close", prefix + ".hdr_bell_close")
+            st = d.state()
+            self.check(prefix + ".hdr_bell_drawer_closes",
+                       (st.get("theme") or {}).get("notifications_open") is False,
+                       {"theme": st.get("theme")})
 
             # Sidebar navigation click must not be swallowed by drag hot zones.
             result, _ = self.click_sidebar_control(d, "nav-keys", W, H, prefix + ".nav_keys")
@@ -2065,6 +2088,995 @@ class Runner:
         finally:
             d3.quit()
 
+    def run_ime_text_input(self, fixture):
+        """IME composition, caret movement/click positioning and selection editing."""
+        d, _ = self.start_fixture(fixture, "settings", "ime-input")
+        try:
+            def ti():
+                return (d.state().get("theme") or {}).get("text_input") or {}
+
+            def ime(op):
+                return d.cmd("ime " + op).get("text_input") or {}
+
+            s = ti()
+            self.check("ime.settings_initial", s.get("field") == "settings-port"
+                       and s.get("value") == "38999" and s.get("cursor_offset") == 5, s)
+            d.cmd("key left")
+            d.cmd("key left")
+            s = ti()
+            self.check("ime.settings_arrow_moves_caret", s.get("value") == "38999"
+                       and s.get("selected_range") == [3, 3], s)
+            s = ime("mark zhong")
+            self.check("ime.settings_mark_in_middle", s.get("value") == "389zhong99"
+                       and s.get("marked_utf16") == [3, 8], s)
+            s = ime("commit 中")
+            self.check("ime.settings_commit_in_middle", s.get("value") == "389中99"
+                       and s.get("marked_range") is None and s.get("selected_utf16") == [4, 4], s)
+            g = s.get("geometry") or {}
+            self.check("ime.settings_geometry_matches", g.get("line_matches") is True, g)
+            d.cmd("key cmd-a")
+            d.cmd("type XY")
+            s = ti()
+            self.check("ime.settings_type_replaces_selection_once",
+                       s.get("value") == "XY" and s.get("selected_range") == [2, 2], s)
+            g = s.get("geometry") or {}
+            d.cmd("click %.1f %.1f" % (g.get("left", 0) + 1.0,
+                                        (g.get("top", 0) + g.get("bottom", 0)) / 2.0))
+            s = ti()
+            self.check("ime.settings_click_sets_caret", s.get("cursor_offset") == 0, s)
+            d.cmd("type a")
+            s = ti()
+            self.check("ime.settings_type_after_click_no_duplicate", s.get("value") == "aXY", s)
+            d.cmd("key left")
+            d.cmd("key shift-right")
+            s = ti()
+            self.check("ime.settings_shift_right_selects",
+                       s.get("selected_range") == [0, 1] and s.get("reversed") is False, s)
+            s = ime("mark ni")
+            self.check("ime.settings_mark_replaces_selection",
+                       s.get("value") == "niXY" and s.get("marked_utf16") == [0, 2], s)
+            s = ime("commit 你")
+            self.check("ime.settings_commit_replaces_selection",
+                       s.get("value") == "你XY" and s.get("marked_range") is None, s)
+        finally:
+            d.quit()
+
+        d, _ = self.start_fixture(fixture, "history", "ime-history")
+        try:
+            def ti():
+                return (d.state().get("theme") or {}).get("text_input") or {}
+
+            def ime(op):
+                return d.cmd("ime " + op).get("text_input") or {}
+
+            d.cmd("focus audit-key-id")
+            s = ime("mark ceshi")
+            self.check("ime.history_mark_empty_field",
+                       s.get("field") == "audit-key-id" and s.get("value") == "ceshi"
+                       and s.get("marked_utf16") == [0, 5], s)
+            s = ime("commit 测试")
+            self.check("ime.history_commit_empty_field",
+                       s.get("value") == "测试" and s.get("marked_range") is None, s)
+            d.cmd("focus audit-tool")
+            for _ in range(4):
+                d.cmd("key left")
+            s = ti()
+            self.check("ime.history_arrow_moves_caret", s.get("cursor_offset") == 4, s)
+            s = ime("mark shu")
+            self.check("ime.history_mark_in_middle",
+                       s.get("value") == "navishugate" and s.get("marked_utf16") == [4, 7], s)
+            s = ime("commit 树")
+            self.check("ime.history_commit_in_middle", s.get("value") == "navi树gate", s)
+        finally:
+            d.quit()
+
+        d, _ = self.start_fixture(fixture, "keys", "ime-keys")
+        try:
+            def ti():
+                return (d.state().get("theme") or {}).get("text_input") or {}
+
+            def ime(op):
+                return d.cmd("ime " + op).get("text_input") or {}
+
+            d.cmd("focus key-name")
+            for _ in range(6):
+                d.cmd("key left")
+            s = ti()
+            self.check("ime.keys_arrow_moves_caret",
+                       s.get("field") == "key-name" and s.get("cursor_offset") == 7, s)
+            s = ime("mark ce")
+            self.check("ime.keys_mark_in_middle",
+                       s.get("value") == "stagingce-agent" and s.get("marked_utf16") == [7, 9], s)
+            s = ime("commit 测")
+            self.check("ime.keys_commit_in_middle",
+                       s.get("value") == "staging测-agent" and s.get("marked_range") is None, s)
+            d.cmd("focus key-profile")
+            s = ime("mark ying")
+            self.check("ime.keys_profile_mark_during_dropdown",
+                       s.get("value") == "工作ying" and s.get("marked_utf16") == [2, 6], s)
+            s = ime("commit 英")
+            self.check("ime.keys_profile_commit", s.get("value") == "工作英", s)
+            d.cmd("key escape")
+            s = ti()
+            self.check("ime.keys_profile_escape_keeps_text", s.get("value") == "工作英", s)
+        finally:
+            d.quit()
+
+        d, _ = self.start_fixture(fixture, "overview", "ime-frp")
+        try:
+            d.nav("tunnel")
+            d.cmd("frp-tab config")
+            d.cmd("focus frp-listen-host")
+            d.cmd("key left")
+            d.cmd("key left")
+            s = d.cmd("ime mark dian").get("text_input") or {}
+            self.check("ime.frp_config_mark_in_middle",
+                       s.get("field") == "frp-listen-host"
+                       and s.get("value") == "127.0.0dian.1", s)
+            s = d.cmd("ime commit 点").get("text_input") or {}
+            self.check("ime.frp_config_commit_in_middle",
+                       s.get("value") == "127.0.0点.1", s)
+        finally:
+            d.quit()
+
+    @staticmethod
+    def _bounds_inside_field(geometry, bounds):
+        return bool(
+            bounds
+            and geometry
+            and bounds.get("left", -1e9) >= geometry.get("left", 0) - 0.5
+            and bounds.get("right", 1e9) <= geometry.get("right", 0) + 0.5
+            and bounds.get("top", -1e9) >= geometry.get("top", 0) - 0.5
+            and bounds.get("bottom", 1e9) <= geometry.get("bottom", 0) + 0.5
+        )
+
+    @staticmethod
+    def _caret_paint_geometry_ok(geometry):
+        caret = geometry.get("caret_bounds") or {}
+        anchor = geometry.get("ime_anchor_bounds") or {}
+        line_height = geometry.get("line_height", 0.0)
+        field_center = (geometry.get("top", 0.0) + geometry.get("bottom", 0.0)) / 2.0
+        caret_center = (caret.get("top", 0.0) + caret.get("bottom", 0.0)) / 2.0
+        expected_height = line_height * 0.75
+        return bool(
+            geometry.get("line_matches") is True
+            and line_height > 0.0
+            and abs(geometry.get("height", 0.0) - line_height) <= 0.01
+            and abs(caret.get("width", 0.0) - 1.0) <= 0.01
+            and abs(caret.get("height", 0.0) - expected_height) <= 0.01
+            and caret.get("top", -1e9) >= geometry.get("top", 0.0) - 0.01
+            and caret.get("bottom", 1e9) <= geometry.get("bottom", 0.0) + 0.01
+            and abs(caret_center - field_center) <= 0.05
+            and abs(caret.get("left", -1e9) - geometry.get("cursor_x", 0.0)) <= 0.6
+            and caret.get("right", 1e9) <= geometry.get("right", 0.0) + 0.5
+            and abs(anchor.get("top", -1e9) - geometry.get("top", 0.0)) <= 0.01
+            and abs(anchor.get("bottom", 1e9) - geometry.get("bottom", 0.0)) <= 0.01
+            and abs(anchor.get("height", 0.0) - geometry.get("height", 0.0)) <= 0.01
+            and abs(anchor.get("width", 0.0)) <= 0.01
+            and abs(anchor.get("left", -1e9) - geometry.get("cursor_x", 0.0)) <= 1.0
+        )
+
+    @staticmethod
+    def _custom_host_caret_geometry_ok(host_input):
+        caret = host_input.get("caret_bounds") or {}
+        line_height = host_input.get("line_height", 0.0)
+        x0 = host_input.get("content_x0", 0.0)
+        y0 = host_input.get("content_y0", 0.0)
+        width = host_input.get("content_w", 0.0)
+        height = host_input.get("content_h", 0.0)
+        visible_x = host_input.get("caret_visible_x", -1e9)
+        caret_center = (caret.get("top", 0.0) + caret.get("bottom", 0.0)) / 2.0
+        content_center = y0 + height / 2.0
+        expected_height = line_height * 0.75
+        expected_left = min(max(x0 + visible_x, x0), (x0 + width - 1.0))
+        return bool(
+            line_height > 0.0
+            and abs(height - line_height) <= 0.05
+            and abs(caret.get("width", 0.0) - 1.0) <= 0.01
+            and abs(caret.get("height", 0.0) - expected_height) <= 0.01
+            and caret.get("top", -1e9) >= y0 - 0.01
+            and caret.get("bottom", 1e9) <= y0 + height + 0.01
+            and abs(caret_center - content_center) <= 0.05
+            and abs(caret.get("left", -1e9) - expected_left) <= 0.6
+            and caret.get("right", 1e9) <= x0 + width + 0.5
+            and -0.5 <= visible_x <= width + 0.5
+        )
+
+    def run_ime_caret_paint_regressions(self, fixture):
+        """Shared input caret paint sizing is 1 logical px wide and 75% of the
+        shaped line height, vertically centered. Painted caret geometry is
+        separate from click hit testing (full field bounds) and the IME
+        candidate anchor (full line height), checked on a regular field and
+        the History compact filter field."""
+        d, _ = self.start_fixture(fixture, "settings", "ime-caret-paint-regular")
+        try:
+            def ti():
+                return (d.state().get("theme") or {}).get("text_input") or {}
+
+            d.cmd("focus settings-allowed-hosts")
+            d.cmd("type allowed.example.com")
+            for _ in range(3):
+                d.cmd("key left")
+            s = ti()
+            g = s.get("geometry") or {}
+            self.check("caret_paint.regular_value_and_cursor",
+                       s.get("field") == "settings-allowed-hosts"
+                       and s.get("value") == "allowed.example.com"
+                       and s.get("selected_range") == [16, 16] and s.get("cursor_offset") == 16,
+                       {"text_input": s})
+            self.check("caret_paint.regular_geometry_matches_spec",
+                       self._caret_paint_geometry_ok(g), {"geometry": g})
+            b_collapsed = d.cmd("ime bounds 16 16").get("bounds") or {}
+            self.check("caret_paint.regular_candidate_anchor_full_height",
+                       self._bounds_inside_field(g, b_collapsed)
+                       and abs(b_collapsed.get("height", 0.0) - g.get("height", 0.0)) <= 0.01
+                       and abs(b_collapsed.get("top", 0.0) - g.get("top", 0.0)) <= 0.01
+                       and abs(b_collapsed.get("bottom", 0.0) - g.get("bottom", 0.0)) <= 0.01
+                       and abs(b_collapsed.get("left", 0.0) - g.get("cursor_x", 0.0)) <= 1.0,
+                       {"bounds": b_collapsed, "geometry": g})
+            caret = g.get("caret_bounds") or {}
+            click_y = g.get("bottom", 0.0) - 1.0
+            d.cmd("click %.2f %.2f" % (g.get("cursor_x", 0.0) + 0.2, click_y))
+            s_click = ti()
+            self.check("caret_paint.regular_click_below_caret_uses_full_field",
+                       s_click.get("cursor_offset") == 16
+                       and s_click.get("selected_range") == [16, 16]
+                       and click_y > caret.get("bottom", 1e9) + 0.1
+                       and click_y <= g.get("bottom", 0.0) + 0.01,
+                       {"cursor_offset": s_click.get("cursor_offset"),
+                        "selected_range": s_click.get("selected_range"),
+                        "click_y": click_y, "caret_bounds": caret, "geometry": g})
+        finally:
+            d.quit()
+
+        d, _ = self.start_fixture(fixture, "history", "ime-caret-paint-compact")
+        try:
+            def ti():
+                return (d.state().get("theme") or {}).get("text_input") or {}
+
+            d.cmd("focus audit-tool")
+            d.cmd("ime select 4 4")
+            s = ti()
+            g = s.get("geometry") or {}
+            cb = (d.layout().get("control_bounds") or {}).get("audit-tool-field") or {}
+            self.check("caret_paint.history_compact_value_and_cursor",
+                       s.get("field") == "audit-tool" and s.get("value") == "navigate"
+                       and s.get("selected_range") == [4, 4] and s.get("cursor_offset") == 4
+                       and abs(cb.get("h", 0.0) - 32.0) <= 0.5,
+                       {"text_input": s, "control_bounds": cb})
+            self.check("caret_paint.history_compact_geometry_matches_spec",
+                       self._caret_paint_geometry_ok(g), {"geometry": g})
+            b_collapsed = d.cmd("ime bounds 4 4").get("bounds") or {}
+            self.check("caret_paint.history_compact_candidate_anchor_full_height",
+                       self._bounds_inside_field(g, b_collapsed)
+                       and abs(b_collapsed.get("height", 0.0) - g.get("height", 0.0)) <= 0.01
+                       and abs(b_collapsed.get("top", 0.0) - g.get("top", 0.0)) <= 0.01
+                       and abs(b_collapsed.get("bottom", 0.0) - g.get("bottom", 0.0)) <= 0.01
+                       and abs(b_collapsed.get("left", 0.0) - g.get("cursor_x", 0.0)) <= 1.0,
+                       {"bounds": b_collapsed, "geometry": g})
+            caret = g.get("caret_bounds") or {}
+            click_y = g.get("bottom", 0.0) - 1.0
+            d.cmd("click %.2f %.2f" % (g.get("cursor_x", 0.0) + 0.2, click_y))
+            s_click = ti()
+            self.check("caret_paint.history_compact_click_below_caret_uses_full_field",
+                       s_click.get("cursor_offset") == 4
+                       and s_click.get("selected_range") == [4, 4]
+                       and click_y > caret.get("bottom", 1e9) + 0.1
+                       and click_y <= g.get("bottom", 0.0) + 0.01,
+                       {"cursor_offset": s_click.get("cursor_offset"),
+                        "selected_range": s_click.get("selected_range"),
+                        "click_y": click_y, "caret_bounds": caret, "geometry": g})
+        finally:
+            d.quit()
+
+        full = "2001:0db8:85a3:0000:0000:8a2e:0370:7334"
+        d, _ = self.start_fixture(fixture, "settings", "ime-caret-paint-custom")
+        try:
+            host = self.scroll_workspace_to_control(d, "field-settings-host")
+            self.check("caret_paint.custom_host_control_visible",
+                       bool(host) and host.get("w", 0.0) > 0 and host.get("h", 0.0) > 0,
+                       {"bounds": host})
+            if host:
+                d.click((host["x0"] + host["x1"]) / 2.0,
+                        (host["y0"] + host["y1"]) / 2.0)
+            self.click_recorded(d, "settings-host-custom")
+            d.type_text(full)
+            d.cmd("key home")
+            for _ in range(20):
+                d.cmd("key right")
+            st = d.state()
+            lay = d.layout()
+            hi = lay.get("host_input") or {}
+            form = st["settings"]["form"]
+            self.check("caret_paint.custom_host_value_and_cursor",
+                       form.get("listen_host_mode") == "custom"
+                       and form.get("listen_host") == full
+                       and form.get("host_cursor") == 20
+                       and hi.get("text") == full
+                       and hi.get("cursor") == 20,
+                       {"form": form, "host_input": hi})
+            self.check("caret_paint.custom_host_geometry_matches_spec",
+                       self._custom_host_caret_geometry_ok(hi),
+                       {"host_input": hi})
+            shots_dir = self.out / "screenshots" / "ime"
+            shots_dir.mkdir(parents=True, exist_ok=True)
+            shot = shots_dir / "custom-host-caret.png"
+            d.shot(str(shot))
+            self.artifacts.setdefault("ime_regression_screenshots", []).append(shot.name)
+        finally:
+            d.quit()
+
+    def run_ime_click_cancel_after_scroll_regressions(self, fixture):
+        """BUG-05: the first mouse click that cancels unconfirmed IME pre-edit
+        must recompute the insertion point from the restored text and current
+        scroll offset in the same click, then let a later IME candidate commit
+        at that clicked point. Covered for the custom listen-host input and the
+        History filter field after horizontal scrolling."""
+        full = "2001:0db8:85a3:0000:0000:8a2e:0370:7334"
+        d, _ = self.start_fixture(fixture, "settings", "ime-click-cancel-custom", width=900, height=800)
+        try:
+            host = self.scroll_workspace_to_control(d, "field-settings-host", 900, 800)
+            self.check("ime_click_cancel.custom.host_visible",
+                       bool(host) and host.get("w", 0.0) > 0 and host.get("h", 0.0) > 0,
+                       {"bounds": host})
+            d.click((host["x0"] + host["x1"]) / 2.0, (host["y0"] + host["y1"]) / 2.0)
+            self.click_recorded(d, "settings-host-custom", None, 900, 800)
+            d.type_text(full)
+            # Map every byte boundary of the restored text to its unscrolled
+            # shaped x coordinate using the host input's own metrics.
+            d.cmd("key home")
+            boundary_x = []
+            for _ in range(len(full)):
+                st = d.state()
+                lay = d.layout()
+                hi = lay.get("host_input") or {}
+                boundary_x.append((st["settings"]["form"]["host_cursor"], hi.get("caret_x", 0.0)))
+                d.cmd("key right")
+            st = d.state()
+            lay = d.layout()
+            hi = lay.get("host_input") or {}
+            boundary_x.append((st["settings"]["form"]["host_cursor"], hi.get("caret_x", 0.0)))
+            d.cmd("key end")
+            self.check("ime_click_cancel.custom.long_value_scrolls",
+                       st["settings"]["form"]["listen_host"] == full
+                       and len(boundary_x) == len(full) + 1
+                       and hi.get("text_width", 0.0) > hi.get("view_width", 0.0) + 50.0
+                       and hi.get("scroll_x", 0.0) > 0.0
+                       and boundary_x[-1][0] == len(full),
+                       {"host_input": hi, "boundary_count": len(boundary_x)})
+            self.check("ime_click_cancel.custom.caret_paint_matches_shared_spec",
+                       self._custom_host_caret_geometry_ok(hi),
+                       {"host_input": hi})
+
+            s_pre = d.cmd("ime mark shu").get("text_input") or {}
+            st_pre = d.state()
+            lay_pre = d.layout()
+            hi_pre = lay_pre.get("host_input") or {}
+            self.check("ime_click_cancel.custom.pre_edit_active_and_scrolled",
+                       s_pre.get("field") == "settings-host"
+                       and s_pre.get("value") == full + "shu"
+                       and s_pre.get("marked_utf16") == [len(full), len(full) + 3]
+                       and st_pre["settings"]["form"]["listen_host"] == full + "shu"
+                       and hi_pre.get("text") == full + "shu"
+                       and hi_pre.get("scroll_x", 0.0) > 0.0,
+                       {"text_input": s_pre, "host_input": hi_pre})
+            self.check("ime_click_cancel.custom.pre_edit_caret_paint_matches_shared_spec",
+                       self._custom_host_caret_geometry_ok(hi_pre),
+                       {"host_input": hi_pre})
+
+            scroll_pre = hi_pre.get("scroll_x", 0.0)
+            local_x = 40.0
+            target_x = local_x + scroll_pre
+            expected, expected_x = min(boundary_x, key=lambda p: abs(p[1] - target_x))
+            click_x = hi_pre.get("content_x0", 0.0) + local_x
+            content_top = hi_pre.get("content_y0", 0.0)
+            content_h = hi_pre.get("content_h", 0.0)
+            caret_pre = hi_pre.get("caret_bounds") or {}
+            click_y = content_top + content_h - 1.0
+            d.click(click_x, click_y)
+            st_click = d.state()
+            ti_click = (st_click.get("theme") or {}).get("text_input") or {}
+            form_click = st_click["settings"]["form"]
+            lay_click = d.layout()
+            hi_click = lay_click.get("host_input") or {}
+            self.check("ime_click_cancel.custom.first_click_restores_and_places_caret",
+                       ti_click.get("field") == "settings-host"
+                       and ti_click.get("value") == full
+                       and ti_click.get("selected_range") == [expected, expected]
+                       and ti_click.get("cursor_offset") == expected
+                       and ti_click.get("marked_range") is None
+                       and ti_click.get("marked_utf16") is None
+                       and form_click.get("listen_host") == full
+                       and form_click.get("custom_listen_host") == full
+                       and form_click.get("host_cursor") == expected
+                       and form_click.get("host_select_all") is False
+                       and "shu" not in form_click.get("listen_host", "")
+                       and 0 < expected < len(full)
+                       and click_y > caret_pre.get("bottom", 1e9) + 0.1
+                       and click_y <= content_top + content_h + 0.01
+                       and hi_click.get("text") == full
+                       and hi_click.get("cursor") == expected
+                       and self._custom_host_caret_geometry_ok(hi_click)
+                       and abs(hi_click.get("caret_visible_x", -1e9)
+                               - (expected_x - hi_click.get("scroll_x", 0.0))) <= 0.6,
+                       {"expected": expected, "expected_x": expected_x,
+                        "target_x": target_x, "click": [click_x, click_y],
+                        "caret_pre": caret_pre, "host_input_after": hi_click,
+                        "form": form_click, "text_input": ti_click})
+
+            s_mark = d.cmd("ime mark ce").get("text_input") or {}
+            marked_value = full[:expected] + "ce" + full[expected:]
+            self.check("ime_click_cancel.custom.next_selection_marks_at_click",
+                       s_mark.get("value") == marked_value
+                       and s_mark.get("marked_range") == [expected, expected + 2]
+                       and s_mark.get("cursor_offset") == expected + 2,
+                       {"expected": expected, "text_input": s_mark})
+            s_commit = d.cmd("ime commit 测").get("text_input") or {}
+            committed_value = full[:expected] + "测" + full[expected:]
+            st_commit = d.state()
+            form_commit = st_commit["settings"]["form"]
+            self.check("ime_click_cancel.custom.next_selection_commits_at_click",
+                       s_commit.get("value") == committed_value
+                       and s_commit.get("marked_range") is None
+                       and s_commit.get("cursor_offset") == expected + len("测".encode("utf-8"))
+                       and form_commit.get("listen_host") == committed_value
+                       and form_commit.get("custom_listen_host") == committed_value
+                       and form_commit.get("host_cursor") == expected + len("测".encode("utf-8")),
+                       {"expected": expected, "text_input": s_commit, "form": form_commit})
+        finally:
+            d.quit()
+
+        long_filter = ("navigate-document-entire-website-super-long-filter-value-"
+                       "中文测试-1234567890-abcdefghij")
+        base_bytes = long_filter.encode("utf-8")
+        d, _ = self.start_fixture(fixture, "history", "ime-click-cancel-history")
+        try:
+            def ti():
+                return (d.state().get("theme") or {}).get("text_input") or {}
+
+            d.cmd("focus audit-tool")
+            d.cmd("key cmd-a")
+            s0 = d.cmd("ime commit " + long_filter).get("text_input") or {}
+            g0 = s0.get("geometry") or {}
+            self.check("ime_click_cancel.history.long_value_scrolls",
+                       s0.get("field") == "audit-tool" and s0.get("value") == long_filter
+                       and g0.get("line_width", 0.0) > g0.get("viewport_width", 0.0)
+                       and g0.get("scroll_x", 0.0) > 0.0,
+                       {"geometry": g0})
+            # Collect unscrolled shaped x positions for each character boundary
+            # of the restored text using the live geometry (cursor_x_raw +
+            # scroll_x - bounds.left).
+            d.cmd("key home")
+            boundary_x = []
+            for _ in range(300):
+                s = ti()
+                g = s.get("geometry") or {}
+                offset = s.get("cursor_offset")
+                xline = ((g.get("cursor_x_raw") or 0.0) - g.get("left", 0.0)
+                         + g.get("scroll_x", 0.0))
+                if not boundary_x or boundary_x[-1][0] != offset:
+                    boundary_x.append((offset, xline))
+                if offset == len(base_bytes):
+                    break
+                d.cmd("key right")
+            d.cmd("key end")
+            self.check("ime_click_cancel.history.boundaries_collected",
+                       len(boundary_x) > 40 and boundary_x[-1][0] == len(base_bytes)
+                       and boundary_x[0][0] == 0,
+                       {"count": len(boundary_x), "first": boundary_x[:2],
+                        "last": boundary_x[-2:]})
+
+            s_pre = d.cmd("ime mark shu").get("text_input") or {}
+            g_pre = s_pre.get("geometry") or {}
+            self.check("ime_click_cancel.history.pre_edit_active_and_scrolled",
+                       s_pre.get("field") == "audit-tool"
+                       and s_pre.get("value") == long_filter + "shu"
+                       and s_pre.get("marked_range") == [len(base_bytes), len(base_bytes) + 3]
+                       and g_pre.get("scroll_x", 0.0) > 0.0,
+                       {"text_input": s_pre})
+
+            scroll_pre = g_pre.get("scroll_x", 0.0)
+            viewport = g_pre.get("viewport_width", 0.0)
+            selected_pair = None
+            for (off1, x1), (off2, x2) in zip(boundary_x, boundary_x[1:]):
+                if x2 <= x1 + 0.5:
+                    continue
+                if x1 >= scroll_pre + 8.0 and x2 <= scroll_pre + viewport - 8.0:
+                    selected_pair = (off1, x1, x2)
+                    break
+            self.check("ime_click_cancel.history.click_target_visible",
+                       selected_pair is not None,
+                       {"selected_pair": selected_pair, "scroll_x": scroll_pre,
+                        "viewport": viewport})
+            if selected_pair is None:
+                selected_pair = boundary_x[len(boundary_x) // 2] + (boundary_x[len(boundary_x) // 2 + 1][1],)
+            expected, x1, x2 = selected_pair
+            target_x = x1 + 0.25 * (x2 - x1)
+            local_x = target_x - scroll_pre
+            click_x = g_pre.get("left", 0.0) + local_x
+            caret_pre = g_pre.get("caret_bounds") or {}
+            click_y = g_pre.get("bottom", 0.0) - 1.0
+            d.click(click_x, click_y)
+            st_click = d.state()
+            s_click = (st_click.get("theme") or {}).get("text_input") or {}
+            self.check("ime_click_cancel.history.first_click_restores_and_places_caret",
+                       s_click.get("field") == "audit-tool"
+                       and s_click.get("value") == long_filter
+                       and s_click.get("selected_range") == [expected, expected]
+                       and s_click.get("cursor_offset") == expected
+                       and s_click.get("marked_range") is None
+                       and s_click.get("marked_utf16") is None
+                       and st_click["audit"]["filter_form"]["tool"] == long_filter
+                       and "shu" not in s_click.get("value", "")
+                       and 0 < expected < len(base_bytes)
+                       and click_y > caret_pre.get("bottom", 1e9) + 0.1,
+                       {"expected": expected, "expected_x": x1, "next_x": x2,
+                        "scroll_pre": scroll_pre, "click": [click_x, click_y],
+                        "caret_bounds": caret_pre, "text_input": s_click,
+                        "model_tool": st_click["audit"]["filter_form"]["tool"]})
+
+            s_mark = d.cmd("ime mark ce").get("text_input") or {}
+            marked_value = (base_bytes[:expected] + b"ce" + base_bytes[expected:]).decode("utf-8")
+            self.check("ime_click_cancel.history.next_selection_marks_at_click",
+                       s_mark.get("value") == marked_value
+                       and s_mark.get("marked_range") == [expected, expected + 2]
+                       and s_mark.get("cursor_offset") == expected + 2,
+                       {"expected": expected, "text_input": s_mark})
+            s_commit = d.cmd("ime commit 测").get("text_input") or {}
+            commit_bytes = "测".encode("utf-8")
+            committed_value = (base_bytes[:expected] + commit_bytes + base_bytes[expected:]).decode("utf-8")
+            st_commit = d.state()
+            self.check("ime_click_cancel.history.next_selection_commits_at_click",
+                       s_commit.get("value") == committed_value
+                       and s_commit.get("marked_range") is None
+                       and s_commit.get("cursor_offset") == expected + len(commit_bytes)
+                       and st_commit["audit"]["filter_form"]["tool"] == committed_value,
+                       {"expected": expected, "text_input": s_commit,
+                        "model_tool": st_commit["audit"]["filter_form"]["tool"]})
+        finally:
+            d.quit()
+
+    def run_ime_long_text_regressions(self, fixture):
+        """Regression probes for long single-line inputs: click-to-caret
+        positioning after scrolling, caret visibility, and the candidate-window
+        rectangle (EntityInputHandler::bounds_for_range via `ime bounds`)."""
+        long_keys = (", ".join(
+            "long-hostname-%02d.acceptance-regression.example.com" % i
+            for i in range(1, 7)
+        ) + ", 中文测试.example.com")
+        d, _ = self.start_fixture(fixture, "keys", "ime-regress-keys-long")
+        try:
+            def ti():
+                return (d.state().get("theme") or {}).get("text_input") or {}
+
+            d.cmd("focus key-domains")
+            d.cmd("key cmd-a")
+            s = d.cmd("ime commit " + long_keys).get("text_input") or {}
+            g = s.get("geometry") or {}
+            self.check("ime_regress.keys_long_text_single_line",
+                       s.get("field") == "key-domains" and s.get("value") == long_keys
+                       and g.get("line_matches") is True and g.get("height", 999) < 30.0,
+                       {"height": g.get("height"), "line_width": g.get("line_width"),
+                        "viewport_width": g.get("viewport_width"),
+                        "scroll_x": g.get("scroll_x")})
+            self.check("ime_regress.keys_long_text_end_caret_and_candidate_inside",
+                       g.get("line_width", 0) > g.get("viewport_width", 0)
+                       and g.get("scroll_x", 0) > 0
+                       and g.get("left", 0) <= g.get("cursor_x", -1) <= g.get("right", 0) - ((g.get("caret_bounds") or {}).get("width", 1.0)) + 0.5
+                       and self._bounds_inside_field(g, g.get("caret_bounds")),
+                       {"geometry": g, "caret_bounds": g.get("caret_bounds")})
+            end_utf16 = (s.get("selected_utf16") or [0, 0])[0]
+            b_end = d.cmd("ime bounds %d %d" % (end_utf16, end_utf16)).get("bounds") or {}
+            self.check("ime_regress.keys_long_text_end_bounds_clamped",
+                       self._bounds_inside_field(g, b_end)
+                       and abs(b_end.get("left", -999) - g.get("cursor_x", 0)) <= 1.0,
+                       {"bounds": b_end, "cursor_x": g.get("cursor_x"),
+                        "left": g.get("left"), "right": g.get("right")})
+
+            d.cmd("key home")
+            s = ti()
+            g = s.get("geometry") or {}
+            self.check("ime_regress.keys_long_text_home_back_to_start",
+                       s.get("cursor_offset") == 0 and abs(g.get("scroll_x", -1)) < 0.01
+                       and abs(g.get("cursor_x", -999) - g.get("left", 0)) < 0.5,
+                       {"cursor_offset": s.get("cursor_offset"), "scroll_x": g.get("scroll_x"),
+                        "cursor_x": g.get("cursor_x"), "left": g.get("left")})
+            s = d.cmd("ime select 94 94").get("text_input") or {}
+            g = s.get("geometry") or {}
+            b_mid = d.cmd("ime bounds 94 95").get("bounds") or {}
+            self.check("ime_regress.keys_long_text_caret_and_candidate_bounds",
+                       s.get("selected_range") == [94, 94]
+                       and b_mid.get("width", 0) > 0
+                       and self._bounds_inside_field(g, b_mid)
+                       and abs(b_mid.get("left", -999) - g.get("cursor_x", 0)) <= 1.0,
+                       {"selected_range": s.get("selected_range"), "bounds": b_mid,
+                        "cursor_x": g.get("cursor_x"), "geometry": g})
+            # Click in the lower half of the field at the caret x: a wrapped
+            # two-line layout used to map this to byte 8 instead of byte 94.
+            d.cmd("click %.2f %.2f" % (g.get("cursor_x", 0) + 0.2,
+                                       g.get("bottom", 0) - 3.0))
+            s = ti()
+            self.check("ime_regress.keys_long_text_click_maps_visible_index",
+                       s.get("selected_range") == [94, 94] and s.get("cursor_offset") == 94,
+                       {"selected_range": s.get("selected_range"),
+                        "cursor_offset": s.get("cursor_offset"),
+                        "click_x": g.get("cursor_x", 0) + 0.2,
+                        "click_y": g.get("bottom", 0) - 3.0})
+
+            d.cmd("key end")
+            s = ti()
+            g = s.get("geometry") or {}
+            end_offset = s.get("cursor_offset")
+            d.cmd("click %.2f %.2f" % (g.get("cursor_x", 0) + 0.2,
+                                       g.get("top", 0) + 4.0))
+            s_click = ti()
+            self.check("ime_regress.keys_long_text_click_after_scroll_maps_end",
+                       s_click.get("cursor_offset") == end_offset
+                       and s_click.get("selected_range") == s.get("selected_range"),
+                       {"end_offset": end_offset, "cursor_offset": s_click.get("cursor_offset"),
+                        "selected_range": s_click.get("selected_range")})
+        finally:
+            d.quit()
+
+        long_filter = ("navigate-document-entire-website-super-long-filter-value-"
+                       "中文测试-1234567890-abcdefghij")
+        d, _ = self.start_fixture(fixture, "history", "ime-regress-history-long")
+        try:
+            def ti():
+                return (d.state().get("theme") or {}).get("text_input") or {}
+
+            d.cmd("focus audit-tool")
+            d.cmd("key cmd-a")
+            s = d.cmd("ime commit " + long_filter).get("text_input") or {}
+            g = s.get("geometry") or {}
+            self.check("ime_regress.history_long_filter_single_line_and_scrolled",
+                       s.get("field") == "audit-tool" and s.get("value") == long_filter
+                       and g.get("line_matches") is True and g.get("height", 999) < 30.0
+                       and g.get("line_width", 0) > g.get("viewport_width", 0)
+                       and g.get("scroll_x", 0) > 0
+                       and g.get("left", 0) <= g.get("cursor_x", -1) <= g.get("right", 0) - ((g.get("caret_bounds") or {}).get("width", 1.0)) + 0.5
+                       and self._bounds_inside_field(g, g.get("caret_bounds")),
+                       {"height": g.get("height"), "scroll_x": g.get("scroll_x"),
+                        "cursor_x": g.get("cursor_x"), "left": g.get("left"),
+                        "right": g.get("right"), "viewport_width": g.get("viewport_width")})
+            end_utf16 = (s.get("selected_utf16") or [0, 0])[0]
+            b_end = d.cmd("ime bounds %d %d" % (end_utf16, end_utf16)).get("bounds") or {}
+            b_last = d.cmd("ime bounds %d %d" % (end_utf16 - 1, end_utf16)).get("bounds") or {}
+            self.check("ime_regress.history_long_filter_candidate_bounds_inside",
+                       self._bounds_inside_field(g, b_end)
+                       and self._bounds_inside_field(g, b_last)
+                       and b_last.get("width", 0) > 0
+                       and abs(b_end.get("left", -999) - g.get("cursor_x", 0)) <= 1.0
+                       and abs(b_last.get("right", -999) - g.get("cursor_x", 0)) <= 1.0,
+                       {"end_bounds": b_end, "last_bounds": b_last,
+                        "cursor_x": g.get("cursor_x"), "left": g.get("left"),
+                        "right": g.get("right")})
+
+            shots_dir = self.out / "screenshots" / "ime"
+            shots_dir.mkdir(parents=True, exist_ok=True)
+            shot_end = shots_dir / "history-long-filter-end.png"
+            shot_left3 = shots_dir / "history-long-filter-left3.png"
+            d.shot(str(shot_end))
+            md5_end = hashlib.md5(shot_end.read_bytes()).hexdigest()
+            old_offset = s.get("cursor_offset")
+            old_cursor_x = g.get("cursor_x", 0)
+            old_scroll_x = g.get("scroll_x", 0)
+            for _ in range(3):
+                d.cmd("key left")
+            s = ti()
+            g = s.get("geometry") or {}
+            caret_utf16 = s.get("selected_utf16") or [0, 0]
+            b_left = d.cmd("ime bounds %d %d" % (caret_utf16[0], caret_utf16[1])).get("bounds") or {}
+            self.check("ime_regress.history_long_filter_left_moves_caret_visibly",
+                       s.get("cursor_offset") == old_offset - 3
+                       and g.get("cursor_x", 1e9) < old_cursor_x - 5.0
+                       and abs(g.get("scroll_x", -1) - old_scroll_x) < 0.01
+                       and g.get("left", 0) <= g.get("cursor_x", -1) <= g.get("right", 0) - ((g.get("caret_bounds") or {}).get("width", 1.0)) + 0.5
+                       and self._bounds_inside_field(g, b_left)
+                       and abs(b_left.get("left", -999) - g.get("cursor_x", 0)) <= 1.0,
+                       {"cursor_offset": s.get("cursor_offset"),
+                        "old_offset": old_offset,
+                        "cursor_x": g.get("cursor_x"), "old_cursor_x": old_cursor_x,
+                        "scroll_x": g.get("scroll_x"), "bounds": b_left})
+            d.shot(str(shot_left3))
+            md5_left3 = hashlib.md5(shot_left3.read_bytes()).hexdigest()
+            self.check("ime_regress.history_long_filter_left_repaints",
+                       md5_end != md5_left3,
+                       {"end_md5": md5_end, "left3_md5": md5_left3})
+            self.artifacts.setdefault("ime_regression_screenshots", []).extend(
+                [shot_end.name, shot_left3.name])
+        finally:
+            d.quit()
+
+    def run_ime_blur_refocus_regressions(self, fixture):
+        """Blur policy probe: clicking a History request row cancels active
+        composition (restoring pre-composition text/selection), clears the
+        active field/UI, and refocusing resumes editing with no stale mark."""
+        d, _ = self.start_fixture(fixture, "history", "ime-regress-blur")
+        try:
+            def ti():
+                return (d.state().get("theme") or {}).get("text_input") or {}
+
+            d.cmd("focus audit-tool")
+            s = d.cmd("ime mark shu").get("text_input") or {}
+            self.check("ime_regress.history_blur_mark_before_click",
+                       s.get("field") == "audit-tool" and s.get("value") == "navigateshu"
+                       and s.get("marked_utf16") == [8, 11], s)
+
+            _, row_bounds = self.click_control(
+                d, "audit-row-card-req_resume_01", 1280, 800,
+                "ime_regress.history_blur_click_row")
+            st = d.state()
+            th = st.get("theme") or {}
+            audit = st.get("audit") or {}
+            filter_form = audit.get("filter_form") or {}
+            self.check("ime_regress.history_row_blur_cancels_and_clears_field",
+                       th.get("text_input") is None
+                       and th.get("focused_field") is None
+                       and filter_form.get("tool") == "navigate"
+                       and audit.get("selected_id") == "req_resume_01",
+                       {"row_bounds": row_bounds, "text_input": th.get("text_input"),
+                        "focused_field": th.get("focused_field"),
+                        "model_tool": filter_form.get("tool"),
+                        "selected_id": audit.get("selected_id")})
+
+            _, field_bounds = self.click_control(
+                d, "audit-tool-field", 1280, 800,
+                "ime_regress.history_blur_refocus_field")
+            s = ti()
+            self.check("ime_regress.history_refocus_has_no_stale_mark",
+                       s.get("field") == "audit-tool" and s.get("value") == "navigate"
+                       and s.get("marked_range") is None and s.get("marked_utf16") is None,
+                       {"field_bounds": field_bounds, "text_input": s})
+            d.cmd("key end")
+            s = d.cmd("ime mark ce").get("text_input") or {}
+            self.check("ime_regress.history_refocus_ime_mark_works",
+                       s.get("value") == "navigatece"
+                       and s.get("marked_utf16") == [8, 10], s)
+            s = d.cmd("ime commit 测").get("text_input") or {}
+            self.check("ime_regress.history_refocus_ime_commit_works",
+                       s.get("value") == "navigate测" and s.get("marked_range") is None, s)
+        finally:
+            d.quit()
+
+    def run_ime_composition_cancel_regressions(self, fixture):
+        """BUG-04 probes: unconfirmed pre-edit is cancelled (restoring the
+        pre-composition text and selection), explicitly committed candidates
+        survive, and save/create/query requests never carry raw composing text
+        in either blur-then-action or direct-action ordering."""
+
+        def latest_request(state, kind):
+            requests = (state.get("model_meta") or {}).get("requests") or []
+            return next((r for r in reversed(requests) if r.get("kind") == kind), None)
+
+        # History: selection replacement restore, blur-then-query, and direct
+        # click query after an explicitly committed candidate.
+        d, _ = self.start_fixture(fixture, "history", "ime-cancel-history")
+        try:
+            def ti():
+                return (d.state().get("theme") or {}).get("text_input") or {}
+
+            d.cmd("focus audit-tool")
+            s = d.cmd("ime select 4 8").get("text_input") or {}
+            self.check("ime_cancel.selection_selected_gate",
+                       s.get("selected_range") == [4, 8], s)
+            s = d.cmd("ime mark shu").get("text_input") or {}
+            self.check("ime_cancel.selection_mark_replaces_selection",
+                       s.get("value") == "navishu"
+                       and s.get("marked_range") == [4, 7]
+                       and s.get("marked_utf16") == [4, 7], s)
+            s = d.cmd("ime unmark").get("text_input") or {}
+            self.check("ime_cancel.unmark_restores_text_and_selection",
+                       s.get("value") == "navigate"
+                       and s.get("selected_range") == [4, 8]
+                       and s.get("marked_range") is None
+                       and s.get("marked_utf16") is None, s)
+            st = d.state()
+            self.check("ime_cancel.unmark_restores_model_tool",
+                       (st.get("audit") or {}).get("filter_form", {}).get("tool") == "navigate",
+                       {"model_tool": (st.get("audit") or {}).get("filter_form")})
+
+            d.cmd("ime select 4 8")
+            s = d.cmd("ime mark shu").get("text_input") or {}
+            self.check("ime_cancel.selection_mark_before_blur",
+                       s.get("value") == "navishu", s)
+            _, row_bounds = self.click_control(
+                d, "audit-row-card-req_resume_01", 1280, 800,
+                "ime_cancel.history_blur_row")
+            st = d.state()
+            th = st.get("theme") or {}
+            audit = st.get("audit") or {}
+            self.check("ime_cancel.history_blur_restores_selection_replaced_text",
+                       th.get("text_input") is None and th.get("focused_field") is None
+                       and (audit.get("filter_form") or {}).get("tool") == "navigate"
+                       and audit.get("selected_id") == "req_resume_01",
+                       {"row_bounds": row_bounds, "model_tool": audit.get("filter_form"),
+                        "selected_id": audit.get("selected_id")})
+            seq = st["model_meta"]["next_request_seq"]
+            self.click_control(d, "audit-query", 1280, 800,
+                               "ime_cancel.history_blur_then_query")
+            st = d.state()
+            reqs = self.requests_after(st, seq)
+            query = next((r for r in reqs if r.get("kind") == "AuditQuery"), None)
+            stats = next((r for r in reqs if r.get("kind") == "AuditStats"), None)
+            query_params = (query or {}).get("params") or {}
+            stats_params = (stats or {}).get("params") or {}
+            self.check("ime_cancel.history_blur_then_query_only_confirmed_text",
+                       bool(query) and bool(stats)
+                       and query_params.get("tool") == "navigate"
+                       and stats_params.get("tool") == "navigate"
+                       and "shu" not in json.dumps(query_params, ensure_ascii=False),
+                       {"requests": reqs,
+                        "model_tool": (st.get("audit") or {}).get("filter_form")})
+
+            d.cmd("focus audit-tool")
+            d.cmd("key end")
+            s = d.cmd("ime commit 书").get("text_input") or {}
+            self.check("ime_cancel.history_commit_candidate_before_direct",
+                       s.get("value") == "navigate书" and s.get("marked_range") is None, s)
+            s = d.cmd("ime mark shu").get("text_input") or {}
+            self.check("ime_cancel.history_direct_mark_before_query",
+                       s.get("value") == "navigate书shu"
+                       and s.get("marked_utf16") == [9, 12], s)
+            st = d.state()
+            seq = st["model_meta"]["next_request_seq"]
+            self.click_control(d, "audit-query", 1280, 800,
+                               "ime_cancel.history_direct_query")
+            st = d.state()
+            reqs = self.requests_after(st, seq)
+            query = next((r for r in reqs if r.get("kind") == "AuditQuery"), None)
+            stats = next((r for r in reqs if r.get("kind") == "AuditStats"), None)
+            query_params = (query or {}).get("params") or {}
+            stats_params = (stats or {}).get("params") or {}
+            self.check("ime_cancel.history_direct_query_only_confirmed_text",
+                       bool(query) and bool(stats)
+                       and query_params.get("tool") == "navigate书"
+                       and stats_params.get("tool") == "navigate书"
+                       and "shu" not in json.dumps(query_params, ensure_ascii=False)
+                       and (st.get("audit") or {}).get("filter_form", {}).get("tool") == "navigate书",
+                       {"requests": reqs,
+                        "model_tool": (st.get("audit") or {}).get("filter_form")})
+            s = ti()
+            self.check("ime_cancel.history_direct_query_clears_mark",
+                       (s == {} or (s.get("value") == "navigate书"
+                                    and s.get("marked_range") is None)), s)
+        finally:
+            d.quit()
+
+        # Settings: blur-then-save keeps a committed candidate; direct save
+        # restores the empty pre-composition text.
+        d, _ = self.start_fixture(fixture, "settings", "ime-cancel-settings-blur")
+        try:
+            d.cmd("focus settings-allowed-hosts")
+            s = d.cmd("ime commit 书").get("text_input") or {}
+            self.check("ime_cancel.settings_commit_candidate_before_blur",
+                       s.get("value") == "书", s)
+            s = d.cmd("ime mark shu").get("text_input") or {}
+            self.check("ime_cancel.settings_mark_before_blur",
+                       s.get("field") == "settings-allowed-hosts"
+                       and s.get("value") == "书shu"
+                       and s.get("marked_utf16") == [1, 4], s)
+            d.cmd("focus settings-allowed-origins")
+            st = d.state()
+            th = st.get("theme") or {}
+            form = (st.get("settings") or {}).get("form") or {}
+            self.check("ime_cancel.settings_blur_restores_committed_candidate",
+                       form.get("allowed_hosts") == "书"
+                       and (th.get("text_input") or {}).get("field") == "settings-allowed-origins",
+                       {"allowed_hosts": form.get("allowed_hosts"),
+                        "text_input": th.get("text_input")})
+            seq = st["model_meta"]["next_request_seq"]
+            self.click_header_control(d, "settings-save", 1280, 800,
+                                      "ime_cancel.settings_blur_then_save")
+            st = d.state()
+            update = latest_request(st, "SettingsUpdate")
+            reqs = self.requests_after(st, seq)
+            params = (update or {}).get("params") or {}
+            self.check("ime_cancel.settings_blur_then_save_only_confirmed_text",
+                       bool(reqs) and params.get("allowed_hosts") == ["书"]
+                       and "shu" not in json.dumps(params, ensure_ascii=False),
+                       {"requests": reqs, "allowed_hosts": params.get("allowed_hosts")})
+        finally:
+            d.quit()
+
+        d, _ = self.start_fixture(fixture, "settings", "ime-cancel-settings-direct")
+        try:
+            d.cmd("focus settings-allowed-hosts")
+            s = d.cmd("ime mark shu").get("text_input") or {}
+            self.check("ime_cancel.settings_direct_mark_before_save",
+                       s.get("field") == "settings-allowed-hosts"
+                       and s.get("value") == "shu"
+                       and s.get("marked_utf16") == [0, 3], s)
+            st = d.state()
+            seq = st["model_meta"]["next_request_seq"]
+            self.click_header_control(d, "settings-save", 1280, 800,
+                                      "ime_cancel.settings_direct_save")
+            st = d.state()
+            reqs = self.requests_after(st, seq)
+            update = latest_request(st, "SettingsUpdate")
+            params = (update or {}).get("params") or {}
+            form = (st.get("settings") or {}).get("form") or {}
+            self.check("ime_cancel.settings_direct_save_only_confirmed_text",
+                       bool(reqs) and params.get("allowed_hosts") == []
+                       and form.get("allowed_hosts") == ""
+                       and "shu" not in json.dumps(params, ensure_ascii=False),
+                       {"requests": reqs, "allowed_hosts": params.get("allowed_hosts"),
+                        "form_allowed_hosts": form.get("allowed_hosts")})
+            th = st.get("theme") or {}
+            s = th.get("text_input") or {}
+            self.check("ime_cancel.settings_direct_save_clears_mark",
+                       s == {} or (s.get("field") == "settings-allowed-hosts"
+                                   and s.get("value") == ""
+                                   and s.get("marked_range") is None), s)
+        finally:
+            d.quit()
+
+        # Keys: blur-then-create restores the original domain list; direct
+        # create keeps an explicitly committed extra domain.
+        d, _ = self.start_fixture(fixture, "keys", "ime-cancel-keys-blur")
+        try:
+            d.cmd("focus key-domains")
+            d.cmd("key end")
+            s = d.cmd("ime mark shu").get("text_input") or {}
+            self.check("ime_cancel.keys_mark_before_blur",
+                       s.get("field") == "key-domains"
+                       and s.get("value").endswith("*.internal.testshu")
+                       and s.get("marked_utf16") == [37, 40], s)
+            d.cmd("focus key-name")
+            st = d.state()
+            wizard = (st.get("keys") or {}).get("wizard") or {}
+            self.check("ime_cancel.keys_blur_restores_original_domains",
+                       wizard.get("allowed_domains") == "intranet.example.com, *.internal.test"
+                       and ((st.get("theme") or {}).get("text_input") or {}).get("field") == "key-name",
+                       {"allowed_domains": wizard.get("allowed_domains"),
+                        "text_input": (st.get("theme") or {}).get("text_input")})
+            seq = st["model_meta"]["next_request_seq"]
+            self.click_control(d, "keys-create-submit", 1280, 800,
+                               "ime_cancel.keys_blur_then_create")
+            st = d.state()
+            reqs = self.requests_after(st, seq)
+            create = next((r for r in reqs if r.get("kind") == "KeyCreate"), None)
+            params = (create or {}).get("params") or {}
+            self.check("ime_cancel.keys_blur_then_create_only_confirmed_text",
+                       bool(create)
+                       and params.get("allowed_domains") == ["intranet.example.com", "*.internal.test"]
+                       and "shu" not in json.dumps(params, ensure_ascii=False),
+                       {"requests": reqs, "allowed_domains": params.get("allowed_domains")})
+        finally:
+            d.quit()
+
+        d, _ = self.start_fixture(fixture, "keys", "ime-cancel-keys-direct")
+        try:
+            d.cmd("focus key-domains")
+            d.cmd("key end")
+            s = d.cmd("ime commit 额外.example").get("text_input") or {}
+            self.check("ime_cancel.keys_commit_candidate_before_direct",
+                       s.get("value") == "intranet.example.com, *.internal.test额外.example", s)
+            s = d.cmd("ime mark shu").get("text_input") or {}
+            self.check("ime_cancel.keys_direct_mark_before_create",
+                       s.get("value") == "intranet.example.com, *.internal.test额外.exampleshu"
+                       and s.get("marked_range") is not None, s)
+            st = d.state()
+            seq = st["model_meta"]["next_request_seq"]
+            self.click_control(d, "keys-create-submit", 1280, 800,
+                               "ime_cancel.keys_direct_create")
+            st = d.state()
+            reqs = self.requests_after(st, seq)
+            create = next((r for r in reqs if r.get("kind") == "KeyCreate"), None)
+            params = (create or {}).get("params") or {}
+            wizard = (st.get("keys") or {}).get("wizard") or {}
+            self.check("ime_cancel.keys_direct_create_only_confirmed_text",
+                       bool(create)
+                       and params.get("allowed_domains")
+                       == ["intranet.example.com", "*.internal.test额外.example"]
+                       and wizard.get("allowed_domains")
+                       == "intranet.example.com, *.internal.test额外.example"
+                       and "shu" not in json.dumps(params, ensure_ascii=False),
+                       {"requests": reqs, "allowed_domains": params.get("allowed_domains"),
+                        "wizard_domains": wizard.get("allowed_domains")})
+        finally:
+            d.quit()
+
     def run_runtime_phase(self):
         if not self.args.egomcp or not self.args.ego_browser:
             self.skip("runtime.real_sidecar_theme_switch", "pass --egomcp and --ego-browser to enable")
@@ -2217,25 +3229,30 @@ class Runner:
                                 width=width, height=height)
 
     def run_overview_responsive_layouts(self, fixture, stress):
-        """R-01/R-03: overview metric cards wrap to 2x2 below 925px and stay
-        single-row at >=925px, keeping values/helpers inside card borders."""
+        """PPY-54: two service cards share one row at >=1000px with equal
+        heights and equal-height dividers; below 1000px they stack vertically.
+        MCP and FRP footer metrics stay inside their cells at every width."""
         cases = [
             (720, 800, fixture, "normal"),
             (720, 720, fixture, "normal"),
             (760, 800, fixture, "normal"),
             (800, 800, fixture, "normal"),
-            (899, 800, fixture, "normal"),
             (900, 800, fixture, "normal"),
             (924, 800, fixture, "normal"),
             (925, 800, fixture, "normal"),
+            (999, 800, fixture, "normal"),
+            (1000, 800, fixture, "normal"),
+            (1100, 720, fixture, "normal"),
+            (1280, 800, fixture, "normal"),
             (720, 800, stress, "stress"),
-            (760, 800, stress, "stress"),
             (800, 800, stress, "stress"),
             (900, 800, stress, "stress"),
-            (924, 800, stress, "stress"),
-            (925, 800, stress, "stress"),
+            (999, 800, stress, "stress"),
+            (1000, 800, stress, "stress"),
+            (1280, 800, stress, "stress"),
         ]
-        keys = ["sessions", "approvals", "calls", "avg"]
+        mcp_keys = ["sessions", "approvals", "calls", "avg"]
+        frp_keys = ["online", "registered", "connections"]
         for W, H, fx, kind in cases:
             tag = "overview-responsive-%s-%dx%d" % (kind, W, H)
             d, _ = self.start_fixture(fx, "overview", tag, width=W, height=H)
@@ -2249,43 +3266,96 @@ class Runner:
                            st.get("window_size") == {"width": W, "height": H}
                            and st.get("workspace") == "Overview",
                            {"window_size": st.get("window_size"), "workspace": st.get("workspace")})
-                cards = {}
-                for key in keys:
+                mcp_card = controls.get("overview-service-card-mcp")
+                frp_card = controls.get("overview-service-card-frp")
+                mcp_div = controls.get("overview-service-mcp-divider")
+                frp_div = controls.get("overview-service-frp-divider")
+                for name, box in (("mcp_card", mcp_card), ("frp_card", frp_card)):
+                    self.check(prefix + ".%s_in_window" % name,
+                               bool(box) and box["x0"] >= 208.0 - 0.5
+                               and box["x1"] <= W - 6.0 + 0.5
+                               and box["y0"] >= 66.0 - 0.5
+                               and box["y1"] <= H - 6.0 + 0.5
+                               and box["w"] >= 200.0 and box["h"] >= 140.0,
+                               {"bounds": box})
+                for name, div, card in (("mcp", mcp_div, mcp_card), ("frp", frp_div, frp_card)):
+                    self.check(prefix + ".%s_divider_inside_card" % name,
+                               bool(div) and bool(card)
+                               and div["x0"] >= card["x0"] - 0.5
+                               and div["x1"] <= card["x1"] + 0.5
+                               and div["y0"] >= card["y0"]
+                               and div["y1"] <= card["y1"]
+                               and 0.5 <= (div["y1"] - div["y0"]) <= 2.0
+                               and 55.0 <= (card["y1"] - div["y0"]) <= 80.0,
+                               {"divider": div, "card": card})
+                if bool(mcp_card) and bool(frp_card):
+                    if W < 1000:
+                        self.check(prefix + ".service_cards_stacked",
+                                   frp_card["y0"] >= mcp_card["y1"] - 0.5
+                                   and abs(mcp_card["x0"] - frp_card["x0"]) <= 0.5
+                                   and abs(mcp_card["w"] - frp_card["w"]) <= 0.5,
+                                   {"mcp": mcp_card, "frp": frp_card})
+                    else:
+                        self.check(prefix + ".service_cards_side_by_side",
+                                   mcp_card["x1"] <= frp_card["x0"] - 8.0
+                                   and abs(mcp_card["y0"] - frp_card["y0"]) <= 0.5
+                                   and abs(mcp_card["h"] - frp_card["h"]) <= 0.5
+                                   and abs(mcp_card["w"] - frp_card["w"]) <= 1.0,
+                                   {"mcp": mcp_card, "frp": frp_card})
+                        self.check(prefix + ".dividers_equal_height",
+                                   bool(mcp_div) and bool(frp_div)
+                                   and abs(mcp_div["y0"] - frp_div["y0"]) <= 0.5
+                                   and abs(mcp_div["y1"] - frp_div["y1"]) <= 0.5,
+                                   {"mcp_divider": mcp_div, "frp_divider": frp_div})
+                for key in mcp_keys:
                     c = controls.get("overview-metric-" + key)
                     v = controls.get("overview-metric-" + key + "-value")
                     h = controls.get("overview-metric-" + key + "-helper")
-                    cards[key] = c
-                    self.check(prefix + ".card_in_window." + key,
-                               bool(c) and c["x0"] >= 208.0 - 0.5
-                               and c["x1"] <= W - 6.0 + 0.5
-                               and c["y0"] >= 66.0 - 0.5
-                               and c["y1"] <= H - 6.0 + 0.5
-                               and c["w"] >= 100.0,
-                               {"bounds": c})
-                    for name, box in (("value", v), ("helper", h)):
-                        self.check(prefix + ".%s_inside_card.%s" % (name, key),
-                                   bool(box) and bool(c)
-                                   and box["x0"] >= c["x0"] - 0.5
-                                   and box["x1"] <= c["x1"] + 0.5
-                                   and box["y0"] >= c["y0"] - 0.5
-                                   and box["y1"] <= c["y1"] + 0.5,
-                                   {"bounds": box, "card": c})
-                if all(cards.get(k) for k in keys):
-                    if W < 925:
-                        self.check(prefix + ".cards_wrap_2x2",
-                                   abs(cards["sessions"]["y0"] - cards["approvals"]["y0"]) <= 0.5
-                                   and abs(cards["calls"]["y0"] - cards["avg"]["y0"]) <= 0.5
-                                   and cards["calls"]["y0"] > cards["sessions"]["y0"] + 1.0
-                                   and abs(cards["sessions"]["x0"] - cards["calls"]["x0"]) <= 0.5
-                                   and abs(cards["approvals"]["x0"] - cards["avg"]["x0"]) <= 0.5,
-                                   {k: cards[k] for k in keys})
-                    else:
-                        self.check(prefix + ".cards_single_row",
-                                   all(abs(cards[k]["y0"] - cards["sessions"]["y0"]) <= 0.5 for k in keys),
-                                   {k: cards[k] for k in keys})
+                    self.check(prefix + ".mcp_metric_in_footer." + key,
+                               bool(c) and bool(mcp_card) and bool(mcp_div)
+                               and c["x0"] >= mcp_card["x0"] - 0.5
+                               and c["x1"] <= mcp_card["x1"] + 0.5
+                               and c["y0"] >= mcp_div["y0"] - 0.5
+                               and c["y1"] <= mcp_card["y1"] + 0.5
+                               and c["w"] >= 40.0,
+                               {"bounds": c, "divider": mcp_div, "card": mcp_card})
+                    self.check(prefix + ".mcp_metric_value_inside_cell." + key,
+                               bool(v) and bool(c)
+                               and v["x0"] >= c["x0"] - 0.5
+                               and v["x1"] <= c["x1"] + 0.5
+                               and v["y0"] >= c["y0"] - 0.5
+                               and v["y1"] <= c["y1"] + 0.5,
+                               {"bounds": v, "cell": c})
+                    if key in ("calls", "avg"):
+                        self.check(prefix + ".mcp_metric_helper_inside_cell." + key,
+                                   bool(h) and bool(c)
+                                   and h["x0"] >= c["x0"] - 0.5
+                                   and h["x1"] <= c["x1"] + 0.5
+                                   and h["y0"] >= c["y0"] - 0.5
+                                   and h["y1"] <= c["y1"] + 0.5,
+                                   {"bounds": h, "cell": c})
+                for key in frp_keys:
+                    c = controls.get("overview-frp-metric-" + key)
+                    v = controls.get("overview-frp-metric-" + key + "-value")
+                    self.check(prefix + ".frp_metric_in_footer." + key,
+                               bool(c) and bool(frp_card) and bool(frp_div)
+                               and c["x0"] >= frp_card["x0"] - 0.5
+                               and c["x1"] <= frp_card["x1"] + 0.5
+                               and c["y0"] >= frp_div["y0"] - 0.5
+                               and c["y1"] <= frp_card["y1"] + 0.5
+                               and c["w"] >= 40.0,
+                               {"bounds": c, "divider": frp_div, "card": frp_card})
+                    self.check(prefix + ".frp_metric_value_inside_cell." + key,
+                               bool(v) and bool(c)
+                               and v["x0"] >= c["x0"] - 0.5
+                               and v["x1"] <= c["x1"] + 0.5
+                               and v["y0"] >= c["y0"] - 0.5
+                               and v["y1"] <= c["y1"] + 0.5,
+                               {"bounds": v, "cell": c})
                 out = {k: b for k, b in controls.items()
                        if b["x1"] > W + 0.5 or b["y1"] > H + 0.5 or b["x0"] < -0.5 or b["y0"] < -0.5}
-                self.check(prefix + ".no_cropped_recorded_controls", not out, {"out_of_window": out})
+                self.check(prefix + ".no_cropped_recorded_controls", not out,
+                           {"out_of_window": out})
             finally:
                 d.quit()
 
@@ -3707,14 +4777,437 @@ class Runner:
             finally:
                 d.quit()
 
+    def run_overview_service_cards(self, fixture):
+        """PPY-54: dual service cards, compact coloured risk label beside the
+        browser check (AA readable in light/dark, no narrow overflow), aligned
+        status/metrics dividers for long wrapped copy, FRP disabled/stale
+        states, reduced card height, plus nav-return immediate refresh and FRP
+        card actions."""
+        base = json.loads(Path(fixture).read_text(encoding="utf-8"))
+        long_error = (
+            "启动失败：listen tcp 127.0.0.1:7000: bind: address already in use；"
+            "端口仍被其他进程占用，请停止占用该端口的进程并确认 TLS 强制配置后重试。"
+            "错误详情：无法绑定监听端口，frps 未开始监听，客户端接入将失败。"
+        )
+        risk_cases = {
+            "loopback": ("低风险｜本地回环", "Info", "success"),
+            "vpn": ("中风险｜VPN/内网明文", "Warning", "warning"),
+            "reverse_proxy": ("中风险｜HTTPS 反向代理", "Warning", "warning"),
+            "dev_plaintext": ("高风险｜局域网明文", "Danger", "danger"),
+        }
+
+        def write_variant(name, mutate):
+            fx = json.loads(json.dumps(base))
+            mutate(fx)
+            path = self.work / ("overview-%s.json" % name)
+            path.write_text(json.dumps(fx, ensure_ascii=False), encoding="utf-8")
+            return path
+
+        def mutate_wrap(fx):
+            fx["status"]["network_mode"] = "dev_plaintext"
+            fx["frp"].update({
+                "status": "failed",
+                "running": False,
+                "stale": False,
+                "last_error": long_error,
+                "proxies": [],
+                "clients": [],
+                "metrics": {"online_clients": 1, "registered_proxies": 2, "offline_proxies": 0},
+            })
+
+        def mutate_disabled(fx):
+            fx["frp"].update({
+                "status": "disabled",
+                "running": False,
+                "dirty": False,
+                "applied": None,
+                "stale": False,
+                "snapshot_at": "",
+                "snapshot_error": "",
+                "last_error": "",
+                "proxies": [],
+                "clients": [],
+                "metrics": {"online_clients": 0, "registered_proxies": 0, "offline_proxies": 0},
+            })
+
+        def mutate_stale(fx):
+            fx["frp"].update({
+                "status": "running",
+                "running": True,
+                "stale": True,
+                "snapshot_at": "2026-12-18T14:32:03Z",
+                "snapshot_error": "frp snapshot timeout",
+                "metrics": {"online_clients": 1, "registered_proxies": 2, "offline_proxies": 0},
+            })
+            fx["frp"]["proxies"][0]["conns"] = 1
+            fx["frp"]["proxies"][1]["conns"] = 2
+
+        wrap_path = write_variant("wrap", mutate_wrap)
+        disabled_path = write_variant("disabled", mutate_disabled)
+        stale_path = write_variant("stale", mutate_stale)
+        shots_dir = self.out / "screenshots" / "overview"
+        shots_dir.mkdir(parents=True, exist_ok=True)
+
+        def check_cards(prefix, cb, W, expect_side_by_side):
+            mcp_card = cb.get("overview-service-card-mcp")
+            frp_card = cb.get("overview-service-card-frp")
+            mcp_div = cb.get("overview-service-mcp-divider")
+            frp_div = cb.get("overview-service-frp-divider")
+            if not (mcp_card and frp_card and mcp_div and frp_div):
+                self.check(prefix + ".service_card_controls_present", False,
+                           {"mcp_card": mcp_card, "frp_card": frp_card,
+                            "mcp_divider": mcp_div, "frp_divider": frp_div})
+                return
+            if expect_side_by_side:
+                self.check(prefix + ".cards_side_by_side_equal_height",
+                           mcp_card["x1"] <= frp_card["x0"] - 8.0
+                           and abs(mcp_card["y0"] - frp_card["y0"]) <= 0.5
+                           and abs(mcp_card["h"] - frp_card["h"]) <= 0.5,
+                           {"mcp": mcp_card, "frp": frp_card})
+                self.check(prefix + ".dividers_same_y",
+                           abs(mcp_div["y0"] - frp_div["y0"]) <= 0.5
+                           and abs(mcp_div["y1"] - frp_div["y1"]) <= 0.5
+                           and abs((mcp_card["y1"] - mcp_div["y0"])
+                                   - (frp_card["y1"] - frp_div["y0"])) <= 0.5,
+                           {"mcp_divider": mcp_div, "frp_divider": frp_div,
+                            "mcp_card": mcp_card, "frp_card": frp_card})
+                self.check(prefix + ".cards_reduced_height",
+                           mcp_card["h"] <= 265.0 and frp_card["h"] <= 265.0,
+                           {"mcp_h": mcp_card["h"], "frp_h": frp_card["h"],
+                            "baseline_h": 281.0})
+            else:
+                self.check(prefix + ".cards_stacked",
+                           frp_card["y0"] >= mcp_card["y1"] - 0.5
+                           and abs(mcp_card["x0"] - frp_card["x0"]) <= 0.5
+                           and abs(mcp_card["w"] - frp_card["w"]) <= 0.5,
+                           {"mcp": mcp_card, "frp": frp_card})
+                self.check(prefix + ".cards_reduced_height",
+                           mcp_card["h"] <= 265.0 and frp_card["h"] <= 265.0,
+                           {"mcp_h": mcp_card["h"], "frp_h": frp_card["h"],
+                            "baseline_mcp_h": 281.0})
+            for name, div, card in (("mcp", mcp_div, mcp_card), ("frp", frp_div, frp_card)):
+                self.check(prefix + ".%s_divider_inside_card" % name,
+                           div["x0"] >= card["x0"] - 0.5 and div["x1"] <= card["x1"] + 0.5
+                           and div["y0"] >= card["y0"] and div["y1"] <= card["y1"]
+                           and 55.0 <= (card["y1"] - div["y0"]) <= 80.0,
+                           {"divider": div, "card": card})
+
+        def check_risk_row(prefix, st, cb, W, H, mode):
+            label, level, token = risk_cases[mode]
+            sc = (st.get("overview") or {}).get("service_cards") or {}
+            palette = (st.get("theme") or {}).get("palette") or {}
+            surface = palette.get("surface")
+            fg = palette.get(token)
+            ratio = (wcag_contrast(fg, surface)
+                     if isinstance(fg, int) and isinstance(surface, int) else None)
+            card = cb.get("overview-service-card-mcp")
+            browser = cb.get("overview-browser-check")
+            risk = cb.get("overview-service-mcp-risk")
+            divider = cb.get("overview-service-mcp-divider")
+            self.check(prefix + ".risk_label_copy_and_level",
+                       sc.get("risk_mode") == mode
+                       and sc.get("risk_label") == label
+                       and sc.get("risk_level") == level,
+                       {"risk_mode": sc.get("risk_mode"),
+                        "risk_label": sc.get("risk_label"),
+                        "risk_level": sc.get("risk_level")})
+            self.check(prefix + ".risk_label_contrast_" + token,
+                       ratio is not None and ratio >= 4.5,
+                       {"level": level, "token": token, "fg": fg,
+                        "surface": surface, "ratio": ratio})
+            self.check(prefix + ".risk_label_same_row_right_of_browser",
+                       bool(card) and bool(browser) and bool(risk) and bool(divider)
+                       and risk["w"] > 0.0 and 8.0 <= risk["h"] <= 22.0
+                       and browser["x0"] >= card["x0"] + 15.0
+                       and risk["x0"] >= browser["x1"] - 0.5
+                       and risk["x0"] - browser["x1"] <= 12.0
+                       and abs((risk["y0"] + risk["y1"]) / 2.0
+                               - (browser["y0"] + browser["y1"]) / 2.0) <= 2.0
+                       and risk["x1"] <= card["x1"] - 15.5
+                       and risk["x1"] >= card["x1"] - 20.0
+                       and risk["x0"] >= card["x0"] + 15.0
+                       and risk["y0"] >= card["y0"]
+                       and risk["y1"] <= divider["y0"] + 0.5
+                       and risk["x1"] <= W - 6.0 + 0.5
+                       and risk["y1"] <= H - 6.0 + 0.5,
+                       {"risk": risk, "browser": browser, "card": card,
+                        "divider": divider, "W": W, "H": H})
+            return sc
+
+        # ---- Default running/idle fixture ----
+        prefix = "overview.service_cards.default"
+        d, _ = self.start_fixture(fixture, "overview", "overview-service-default",
+                                  width=1280, height=800)
+        try:
+            d.theme("light")
+            st = d.state()
+            cb = d.layout().get("control_bounds") or {}
+            sc = (st.get("overview") or {}).get("service_cards") or {}
+            self.check(prefix + ".manual_refresh_controls_removed",
+                       cb.get("hdr-copy-url") is None and cb.get("hdr-refresh") is None
+                       and cb.get("ov-refresh") is None
+                       and bool(cb.get("notifications-bell"))
+                       and bool(cb.get("ov-copy-url")) and bool(cb.get("ov-doctor"))
+                       and bool(cb.get("ov-pause")),
+                       {"hdr_copy_url": cb.get("hdr-copy-url"),
+                        "hdr_refresh": cb.get("hdr-refresh"),
+                        "ov_refresh": cb.get("ov-refresh")})
+            self.check(prefix + ".mcp_card_status_and_browser",
+                       sc.get("mcp_status") == "运行中"
+                       and sc.get("mcp_status_tone") == "Success"
+                       and sc.get("browser_label") == "浏览器 · 23:00 检测通过"
+                       and sc.get("browser_compatible") is True,
+                       {"service_cards": sc})
+            self.check(prefix + ".frp_card_running_idle",
+                       sc.get("frp_status_label") == "运行中"
+                       and sc.get("frp_tone") == "Success"
+                       and sc.get("frp_stale") is False
+                       and sc.get("frp_dimmed") is False
+                       and sc.get("frp_headline") == "代理已注册，当前空闲"
+                       and sc.get("frp_detail") == "尚未检测 MCP 入口是否可达"
+                       and sc.get("frp_action") == "ViewDetails"
+                       and sc.get("frp_action_label") == "查看内网穿透详情 →"
+                       and sc.get("frp_online_clients") == 1
+                       and sc.get("frp_registered_proxies") == 2
+                       and sc.get("frp_current_connections") == 0,
+                       {"service_cards": sc})
+            check_cards(prefix, cb, 1280, True)
+            mcp_card_b = cb.get("overview-service-card-mcp")
+            frp_card_b = cb.get("overview-service-card-frp")
+            mcp_div_b = cb.get("overview-service-mcp-divider")
+            self.check(prefix + ".cards_height_reduced_from_baseline",
+                       bool(mcp_card_b) and bool(frp_card_b) and bool(mcp_div_b)
+                       and mcp_card_b["h"] <= 230.0 and frp_card_b["h"] <= 230.0
+                       and mcp_div_b["y0"] <= 240.0,
+                       {"mcp_h": (mcp_card_b or {}).get("h"),
+                        "frp_h": (frp_card_b or {}).get("h"),
+                        "divider_y": (mcp_div_b or {}).get("y0"),
+                        "baseline_h": 281.0, "baseline_divider_y": 292.0})
+            check_risk_row(prefix + ".light", st, cb, 1280, 800, "loopback")
+            p = shots_dir / "overview-service-cards-1280x800.png"
+            r = d.shot(str(p))
+            self.check(prefix + ".screenshot_dims", r.get("dims") == [2560, 1600], r)
+            self.artifacts.setdefault("overview_service_screenshots", []).append(p.name)
+
+            # Dark theme: same compact label, AA contrast on the dark surface.
+            d.theme("dark")
+            st_dark = d.state()
+            cb_dark = d.layout().get("control_bounds") or {}
+            check_cards(prefix + ".dark", cb_dark, 1280, True)
+            check_risk_row(prefix + ".dark", st_dark, cb_dark, 1280, 800, "loopback")
+            p_dark = shots_dir / "overview-service-cards-dark-1280x800.png"
+            r_dark = d.shot(str(p_dark))
+            self.check(prefix + ".dark.screenshot_dims",
+                       r_dark.get("dims") == [2560, 1600], r_dark)
+            self.artifacts.setdefault("overview_service_screenshots", []).append(p_dark.name)
+            d.theme("light")
+
+            # Returning to Overview refreshes all visible data immediately.
+            seq0 = st["model_meta"]["next_request_seq"]
+            d.nav("keys")
+            s_keys = d.state()
+            self.check(prefix + ".leaving_overview_sends_nothing",
+                       s_keys["workspace"] == "Keys"
+                       and self.requests_after(s_keys, seq0) == [],
+                       {"requests": self.requests_after(s_keys, seq0)})
+            d.nav("overview")
+            s_back = d.state()
+            back_reqs = self.requests_after(s_back, seq0)
+            kinds = [r.get("kind") for r in back_reqs]
+            expected_kinds = ["OverviewTodayStats", "OverviewYesterdayStats",
+                              "OverviewRecent", "FrpGet", "SessionsList",
+                              "ApprovalsList"]
+            self.check(prefix + ".return_refreshes_everything_immediately",
+                       kinds == expected_kinds
+                       and all(r.get("origin") == "Background" for r in back_reqs)
+                       and sorted(s_back["auto_refresh"]["pending"]) == sorted([
+                           "approvals_list", "frp_get", "overview_recent",
+                           "overview_today_stats", "overview_yesterday_stats",
+                           "sessions_list"]),
+                       {"kinds": kinds, "pending": s_back["auto_refresh"]["pending"]})
+        finally:
+            d.quit()
+
+        # ---- Long wrapped explanation copy + long-risk short label ----
+        for W, H in ((1280, 800), (1000, 800), (760, 800), (720, 800)):
+            prefix = "overview.service_cards.wrap.%dx%d" % (W, H)
+            d, _ = self.start_fixture(wrap_path, "overview", "overview-wrap-%dx%d" % (W, H),
+                                      width=W, height=H)
+            try:
+                d.theme("light")
+                st = d.state()
+                cb = d.layout().get("control_bounds") or {}
+                sc = (st.get("overview") or {}).get("service_cards") or {}
+                check_cards(prefix, cb, W, W >= 1000)
+                check_risk_row(prefix + ".light", st, cb, W, H, "dev_plaintext")
+                risk = cb.get("overview-service-mcp-risk")
+                frp_body = cb.get("overview-service-frp-body")
+                self.check(prefix + ".frp_copy_wraps_and_risk_is_short_label",
+                           bool(risk) and bool(frp_body)
+                           and 8.0 <= risk["h"] <= 22.0 and frp_body["h"] >= 70.0,
+                           {"risk": risk, "frp_body": frp_body})
+                self.check(prefix + ".frp_failed_withdraws_numbers",
+                           sc.get("frp_status_label") == "启动失败"
+                           and sc.get("frp_tone") == "Danger"
+                           and (sc.get("frp_detail") or "").startswith("原因：启动失败")
+                           and len(sc.get("frp_detail") or "") > 60
+                           and sc.get("frp_online_clients") is None
+                           and sc.get("frp_registered_proxies") is None
+                           and sc.get("frp_current_connections") is None,
+                           {"service_cards": sc})
+                if W == 1280:
+                    p = shots_dir / "overview-service-cards-wrap-1280x800.png"
+                    r = d.shot(str(p))
+                    self.check(prefix + ".screenshot_dims", r.get("dims") == [2560, 1600], r)
+                    self.artifacts.setdefault("overview_service_screenshots", []).append(p.name)
+                if W == 760:
+                    p = shots_dir / "overview-service-cards-stacked-760x800.png"
+                    r = d.shot(str(p))
+                    self.check(prefix + ".screenshot_dims", r.get("dims") == [1520, 1600], r)
+                    self.artifacts.setdefault("overview_service_screenshots", []).append(p.name)
+                # Dark theme at every width: contrast + narrow overflow.
+                d.theme("dark")
+                st_d = d.state()
+                cb_d = d.layout().get("control_bounds") or {}
+                check_cards(prefix + ".dark", cb_d, W, W >= 1000)
+                check_risk_row(prefix + ".dark", st_d, cb_d, W, H, "dev_plaintext")
+                if W == 1280:
+                    p_d = shots_dir / "overview-service-cards-wrap-dark-1280x800.png"
+                    r_d = d.shot(str(p_d))
+                    self.check(prefix + ".dark.screenshot_dims",
+                               r_d.get("dims") == [2560, 1600], r_d)
+                    self.artifacts.setdefault("overview_service_screenshots", []).append(p_d.name)
+                if W == 760:
+                    p_d = shots_dir / "overview-service-cards-stacked-dark-760x800.png"
+                    r_d = d.shot(str(p_d))
+                    self.check(prefix + ".dark.screenshot_dims",
+                               r_d.get("dims") == [1520, 1600], r_d)
+                    self.artifacts.setdefault("overview_service_screenshots", []).append(p_d.name)
+            finally:
+                d.quit()
+
+        # ---- VPN and reverse-proxy medium-risk labels (light + dark) ----
+        for mode in ("vpn", "reverse_proxy"):
+            path = write_variant("risk-" + mode,
+                                 lambda fx, mode=mode: fx["status"].__setitem__(
+                                     "network_mode", mode))
+            prefix = "overview.service_cards.risk.%s" % mode
+            d, _ = self.start_fixture(path, "overview", "overview-risk-" + mode,
+                                      width=1280, height=800)
+            try:
+                d.theme("light")
+                st = d.state()
+                cb = d.layout().get("control_bounds") or {}
+                check_cards(prefix + ".light", cb, 1280, True)
+                check_risk_row(prefix + ".light", st, cb, 1280, 800, mode)
+                d.theme("dark")
+                st_d = d.state()
+                cb_d = d.layout().get("control_bounds") or {}
+                check_cards(prefix + ".dark", cb_d, 1280, True)
+                check_risk_row(prefix + ".dark", st_d, cb_d, 1280, 800, mode)
+            finally:
+                d.quit()
+
+        # ---- FRP disabled ----
+        for W, H in ((1280, 800), (1000, 800), (760, 800)):
+            prefix = "overview.service_cards.disabled.%dx%d" % (W, H)
+            d, _ = self.start_fixture(disabled_path, "overview", "overview-disabled-%dx%d" % (W, H),
+                                      width=W, height=H)
+            try:
+                d.theme("light")
+                st = d.state()
+                cb = d.layout().get("control_bounds") or {}
+                sc = (st.get("overview") or {}).get("service_cards") or {}
+                check_cards(prefix, cb, W, W >= 1000)
+                check_risk_row(prefix + ".light", st, cb, W, H, "loopback")
+                self.check(prefix + ".frp_disabled_hides_numbers_with_settings_link",
+                           sc.get("frp_status_label") == "未启用"
+                           and sc.get("frp_tone") == "Neutral"
+                           and sc.get("frp_stale") is False
+                           and sc.get("frp_headline") == "启用后可查看 frpc 客户端和代理连接。"
+                           and sc.get("frp_action") == "OpenSettings"
+                           and sc.get("frp_action_label") == "前往内网穿透设置 →"
+                           and sc.get("frp_online_clients") is None
+                           and sc.get("frp_registered_proxies") is None
+                           and sc.get("frp_current_connections") is None,
+                           {"service_cards": sc})
+                self.check(prefix + ".mcp_independent_of_frp",
+                           sc.get("mcp_status") == "运行中"
+                           and sc.get("mcp_status_tone") == "Success"
+                           and bool(cb.get("ov-copy-url")) and bool(cb.get("ov-doctor"))
+                           and bool(cb.get("ov-pause")),
+                           {"service_cards": sc})
+                if W == 1280:
+                    p = shots_dir / "overview-service-cards-disabled-1280x800.png"
+                    r = d.shot(str(p))
+                    self.check(prefix + ".screenshot_dims", r.get("dims") == [2560, 1600], r)
+                    self.artifacts.setdefault("overview_service_screenshots", []).append(p.name)
+                    seq = st["model_meta"]["next_request_seq"]
+                    res, _ = self.click_recorded(d, "overview-frp-action", prefix + ".click_action", W, H)
+                    s2 = d.state()
+                    reqs = self.requests_after(s2, seq)
+                    self.check(prefix + ".settings_link_opens_tunnel_config",
+                               res is not None and s2["workspace"] == "Tunnel"
+                               and s2["frp"]["active_tab"] == "config"
+                               and any(r.get("kind") == "FrpGet" for r in reqs),
+                               {"workspace": s2["workspace"], "tab": s2["frp"]["active_tab"],
+                                "requests": [r.get("kind") for r in reqs]})
+            finally:
+                d.quit()
+
+        # ---- FRP stale snapshot ----
+        for W, H in ((1280, 800), (1000, 800), (760, 800)):
+            prefix = "overview.service_cards.stale.%dx%d" % (W, H)
+            d, _ = self.start_fixture(stale_path, "overview", "overview-stale-%dx%d" % (W, H),
+                                      width=W, height=H)
+            try:
+                d.theme("light")
+                st = d.state()
+                cb = d.layout().get("control_bounds") or {}
+                sc = (st.get("overview") or {}).get("service_cards") or {}
+                check_cards(prefix, cb, W, W >= 1000)
+                check_risk_row(prefix + ".light", st, cb, W, H, "loopback")
+                self.check(prefix + ".frp_stale_keeps_dimmed_values",
+                           sc.get("frp_status_label") == "数据已过期"
+                           and sc.get("frp_tone") == "Warning"
+                           and sc.get("frp_stale") is True
+                           and sc.get("frp_dimmed") is True
+                           and sc.get("frp_headline") == "上次成功 22:32:03 · 正在重试"
+                           and sc.get("frp_detail") == "以下为上次记录，当前状态未知"
+                           and sc.get("frp_action") == "ViewDetails"
+                           and sc.get("frp_action_label") == "查看内网穿透详情 →"
+                           and sc.get("frp_online_clients") == 1
+                           and sc.get("frp_registered_proxies") == 2
+                           and sc.get("frp_current_connections") == 3,
+                           {"service_cards": sc})
+                self.check(prefix + ".mcp_remains_fresh",
+                           sc.get("mcp_status") == "运行中"
+                           and sc.get("mcp_status_tone") == "Success",
+                           {"service_cards": sc})
+                if W == 1280:
+                    p = shots_dir / "overview-service-cards-stale-1280x800.png"
+                    r = d.shot(str(p))
+                    self.check(prefix + ".screenshot_dims", r.get("dims") == [2560, 1600], r)
+                    self.artifacts.setdefault("overview_service_screenshots", []).append(p.name)
+                    seq = st["model_meta"]["next_request_seq"]
+                    res, _ = self.click_recorded(d, "overview-frp-action", prefix + ".click_action", W, H)
+                    s2 = d.state()
+                    self.check(prefix + ".details_link_opens_tunnel",
+                               res is not None and s2["workspace"] == "Tunnel"
+                               and any(r.get("kind") == "FrpGet"
+                                       for r in self.requests_after(s2, seq)),
+                               {"workspace": s2["workspace"],
+                                "requests": [r.get("kind") for r in self.requests_after(s2, seq)]})
+            finally:
+                d.quit()
+
     def run_overview_icon_actions(self, fixture):
-        """Overview hero compact icon-only actions: inline copy next to the
-        URL, top-right refresh/doctor/pause group with tooltips/aria hints,
-        and pause/resume icon hint switching."""
+        """Overview MCP card compact icon-only actions: inline copy next to
+        the URL, doctor/pause group in the card header with tooltips/aria
+        hints, pause/resume icon hint switching, and no manual refresh icon."""
         fix = json.loads(Path(fixture).read_text(encoding="utf-8"))
         expected = {
             "ov-copy-url": "复制接入地址",
-            "ov-refresh": "刷新状态",
             "ov-doctor": "运行 Doctor 诊断",
             "ov-pause": "暂停服务",
         }
@@ -3754,25 +5247,30 @@ class Runner:
                     self.check(prefix + ".copy_inline_screenshot_dims",
                                r.get("dims") == [W * 2, H * 2], r)
                     self.artifacts.setdefault("overview_screenshots", []).append(p.name)
-                action_bounds = [cb.get(k) for k in ("ov-refresh", "ov-doctor", "ov-pause")]
-                self.check(prefix + ".action_group_top_right",
-                           all(action_bounds)
+                self.check(prefix + ".refresh_icon_removed",
+                           cb.get("ov-refresh") is None
+                           and hints.get("ov-refresh") is None,
+                           {"bounds": cb.get("ov-refresh"),
+                            "hint": hints.get("ov-refresh")})
+                action_bounds = [cb.get(k) for k in ("ov-doctor", "ov-pause")]
+                mcp_card = cb.get("overview-service-card-mcp")
+                self.check(prefix + ".action_group_in_mcp_card_header",
+                           all(action_bounds) and bool(mcp_card)
                            and abs(action_bounds[0]["y0"] - action_bounds[1]["y0"]) <= 0.5
-                           and abs(action_bounds[1]["y0"] - action_bounds[2]["y0"]) <= 0.5
                            and action_bounds[0]["x1"] <= action_bounds[1]["x0"]
-                           and action_bounds[1]["x1"] <= action_bounds[2]["x0"]
-                           and action_bounds[2]["x1"] >= W - 22.0 - 30.0
-                           and action_bounds[2]["x1"] <= W - 22.0 - 8.0,
-                           {"actions": action_bounds})
-                # Refresh and Doctor clicks stay functional.
-                for ctrl, kind in (("ov-refresh", "Status"), ("ov-doctor", "Doctor")):
-                    before = d.state()["model_meta"]["next_request_seq"]
-                    res, _ = self.click_recorded(d, ctrl, prefix + ".click_" + ctrl, W, H)
-                    after = d.state()
-                    reqs = self.requests_after(after, before)
-                    self.check(prefix + ".click_" + ctrl + "_sends_request",
-                               res is not None and any(r.get("kind") == kind for r in reqs),
-                               {"requests": [r.get("kind") for r in reqs]})
+                           and action_bounds[0]["x0"] >= mcp_card["x0"]
+                           and action_bounds[0]["y0"] >= mcp_card["y0"]
+                           and action_bounds[1]["x1"] <= mcp_card["x1"] - 16.0 + 0.5
+                           and action_bounds[1]["x1"] >= mcp_card["x1"] - 16.0 - 30.0,
+                           {"actions": action_bounds, "mcp_card": mcp_card})
+                # Doctor click stays functional (manual refresh is automatic).
+                before = d.state()["model_meta"]["next_request_seq"]
+                res, _ = self.click_recorded(d, "ov-doctor", prefix + ".click_ov-doctor", W, H)
+                after = d.state()
+                reqs = self.requests_after(after, before)
+                self.check(prefix + ".click_ov-doctor_sends_request",
+                           res is not None and any(r.get("kind") == "Doctor" for r in reqs),
+                           {"requests": [r.get("kind") for r in reqs]})
                 # Pause click switches icon hint to resume; resume switches back.
                 before = d.state()["model_meta"]["next_request_seq"]
                 self.click_recorded(d, "ov-pause", prefix + ".click_pause", W, H)
@@ -5633,6 +7131,226 @@ class Runner:
         finally:
             d.quit()
 
+    def run_history_title_states(self, fixture):
+        """PPY-54 D-1: verify the history title row in light/dark across the
+        loading, success and failure states. The permanent green '实时' pill is
+        removed; first load shows '加载中…', success shows '最近更新 HH:MM:SS',
+        and auto-refresh failures keep both the timestamp and the page hint."""
+        base = json.loads(Path(fixture).read_text(encoding="utf-8"))
+        fx = json.loads(json.dumps(base))
+        fx["name"] = "history-title-states"
+        fx["audit_loading"] = True
+        drafts = fx.setdefault("drafts", {})
+        drafts["audit_tool"] = ""
+        drafts["audit_selected_id"] = None
+        fx_path = self.work / "history-title-states.json"
+        fx_path.write_text(json.dumps(fx, ensure_ascii=False), encoding="utf-8")
+        items = base["audit_page"]["items"]
+        stats = base["audit_stats"]
+        sessions_doc = base["sessions"]
+        approvals_doc = base["approvals"]
+        offset = base.get("utc_offset_seconds", 0)
+        local = (base["now_unix"] + offset) % 86400
+        expected_time = "%02d:%02d:%02d" % (
+            local // 3600, (local % 3600) // 60, local % 60)
+        success_label = "最近更新 " + expected_time
+        shots_dir = self.out / "screenshots" / "history"
+        shots_dir.mkdir(parents=True, exist_ok=True)
+        W, H = 1280, 800
+
+        def check_title_row(prefix, state_name, d, mode, st):
+            name = prefix + "." + state_name
+            cb = d.layout().get("control_bounds") or {}
+            title = cb.get("history-header-title")
+            meta = cb.get("history-header-meta")
+            row = cb.get("history-header-row")
+            palette = (st.get("theme") or {}).get("palette") or {}
+            layout_ok = (
+                bool(title) and bool(meta) and bool(row)
+                and title["w"] > 0 and title["h"] > 0
+                and meta["w"] > 0 and meta["h"] > 0
+                and row["x0"] <= title["x0"] + 0.5
+                and row["x1"] >= meta["x1"] - 0.5
+                and row["x0"] >= 208.0
+                and row["x1"] <= W - 6.0 + 0.5
+                and row["y0"] >= 66.0
+                and row["y1"] <= H - 6.0 + 0.5
+                and meta["x0"] > title["x1"]
+                and meta["x0"] - title["x1"] <= 16.0
+                and abs((title["y0"] + title["y1"]) / 2.0
+                        - (meta["y0"] + meta["y1"]) / 2.0) <= 2.0
+            )
+            self.check(name + ".header_row_layout",
+                       layout_ok,
+                       {"title": title, "meta": meta, "row": row,
+                        "gap": (meta["x0"] - title["x1"])
+                        if title and meta else None})
+            has_palette = all(isinstance(palette.get(k), int) for k in
+                              ("bg", "text", "text_faint", "success_soft"))
+            title_contrast = (wcag_contrast(palette["text"], palette["bg"])
+                              if has_palette else None)
+            meta_contrast = (wcag_contrast(palette["text_faint"], palette["bg"])
+                             if has_palette else None)
+            self.check(name + ".theme_mode_and_contrast",
+                       (st.get("theme") or {}).get("mode") == mode
+                       and has_palette
+                       and title_contrast >= 4.5
+                       and meta_contrast >= 4.5,
+                       {"mode": (st.get("theme") or {}).get("mode"),
+                        "title_contrast": round(title_contrast, 2)
+                        if title_contrast is not None else None,
+                        "meta_contrast": round(meta_contrast, 2)
+                        if meta_contrast is not None else None})
+            path = shots_dir / ("history-title-%s-%s.png" % (state_name, mode))
+            shot = d.shot(str(path))
+            self.check(name + ".screenshot",
+                       shot.get("dims") == [W * 2, H * 2]
+                       and path.exists() and path.stat().st_size > 20000,
+                       {"path": path.name, "dims": shot.get("dims"),
+                        "bytes": path.stat().st_size if path.exists() else 0})
+            im = load_image(path)
+            if im["pixel"] is None or not layout_ok or not has_palette:
+                self.skip(name + ".no_green_realtime_pill_pixels",
+                          "sips/PIL image decoder unavailable or layout/palette missing")
+            else:
+                scale = im["width"] / float(W)
+                x0 = max(0, int((title["x0"] - 2.0) * scale))
+                x1 = min(im["width"], int((title["x0"] + 260.0) * scale))
+                y0 = max(0, int((row["y0"] - 5.0) * scale))
+                y1 = min(im["height"], int((row["y1"] + 5.0) * scale))
+                target = rgb_tuple(palette["success_soft"])
+                hits = 0
+                for yy in range(y0, y1):
+                    for xx in range(x0, x1):
+                        pixel = im["pixel"](xx, yy)
+                        if pixel is not None and close_rgb(pixel, target, 2):
+                            hits += 1
+                self.check(name + ".no_green_realtime_pill_pixels",
+                           hits == 0,
+                           {"success_soft": palette["success_soft"], "hits": hits,
+                            "region": [x0, y0, x1, y1]})
+            self.artifacts.setdefault("history_title_screenshots", []).append(path.name)
+            return cb
+
+        for mode in ("light", "dark"):
+            prefix = "history_title." + mode
+            d, _ = self.start_fixture(fx_path, "history",
+                                      "history-title-" + mode,
+                                      width=W, height=H)
+            try:
+                d.theme(mode)
+                s_loading = d.state()
+                self.check(prefix + ".loading.model",
+                           s_loading.get("workspace") == "History"
+                           and s_loading["audit"].get("last_refreshed_ms") == 0
+                           and s_loading["audit"].get("last_updated_label") == "加载中…"
+                           and s_loading["audit"].get("error") is None
+                           and s_loading["auto_refresh"].get("history_hint") is None,
+                           {"workspace": s_loading.get("workspace"),
+                            "last_refreshed_ms": s_loading["audit"].get("last_refreshed_ms"),
+                            "last_updated_label": s_loading["audit"].get("last_updated_label"),
+                            "error": s_loading["audit"].get("error"),
+                            "history_hint": s_loading["auto_refresh"].get("history_hint")})
+                check_title_row(prefix, "loading", d, mode, s_loading)
+
+                seq = d.state()["model_meta"]["next_request_seq"]
+                result, _ = self.click_control(d, "audit-query", W, H,
+                                               prefix + ".query")
+                s_click = d.state()
+                query_reqs = self.requests_after(s_click, seq)
+                self.check(prefix + ".success.query_issue_requests",
+                           result is not None
+                           and [r.get("kind") for r in query_reqs]
+                           == ["AuditQuery", "AuditStats"],
+                           {"requests": query_reqs})
+                if len(query_reqs) >= 2:
+                    d.respond(query_reqs[0]["seq"],
+                              {"items": items, "total": len(items)})
+                    d.respond(query_reqs[1]["seq"], stats)
+                # Let the transient user-action success toast expire so the
+                # state screenshots focus on the title row; last_refreshed_ms
+                # stays at the fixture's fixed 23:00:00 timestamp.
+                d.tick(5000)
+                s_ok = d.state()
+                self.check(prefix + ".success.model",
+                           s_ok["audit"].get("last_refreshed_ms", 0) > 0
+                           and s_ok["audit"].get("last_updated_label") == success_label
+                           and s_ok["audit"].get("error") is None
+                           and s_ok["auto_refresh"].get("history_hint") is None,
+                           {"last_refreshed_ms": s_ok["audit"].get("last_refreshed_ms"),
+                            "last_updated_label": s_ok["audit"].get("last_updated_label"),
+                            "expected": success_label,
+                            "error": s_ok["audit"].get("error"),
+                            "history_hint": s_ok["auto_refresh"].get("history_hint")})
+                check_title_row(prefix, "success", d, mode, s_ok)
+
+                def fail_batch(attempt):
+                    for i in range(3):
+                        poll = d.poll()
+                        self.check("%s.failure%d.quiet_poll_%d"
+                                   % (prefix, attempt, i + 1),
+                                   poll["requests"] == [] and poll["planned"] == [],
+                                   poll)
+                    poll = d.poll()
+                    reqs = poll["requests"]
+                    self.check("%s.failure%d.batch" % (prefix, attempt),
+                               [r.get("kind") for r in reqs]
+                               == ["AuditRefresh", "AuditStats",
+                                   "SessionsList", "ApprovalsList"]
+                               and all(r.get("origin") == "Background" for r in reqs),
+                               {"poll": poll})
+                    for req in reqs:
+                        if req["kind"] == "AuditRefresh":
+                            d.respond(req["seq"], error={
+                                "code": "sidecar_unavailable",
+                                "message": "ipc timeout"})
+                        elif req["kind"] == "AuditStats":
+                            d.respond(req["seq"], stats)
+                        elif req["kind"] == "SessionsList":
+                            d.respond(req["seq"], sessions_doc)
+                        else:
+                            d.respond(req["seq"], approvals_doc)
+
+                fail_batch(1)
+                s_f1 = d.state()
+                cb_f1 = d.layout().get("control_bounds") or {}
+                self.check(prefix + ".failure.first_failure_no_hint_keeps_time",
+                           s_f1["auto_refresh"].get("history_hint") is None
+                           and "history-auto-refresh-hint" not in cb_f1
+                           and s_f1["audit"].get("last_refreshed_ms", 0) > 0
+                           and s_f1["audit"].get("last_updated_label") == success_label
+                           and s_f1["audit"].get("error") is None,
+                           {"last_updated_label": s_f1["audit"].get("last_updated_label"),
+                            "history_hint": s_f1["auto_refresh"].get("history_hint"),
+                            "has_hint_control": "history-auto-refresh-hint" in cb_f1,
+                            "error": s_f1["audit"].get("error")})
+
+                fail_batch(2)
+                s_fail = d.state()
+                hint = s_fail["auto_refresh"].get("history_hint") or ""
+                self.check(prefix + ".failure.second_failure_hint_keeps_time",
+                           "活动历史自动请求记录刷新连续失败 2 次" in hint
+                           and "ipc timeout" in hint
+                           and s_fail["audit"].get("last_refreshed_ms", 0) > 0
+                           and s_fail["audit"].get("last_updated_label") == success_label
+                           and s_fail["audit"].get("error") is None,
+                           {"history_hint": hint,
+                            "last_updated_label": s_fail["audit"].get("last_updated_label"),
+                            "error": s_fail["audit"].get("error")})
+                cb_fail = check_title_row(prefix, "failure", d, mode, s_fail)
+                hint_b = cb_fail.get("history-auto-refresh-hint")
+                title_b = cb_fail.get("history-header-title")
+                self.check(prefix + ".failure.hint_visible_above_title",
+                           bool(hint_b) and bool(title_b)
+                           and hint_b["w"] > 0 and hint_b["h"] > 0
+                           and hint_b["x0"] >= 208.0
+                           and hint_b["x1"] <= W - 6.0 + 0.5
+                           and hint_b["y0"] >= 66.0
+                           and hint_b["y1"] <= title_b["y0"] + 0.5,
+                           {"hint": hint_b, "title": title_b})
+            finally:
+                d.quit()
+
     def run_auto_refresh_and_screenshot(self, fixture):
         """Tunnel/History entry + timer auto refresh, removed manual refresh
         buttons, polling stop on leaving, failure page hints, and screenshot
@@ -7004,6 +8722,12 @@ def main():
                 runner.run_remote_cancel_events(fixture)
             if not args.skip_persistence:
                 runner.run_persistence(fixture)
+            runner.run_ime_text_input(fixture)
+            runner.run_ime_caret_paint_regressions(fixture)
+            runner.run_ime_click_cancel_after_scroll_regressions(fixture)
+            runner.run_ime_long_text_regressions(fixture)
+            runner.run_ime_blur_refocus_regressions(fixture)
+            runner.run_ime_composition_cancel_regressions(fixture)
             if not args.skip_stress:
                 stress = Path(args.stress_fixture).resolve()
                 if stress.is_file():
@@ -7014,6 +8738,7 @@ def main():
             runner.run_ppy44_features(fixture)
             runner.run_notification_layout_regression(fixture)
             runner.run_auto_refresh_and_screenshot(fixture)
+            runner.run_history_title_states(fixture)
             runner.run_notifications_bell_icon(fixture)
             runner.run_audit_filter_toolbar(fixture)
             runner.run_row_and_detail_redesign(fixture)
@@ -7026,6 +8751,7 @@ def main():
             runner.run_ppy53_ipv6_900_acceptance(fixture)
             runner.run_ppy53_port_width_acceptance(fixture)
             runner.run_overview_icon_actions(fixture)
+            runner.run_overview_service_cards(fixture)
             if stress.is_file():
                 runner.run_settings_layout(fixture, stress)
             runner.run_runtime_phase()

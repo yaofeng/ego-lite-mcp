@@ -1,5 +1,6 @@
-//! 概览 workspace (scheme 1): live service hero, 4 metric cards, active
-//! sessions + recent activity, pending approvals + client counts.
+//! 概览 workspace (PPY-54): two side-by-side service cards (Ego-Lite MCP and
+//! 内网穿透/frps) with aligned metric footers, followed by active sessions +
+//! recent activity, pending approvals + client counts.
 
 use gpui::{Context, FontWeight, IntoElement, div, prelude::*, px, rgb};
 
@@ -8,139 +9,105 @@ use super::{
     named_id, secondary_button, status_pill, subheading,
 };
 use crate::app::AppView;
-use crate::model::{AppModel, StatusTone, Workspace, network_mode_risk};
 use crate::model::overview as ov;
+use crate::model::{AppModel, FrpCardAction, RiskLevel, StatusTone, Workspace, network_mode_risk};
 use crate::theme::Theme;
 
-fn in_card(
-    view: &AppView,
-    key: &str,
-    label: &str,
-    value: String,
-    helper: String,
-    tone: StatusTone,
-    highlight: bool,
-    theme: &Theme,
-) -> impl IntoElement {
-    let (hline, hbg, hborder) = if highlight {
-        (theme.warning, theme.approval_bg, theme.approval_border)
-    } else {
-        (theme.text_muted, theme.surface, theme.border)
-    };
-    let value_color = if highlight { theme.warning } else { theme.text };
-    let helper_color = match tone {
+const SERVICE_STACK_BREAKPOINT: f32 = 1000.0;
+/// Fixed footer height (including the 1px top divider) so both service cards
+/// pin their status/metrics divider to the same y coordinate when side by side.
+const SERVICE_FOOTER_HEIGHT: f32 = 72.0;
+
+fn tone_color(theme: &Theme, tone: StatusTone) -> u32 {
+    match tone {
         StatusTone::Success => theme.success,
         StatusTone::Warning => theme.warning,
         StatusTone::Danger => theme.danger,
         StatusTone::Neutral => theme.text_muted,
-    };
-    let value_row = div()
+    }
+}
+
+fn service_metric(
+    view: &AppView,
+    id: String,
+    label: &str,
+    value: String,
+    unit: &'static str,
+    helper: Option<(String, StatusTone)>,
+    theme: &Theme,
+) -> impl IntoElement {
+    let value_id = format!("{id}-value");
+    let mut value_row = div()
         .flex()
         .flex_row()
         .items_baseline()
-        .gap(px(4.0))
-        .flex_none()
+        .gap(px(3.0))
         .child(
             div()
-                .text_size(px(24.0))
+                .min_w(px(0.0))
+                .truncate()
+                .text_size(px(18.0))
                 .font_weight(FontWeight::BOLD)
-                .text_color(rgb(value_color))
+                .text_color(rgb(theme.text))
                 .child(value),
-        )
-        .child(
-            div()
-                .text_size(px(11.0))
-                .text_color(rgb(theme.text_muted))
-                .child(match label {
-                    "活动会话" => "个",
-                    "待审批" => "项",
-                    "今日调用" => "次",
-                    _ => "ms",
-                }),
         );
-    let helper_el = view.record_control_in_wrapper(
-        format!("overview-metric-{key}-helper"),
-        div()
-            .flex_1()
-            .min_w(px(0.0))
-            .flex()
-            .flex_row()
-            .justify_end(),
-        div()
-            .min_w(px(0.0))
-            .text_size(px(10.5))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(rgb(helper_color))
-            .truncate()
-            .child(helper),
+    if !unit.is_empty() {
+        value_row = value_row.child(
+            div()
+                .flex_none()
+                .text_size(px(10.0))
+                .text_color(rgb(theme.text_muted))
+                .child(unit),
+        );
+    }
+    let value_el = view.record_control_in_wrapper(
+        value_id,
+        div().min_w(px(0.0)).flex().flex_row().items_baseline(),
+        value_row,
     );
-    let card = div()
+    let mut cell = div()
         .w_full()
         .min_w(px(0.0))
-        .h(px(78.0))
-        .px(px(12.0))
-        .py(px(10.0))
-        .bg(rgb(hbg))
-        .border_1()
-        .border_color(rgb(hborder))
-        .rounded(px(13.0))
         .flex()
         .flex_col()
-        .justify_between()
+        .gap(px(1.0))
         .child(
             div()
                 .w_full()
                 .min_w(px(0.0))
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(6.0))
-                .child(
-                    div()
-                        .w(px(18.0))
-                        .h(px(18.0))
-                        .flex_none()
-                        .rounded(px(5.0))
-                        .bg(rgb(if highlight { theme.warning_soft } else { theme.surface_alt }))
-                        .text_color(rgb(hline))
-                        .text_size(px(9.5))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(match label {
-                            "活动会话" => "▤",
-                            "待审批" => "◇",
-                            "今日调用" => "▷",
-                            _ => "◷",
-                        }),
-                )
-                .child(
-                    faint(label, theme)
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .truncate(),
-                ),
+                .truncate()
+                .text_size(px(10.5))
+                .text_color(rgb(theme.text_muted))
+                .child(label.to_string()),
         )
-        .child(
+        .child(value_el);
+    if let Some((helper_text, helper_tone)) = helper {
+        let helper_id = format!("{id}-helper");
+        let helper_color = tone_color(theme, helper_tone);
+        cell = cell.child(view.record_control_in_wrapper(
+            helper_id,
+            div().w_full().min_w(px(0.0)).flex().flex_col().overflow_hidden(),
             div()
-                .w_full()
                 .min_w(px(0.0))
-                .flex()
-                .flex_row()
-                .items_baseline()
-                .justify_between()
-                .gap(px(6.0))
-                .child(view.record_control_in_wrapper(
-                    format!("overview-metric-{key}-value"),
-                    div().flex_none(),
-                    value_row,
-                ))
-                .child(helper_el),
-        );
+                .truncate()
+                .text_size(px(10.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(helper_color))
+                .child(helper_text),
+        ));
+    }
     view.record_control_in_wrapper(
-        format!("overview-metric-{key}"),
+        id,
         div().flex_1().min_w(px(0.0)).flex().flex_col(),
-        card,
+        cell,
+    )
+}
+
+fn card_divider(view: &AppView, id: &str, theme: &Theme) -> impl IntoElement {
+    view.record_control_in_wrapper(
+        id,
+        div().w_full().flex_none().flex().flex_col(),
+        div().w_full().h(px(1.0)).bg(rgb(theme.border)),
     )
 }
 
@@ -152,6 +119,7 @@ pub(crate) fn render(
     window_width: f32,
 ) -> impl IntoElement {
     let narrow = window_width < 925.0;
+    let stacked = window_width < SERVICE_STACK_BREAKPOINT;
     let now_unix = model.now_unix();
     let offset = model.utc_offset_seconds();
     let metrics = ov::metrics(model);
@@ -168,20 +136,6 @@ pub(crate) fn render(
     let mode = status.map(|s| s.network_mode.as_str()).unwrap_or("loopback");
     let risk = network_mode_risk(mode);
 
-    let (state_label, state_tone, hero_title) = if stopped {
-        ("服务已停止", StatusTone::Danger, "服务未运行")
-    } else if paused {
-        ("已暂停", StatusTone::Warning, "服务已暂停")
-    } else {
-        ("运行正常", StatusTone::Success, "服务已就绪")
-    };
-    let state_color = match state_tone {
-        StatusTone::Success => theme.success,
-        StatusTone::Warning => theme.warning,
-        StatusTone::Danger => theme.danger,
-        StatusTone::Neutral => theme.text_muted,
-    };
-
     let mut content = div()
         .flex()
         .flex_col()
@@ -192,165 +146,205 @@ pub(crate) fn render(
         content = content.child(error_box(err, theme));
     }
 
-    // ---- Hero status card (98px) ----
-    view.record_icon_hint("ov-copy-url", "复制接入地址");
-    view.record_icon_hint("ov-refresh", "刷新状态");
-    view.record_icon_hint("ov-doctor", "运行 Doctor 诊断");
+    // ---- Ego-Lite MCP service card ----
+    let (mcp_label, mcp_tone) = ov::mcp_status_view(model);
+    let mcp_stale = model.overview.mcp_stale && model.overview.status.is_some();
+    let browser = ov::browser_check_view(model, offset);
 
-    let mut actions = div()
+    view.record_icon_hint("ov-copy-url", "复制接入地址");
+    view.record_icon_hint("ov-doctor", "运行 Doctor 诊断");
+    let mut mcp_actions = div()
         .flex()
         .flex_row()
         .flex_none()
         .items_center()
-        .gap(px(4.0))
-        .self_start();
-    actions = actions
-        .child(view.record_control_flex_none(
-            "ov-refresh",
-            super::icon_button("ov-refresh", "↻", "刷新状态", theme)
-                .on_click(cx.listener(|view, _, _, cx| view.refresh_overview(cx))),
-        ))
-        .child(view.record_control_flex_none(
-            "ov-doctor",
-            super::icon_button("ov-doctor", "✚", "运行 Doctor 诊断", theme)
-                .on_click(cx.listener(|view, _, _, cx| view.run_doctor(cx))),
-        ));
+        .gap(px(4.0));
+    mcp_actions = mcp_actions.child(view.record_control_flex_none(
+        "ov-doctor",
+        super::icon_button("ov-doctor", "✚", "运行 Doctor 诊断", theme)
+            .on_click(cx.listener(|view, _, _, cx| view.run_doctor(cx))),
+    ));
     if stopped {
         view.record_icon_hint("ov-restart", "重新启动服务");
-        actions = actions.child(view.record_control_flex_none(
+        mcp_actions = mcp_actions.child(view.record_control_flex_none(
             "ov-restart",
             super::icon_button("ov-restart", "⟳", "重新启动服务", theme)
                 .on_click(cx.listener(|view, _, _, cx| view.restart_sidecar(cx))),
         ));
     } else if paused {
         view.record_icon_hint("ov-pause", "恢复服务");
-        actions = actions.child(view.record_control_flex_none(
+        mcp_actions = mcp_actions.child(view.record_control_flex_none(
             "ov-pause",
             super::icon_button("ov-pause", "▶", "恢复服务", theme)
                 .on_click(cx.listener(|view, _, _, cx| view.toggle_pause(cx))),
         ));
     } else {
         view.record_icon_hint("ov-pause", "暂停服务");
-        actions = actions.child(view.record_control_flex_none(
+        mcp_actions = mcp_actions.child(view.record_control_flex_none(
             "ov-pause",
             super::icon_button("ov-pause", "‖", "暂停服务", theme)
                 .on_click(cx.listener(|view, _, _, cx| view.toggle_pause(cx))),
         ));
     }
 
-    let mut hero_main = div()
-        .flex_1()
+    let mcp_title_row = div()
+        .w_full()
         .min_w(px(0.0))
         .flex()
         .flex_row()
-        .flex_wrap()
         .items_center()
-        .gap(px(16.0));
-    hero_main = hero_main.child(
-        div()
-            .w(px(200.0))
-            .flex_none()
-            .min_w(px(160.0))
-            .flex()
-            .flex_col()
-            .gap(px(3.0))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(6.0))
-                    .child(div().w(px(8.0)).h(px(8.0)).rounded(px(999.0)).bg(rgb(state_color)))
-                    .child(
-                        div()
-                            .text_size(px(11.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(state_color))
-                            .child(state_label),
-                    ),
-            )
-            .child(
-                div()
-                    .text_size(px(19.0))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(rgb(theme.text))
-                    .child(hero_title),
-            )
-            .child(faint(
-                format!(
-                    "版本 {} · pid {} · 活跃子进程 {}",
-                    version,
-                    status.map(|s| s.pid).unwrap_or(0),
-                    status.map(|s| s.active_children).unwrap_or(0)
-                ),
-                theme,
-            )),
-    );
-    hero_main = hero_main
-        .child(div().w(px(1.0)).flex_none().h(px(56.0)).bg(rgb(theme.border)));
-    hero_main = hero_main.child(
-        div()
-            .flex_1()
-            .min_w(px(180.0))
-            .flex()
-            .flex_col()
-            .gap(px(4.0))
-            .child(faint("MCP 接入地址", theme))
-            .child(
-                div()
-                    .w_full()
-                    .min_w(px(0.0))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(6.0))
-                    .child(view.record_control_in_wrapper(
-                        "overview-url",
-                        div().min_w(px(0.0)).flex().flex_col().overflow_hidden(),
-                        div()
-                            .id("overview-url")
-                            .min_w(px(0.0))
-                            .truncate()
-                            .text_size(px(15.0))
-                            .font_weight(FontWeight::BOLD)
-                            .font_family(crate::theme::mono_font_family())
-                            .text_color(rgb(theme.text))
-                            .child(if url.is_empty() {
-                                "未设置可复制的外部接入 URL".to_string()
-                            } else {
-                                url.clone()
-                            }),
-                    ))
-                    .child(view.record_control_flex_none(
-                        "ov-copy-url",
-                        super::icon_button("ov-copy-url", "❐", "复制接入地址", theme)
-                            .on_click(cx.listener(|view, _, _, cx| view.copy_url(cx))),
-                    )),
-            )
-            .child(faint(format!("{} · {}", risk.title, risk.body), theme).truncate()),
-    );
+        .gap(px(8.0))
+        .child(
+            div()
+                .flex_none()
+                .text_size(px(15.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(theme.text))
+                .child("Ego-Lite MCP"),
+        )
+        .child(status_pill(mcp_label, mcp_tone, theme).flex_none())
+        .child(div().flex_1().min_w(px(0.0)))
+        .child(mcp_actions);
 
-    let hero = div()
-        .min_h(px(98.0))
+    let mcp_meta = div()
         .w_full()
-        .px(px(18.0))
-        .py(px(14.0))
-        .bg(rgb(theme.surface))
-        .border_1()
-        .border_color(rgb(theme.border))
-        .rounded(px(14.0))
+        .min_w(px(0.0))
+        .truncate()
+        .text_size(px(11.0))
+        .text_color(rgb(theme.text_faint))
+        .child(format!(
+            "egomcp · v{} · PID {} · 活跃子进程 {}",
+            version,
+            status.map(|s| s.pid).unwrap_or(0),
+            status.map(|s| s.active_children).unwrap_or(0)
+        ));
+
+    let mcp_url_row = div()
+        .w_full()
+        .min_w(px(0.0))
         .flex()
         .flex_row()
         .items_center()
-        .gap(px(12.0))
-        .child(hero_main)
-        .child(actions);
-    content = content.child(hero);
+        .gap(px(6.0))
+        .child(view.record_control_in_wrapper(
+            "overview-url",
+            div().min_w(px(0.0)).flex().flex_col().overflow_hidden(),
+            div()
+                .id("overview-url")
+                .min_w(px(0.0))
+                .truncate()
+                .text_size(px(14.0))
+                .font_weight(FontWeight::BOLD)
+                .font_family(crate::theme::mono_font_family())
+                .text_color(rgb(theme.text))
+                .child(if url.is_empty() {
+                    "未设置可复制的外部接入 URL".to_string()
+                } else {
+                    url.clone()
+                }),
+        ))
+        .child(view.record_control_flex_none(
+            "ov-copy-url",
+            super::icon_button("ov-copy-url", "❐", "复制接入地址", theme)
+                .on_click(cx.listener(|view, _, _, cx| view.copy_url(cx))),
+        ));
 
-    // ---- Metric cards ----
+    let risk_color = match risk.level {
+        RiskLevel::Info => theme.success,
+        RiskLevel::Warning => theme.warning,
+        RiskLevel::Danger => theme.danger,
+    };
+    let risk_el = view.record_control_in_wrapper(
+        "overview-service-mcp-risk",
+        div().flex_none().flex().flex_row().items_center(),
+        div()
+            .flex_none()
+            .whitespace_nowrap()
+            .text_size(px(11.0))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(rgb(risk_color))
+            .child(risk.short_label()),
+    );
+
+    let browser_color = tone_color(theme, browser.tone);
+    let browser_el = view.record_control_in_wrapper(
+        "overview-browser-check",
+        div().flex_1().min_w(px(0.0)).flex().flex_col(),
+        div()
+            .w_full()
+            .min_w(px(0.0))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .w(px(6.0))
+                    .h(px(6.0))
+                    .flex_none()
+                    .rounded(px(999.0))
+                    .bg(rgb(browser_color)),
+            )
+            .child(
+                div()
+                    .min_w(px(0.0))
+                    .whitespace_normal()
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(browser_color))
+                    .child(browser.label.clone()),
+            ),
+    );
+    let browser_row = div()
+        .w_full()
+        .min_w(px(0.0))
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(8.0))
+        .child(browser_el)
+        .child(risk_el);
+
+    let mut mcp_body = div()
+        .w_full()
+        .min_w(px(0.0))
+        .p(px(16.0))
+        .flex()
+        .flex_col()
+        .gap(px(8.0));
+    if !stacked {
+        mcp_body = mcp_body.flex_1().min_h(px(0.0));
+    }
+    mcp_body = mcp_body
+        .child(mcp_title_row)
+        .child(mcp_meta)
+        .child(mcp_url_row)
+        .child(browser_row);
+    if mcp_stale {
+        mcp_body = mcp_body.child(
+            div()
+                .w_full()
+                .min_w(px(0.0))
+                .whitespace_normal()
+                .px(px(9.0))
+                .py(px(7.0))
+                .rounded(px(8.0))
+                .bg(rgb(theme.warning_soft))
+                .border_1()
+                .border_color(rgb(theme.warning_border))
+                .text_size(px(11.0))
+                .text_color(rgb(theme.warning))
+                .child(format!(
+                    "上次成功 {} · 正在重试；以下为上次记录，当前状态未知",
+                    ov::mcp_stale_time(model, offset)
+                )),
+        );
+    }
+
     let success_helper = metrics
         .success_rate
-        .map(|r| format!("{r:.1}% 成功"))
+        .map(|r| format!("成功 {r:.1}%"))
         .unwrap_or_else(|| "—".to_string());
     let delta_helper = metrics
         .delta_pct
@@ -366,122 +360,289 @@ pub(crate) fn render(
         .avg_ms
         .map(|v| format!("{}", v.round() as i64))
         .unwrap_or_else(|| "—".to_string());
-    let conn_helper = if model
-        .overview
-        .doctor
-        .as_ref()
-        .map(|d| d.compatible)
-        .unwrap_or(false)
-    {
-        "浏览器已连接".to_string()
-    } else if model.overview.doctor.is_some() {
-        "需要检查".to_string()
-    } else {
-        "检查中".to_string()
+
+    let mcp_footer = div()
+        .w_full()
+        .h(px(SERVICE_FOOTER_HEIGHT))
+        .flex_none()
+        .flex()
+        .flex_col()
+        .child(card_divider(view, "overview-service-mcp-divider", theme))
+        .child(
+            div()
+                .w_full()
+                .flex_1()
+                .min_h(px(0.0))
+                .px(px(16.0))
+                .pt(px(8.0))
+                .pb(px(8.0))
+                .flex()
+                .flex_row()
+                .items_start()
+                .gap(px(8.0))
+                .opacity(if mcp_stale { 0.55 } else { 1.0 })
+                .child(service_metric(
+                    view,
+                    "overview-metric-sessions".to_string(),
+                    "活动会话",
+                    format!("{}", metrics.active_sessions),
+                    "",
+                    None,
+                    theme,
+                ))
+                .child(service_metric(
+                    view,
+                    "overview-metric-approvals".to_string(),
+                    "待审批",
+                    format!("{}", metrics.pending_approvals),
+                    "",
+                    None,
+                    theme,
+                ))
+                .child(service_metric(
+                    view,
+                    "overview-metric-calls".to_string(),
+                    "今日调用",
+                    format!("{}", metrics.today_calls),
+                    "",
+                    Some((
+                        success_helper,
+                        if metrics.today_calls > 0 {
+                            StatusTone::Success
+                        } else {
+                            StatusTone::Neutral
+                        },
+                    )),
+                    theme,
+                ))
+                .child(service_metric(
+                    view,
+                    "overview-metric-avg".to_string(),
+                    "平均耗时",
+                    avg_value,
+                    "ms",
+                    Some((
+                        delta_helper,
+                        if metrics.delta_pct.is_some() {
+                            StatusTone::Success
+                        } else {
+                            StatusTone::Neutral
+                        },
+                    )),
+                    theme,
+                )),
+        );
+
+    let mut mcp_card_inner = div()
+        .w_full()
+        .min_w(px(0.0))
+        .flex()
+        .flex_col()
+        .bg(rgb(theme.surface))
+        .border_1()
+        .border_color(rgb(theme.border))
+        .rounded(px(14.0))
+        .overflow_hidden();
+    if !stacked {
+        mcp_card_inner = mcp_card_inner.flex_1();
+    }
+    let mcp_card_inner = mcp_card_inner.child(mcp_body).child(mcp_footer);
+    let mcp_card = view.record_control_in_wrapper(
+        "overview-service-card-mcp",
+        if stacked {
+            div().w_full().min_w(px(0.0)).flex().flex_col()
+        } else {
+            div().flex_1().min_w(px(0.0)).flex().flex_col()
+        },
+        mcp_card_inner,
+    );
+
+    // ---- 内网穿透（frps）service card ----
+    let frp = ov::frp_card_view(model, offset);
+    let frp_title_row = div()
+        .w_full()
+        .min_w(px(0.0))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(8.0))
+        .child(
+            div()
+                .flex_none()
+                .text_size(px(15.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(theme.text))
+                .child("内网穿透（frps）"),
+        )
+        .child(status_pill(frp.status_label, frp.tone, theme).flex_none());
+
+    let frp_headline_color = match frp.tone {
+        StatusTone::Warning => theme.warning,
+        StatusTone::Danger => theme.danger,
+        _ => theme.text,
     };
-    let conn_tone = if model
-        .overview
-        .doctor
-        .as_ref()
-        .map(|d| d.compatible)
-        .unwrap_or(false)
-    {
-        StatusTone::Success
-    } else {
-        StatusTone::Neutral
+    let mut frp_body_inner = div()
+        .w_full()
+        .min_w(px(0.0))
+        .flex()
+        .flex_col()
+        .gap(px(6.0))
+        .child(
+            div()
+                .w_full()
+                .min_w(px(0.0))
+                .whitespace_normal()
+                .text_size(px(13.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(frp_headline_color))
+                .child(frp.headline.clone()),
+        );
+    if !frp.detail.is_empty() {
+        frp_body_inner = frp_body_inner.child(
+            div()
+                .w_full()
+                .min_w(px(0.0))
+                .whitespace_normal()
+                .text_size(px(11.5))
+                .text_color(rgb(theme.text_muted))
+                .child(frp.detail.clone()),
+        );
+    }
+    if frp.action != FrpCardAction::None {
+        let action = frp.action;
+        frp_body_inner = frp_body_inner.child(view.record_control(
+            "overview-frp-action",
+            div()
+                .id("overview-frp-action")
+                .flex_none()
+                .cursor_pointer()
+                .text_size(px(11.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(theme.accent))
+                .on_click(cx.listener(move |view, _, window, cx| match action {
+                    FrpCardAction::OpenSettings => view.open_tunnel_settings(window, cx),
+                    _ => view.select_workspace(cx, Workspace::Tunnel),
+                }))
+                .child(frp.action_label),
+        ));
+    }
+    let frp_body = view.record_control_in_wrapper(
+        "overview-service-frp-body",
+        div().w_full().min_w(px(0.0)).flex().flex_col(),
+        frp_body_inner,
+    );
+    let mut frp_body_wrap = div()
+        .w_full()
+        .min_w(px(0.0))
+        .p(px(16.0))
+        .flex()
+        .flex_col();
+    if !stacked {
+        frp_body_wrap = frp_body_wrap.flex_1().min_h(px(0.0));
+    }
+    let frp_body_wrap = frp_body_wrap
+        .child(frp_title_row)
+        .child(div().h(px(4.0)).flex_none())
+        .child(frp_body);
+
+    let frp_value = |n: Option<i64>| -> String {
+        match n {
+            Some(v) => v.to_string(),
+            None => "—".to_string(),
+        }
     };
-    let card_sessions = in_card(
-        view,
-        "sessions",
-        "活动会话",
-        format!("{}", metrics.active_sessions),
-        conn_helper,
-        conn_tone,
-        false,
-        theme,
-    );
-    let card_approvals = in_card(
-        view,
-        "approvals",
-        "待审批",
-        format!("{}", metrics.pending_approvals),
-        if metrics.pending_approvals > 0 {
-            "需要你处理".into()
+    let frp_footer = div()
+        .w_full()
+        .h(px(SERVICE_FOOTER_HEIGHT))
+        .flex_none()
+        .flex()
+        .flex_col()
+        .child(card_divider(view, "overview-service-frp-divider", theme))
+        .child(
+            div()
+                .w_full()
+                .flex_1()
+                .min_h(px(0.0))
+                .px(px(16.0))
+                .pt(px(8.0))
+                .pb(px(8.0))
+                .flex()
+                .flex_row()
+                .items_start()
+                .gap(px(8.0))
+                .opacity(if frp.dimmed { 0.55 } else { 1.0 })
+                .child(service_metric(
+                    view,
+                    "overview-frp-metric-online".to_string(),
+                    "在线 frpc",
+                    frp_value(frp.online_clients.map(i64::from)),
+                    "",
+                    None,
+                    theme,
+                ))
+                .child(service_metric(
+                    view,
+                    "overview-frp-metric-registered".to_string(),
+                    "已注册代理",
+                    frp_value(frp.registered_proxies.map(i64::from)),
+                    "",
+                    None,
+                    theme,
+                ))
+                .child(service_metric(
+                    view,
+                    "overview-frp-metric-connections".to_string(),
+                    "当前连接",
+                    frp_value(frp.current_connections),
+                    "",
+                    None,
+                    theme,
+                )),
+        );
+
+    let mut frp_card_inner = div()
+        .w_full()
+        .min_w(px(0.0))
+        .flex()
+        .flex_col()
+        .bg(rgb(theme.surface))
+        .border_1()
+        .border_color(rgb(theme.border))
+        .rounded(px(14.0))
+        .overflow_hidden();
+    if !stacked {
+        frp_card_inner = frp_card_inner.flex_1();
+    }
+    let frp_card_inner = frp_card_inner.child(frp_body_wrap).child(frp_footer);
+    let frp_card = view.record_control_in_wrapper(
+        "overview-service-card-frp",
+        if stacked {
+            div().w_full().min_w(px(0.0)).flex().flex_col()
         } else {
-            "暂无待审批".into()
+            div().flex_1().min_w(px(0.0)).flex().flex_col()
         },
-        if metrics.pending_approvals > 0 {
-            StatusTone::Warning
-        } else {
-            StatusTone::Neutral
-        },
-        metrics.pending_approvals > 0,
-        theme,
+        frp_card_inner,
     );
-    let card_calls = in_card(
-        view,
-        "calls",
-        "今日调用",
-        format!("{}", metrics.today_calls),
-        success_helper,
-        if metrics.today_calls > 0 {
-            StatusTone::Success
-        } else {
-            StatusTone::Neutral
-        },
-        false,
-        theme,
-    );
-    let card_avg = in_card(
-        view,
-        "avg",
-        "平均耗时",
-        avg_value,
-        delta_helper,
-        if metrics.delta_pct.is_some() {
-            StatusTone::Success
-        } else {
-            StatusTone::Neutral
-        },
-        false,
-        theme,
-    );
-    let metric_cards = if narrow {
+
+    let service_cards = if stacked {
         div()
+            .w_full()
             .flex()
             .flex_col()
-            .gap(px(13.0))
-            .w_full()
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .gap(px(13.0))
-                    .w_full()
-                    .child(card_sessions)
-                    .child(card_approvals),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .gap(px(13.0))
-                    .w_full()
-                    .child(card_calls)
-                    .child(card_avg),
-            )
+            .gap(px(15.0))
+            .child(mcp_card)
+            .child(frp_card)
     } else {
         div()
+            .w_full()
             .flex()
             .flex_row()
-            .gap(px(13.0))
-            .w_full()
-            .child(card_sessions)
-            .child(card_approvals)
-            .child(card_calls)
-            .child(card_avg)
+            .items_stretch()
+            .gap(px(15.0))
+            .child(mcp_card)
+            .child(frp_card)
     };
-    content = content.child(metric_cards);
+    content = content.child(service_cards);
 
     // ---- Main two-column area ----
     let mut left = div().flex_grow(1.9).min_w(px(0.0)).flex().flex_col().gap(px(15.0));
