@@ -11,7 +11,7 @@ use super::{
     card_bg, checkbox_row, error_box, faint, icon_button, info_box, risk_badge,
     secondary_button, selectable_chip, subheading,
 };
-use crate::app::AppView;
+use crate::app::{AppView, SettingsHostInputMetrics, caret_paint_bounds};
 use crate::model::{
     AppModel, LISTEN_HOST_CUSTOM_LABEL, NETWORK_MODES, RiskLevel, TextFieldId,
     network_mode_risk, network_mode_summary,
@@ -27,7 +27,6 @@ const HOST_PRESET_OPTIONS: [(&str, &str); 3] = [
 const HOST_DROPDOWN_TOGGLE_HINT: &str = "选择监听地址";
 const HOST_SUGGESTION_HINT: &str = "应用 URL 建议到白名单";
 const HOST_CUSTOM_PLACEHOLDER: &str = "输入自定义 IP";
-const HOST_INPUT_CARET_WIDTH: f32 = 1.5;
 /// Port column width sized for seven 12px digits (~47.4px) plus the shared
 /// text field's 10px horizontal padding and 1px border on each side.
 const SETTINGS_PORT_COL_WIDTH: f32 = 80.0;
@@ -36,8 +35,7 @@ struct HostInputPaint {
     line: ShapedLine,
     line_height: Pixels,
     scroll_x: f32,
-    caret_visible_x: f32,
-    focused: bool,
+    caret_bounds: Option<Bounds<Pixels>>,
 }
 
 /// Options panel rendered in the root overlay for the listen-address select:
@@ -254,7 +252,7 @@ fn host_custom_input(
             let run = style.to_run(display_text.len());
             let line = window
                 .text_system()
-                .shape_line(display_text, font_size, &[run], None);
+                .shape_line(display_text, font_size, &[run.clone()], None);
             let text_width = line.width().as_f32();
             let view_width = bounds.size.width.as_f32();
             let caret_x = if value_for_paint.is_empty() {
@@ -279,7 +277,10 @@ fn host_custom_input(
             }
             let scroll_x = scroll_x.clamp(0.0, max_scroll);
             let caret_visible_x = caret_x - scroll_x;
-            *metrics_slot.borrow_mut() = Some(crate::app::SettingsHostInputMetrics {
+            let caret_bounds = focused_for_paint.then(|| {
+                caret_paint_bounds(bounds, line_height, bounds.origin.x + px(caret_visible_x))
+            });
+            *metrics_slot.borrow_mut() = Some(SettingsHostInputMetrics {
                 content_bounds: bounds,
                 text: value_for_paint.clone(),
                 line: line.clone(),
@@ -289,13 +290,16 @@ fn host_custom_input(
                 scroll_x,
                 text_width,
                 view_width,
+                line_height,
+                caret_bounds,
+                font_size,
+                run,
             });
             HostInputPaint {
                 line,
                 line_height,
                 scroll_x,
-                caret_visible_x,
-                focused: focused_for_paint,
+                caret_bounds,
             }
         },
         move |bounds, state, window, cx| {
@@ -308,15 +312,7 @@ fn host_custom_input(
                 window,
                 cx,
             );
-            if state.focused {
-                let caret_left = bounds.origin.x + px(state.caret_visible_x);
-                let caret_bounds = Bounds::from_corners(
-                    point(caret_left, bounds.top() + px(1.5)),
-                    point(
-                        caret_left + px(HOST_INPUT_CARET_WIDTH),
-                        bounds.bottom() - px(1.5),
-                    ),
-                );
+            if let Some(caret_bounds) = state.caret_bounds {
                 window.paint_quad(fill(caret_bounds, rgb(caret_color)));
             }
         },
@@ -330,10 +326,11 @@ fn host_custom_input(
             MouseButton::Left,
             cx.listener(|view, event: &gpui::MouseDownEvent, window, cx| {
                 view.focus_field(TextFieldId::SettingsHost, window, cx);
-                if let Some(cursor) = view.settings_host_cursor_at(event.position) {
+                if let Some(cursor) = view.settings_host_cursor_at(event.position, window) {
                     let mut model = view.model.borrow_mut();
                     model.settings.form.set_listen_host_cursor(cursor);
                     drop(model);
+                    view.sync_settings_host_field_edit(window);
                     cx.notify();
                 }
             }),

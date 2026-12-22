@@ -20,17 +20,17 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AppContext, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, Point, ScrollDelta,
-    ScrollEvent, TouchPhase, VisualTestAppContext, WindowHandle, point, px, size,
+    AppContext, EntityInputHandler, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, Point,
+    ScrollDelta, ScrollEvent, TouchPhase, VisualTestAppContext, WindowHandle, point, px, size,
 };
 use gpui_platform::current_platform;
 use serde_json::{Value, json};
 
-use crate::app::{AppView, SharedAppModel, build_tray, wire_status_loop};
+use crate::app::{AppView, FieldRef, SharedAppModel, build_tray, wire_status_loop};
 use crate::instance::SingleInstance;
 use crate::ipc::IpcError;
 use crate::model::fixture::{FixtureScreen, UiFixture, parse_text_field};
-use crate::model::{AppModel, RequestKind, RequestOrigin, RequestSpec};
+use crate::model::{AppModel, FrpAddressField, FrpTabs, RequestKind, RequestOrigin, RequestSpec};
 use crate::sidecar::{Sidecar, SidecarConfig, SidecarError};
 use crate::sidecar_slot::SidecarSlot;
 use crate::theme::{SystemAppearance, ThemePreference};
@@ -1023,6 +1023,98 @@ pub fn run_cli() {
                     ok(id, json!({"focused_field": field.key()}))
                 }
             },
+            "focus-frp" => {
+                let mut it = arg.split_whitespace();
+                let index = it.next().and_then(|s| s.parse::<usize>().ok());
+                let key = it.next().unwrap_or("");
+                let field = FrpAddressField::ALL
+                    .iter()
+                    .copied()
+                    .find(|f| f.key() == key);
+                match (index, field) {
+                    (Some(index), Some(field)) => {
+                        let _ = window.update(&mut cx, |view, window, cx| {
+                            view.focus_frp_address(index, field, window, cx);
+                        });
+                        cx.run_until_parked();
+                        ok(id, json!({
+                            "focused": FieldRef::FrpAddress { index, field }.key(),
+                        }))
+                    }
+                    _ => err(id, "usage: focus-frp <index> label|host|port"),
+                }
+            }
+            "frp-tab" => {
+                let tab = FrpTabs::ALL
+                    .iter()
+                    .copied()
+                    .find(|tab| tab.id() == arg.trim());
+                match tab {
+                    Some(tab) => {
+                        let _ = window.update(&mut cx, |view, _window, cx| {
+                            view.frp_set_tab(cx, tab);
+                        });
+                        cx.run_until_parked();
+                        ok(id, json!({"frp_tab": tab.id()}))
+                    }
+                    None => err(id, "usage: frp-tab services|clients|config"),
+                }
+            }
+            "ime" => {
+                let mut it = arg.splitn(2, ' ');
+                let op = it.next().unwrap_or("").trim();
+                let rest = it.next().unwrap_or("");
+                let known = matches!(op, "mark" | "commit" | "unmark" | "select" | "bounds");
+                if !known {
+                    err(
+                        id,
+                        "usage: ime mark <text> | ime commit <text> | ime unmark | ime select <start_utf16> <end_utf16> | ime bounds <start_utf16> <end_utf16>",
+                    )
+                } else {
+                    let select_range = rest
+                        .split_whitespace()
+                        .filter_map(|s| s.parse::<usize>().ok())
+                        .collect::<Vec<_>>();
+                    if (op == "select" || op == "bounds") && select_range.len() != 2 {
+                        err(id, format!("usage: ime {op} <start_utf16> <end_utf16>"))
+                    } else {
+                        let _ = window.update(&mut cx, |view, window, cx| match op {
+                            "mark" => {
+                                view.replace_and_mark_text_in_range(None, rest, None, window, cx);
+                            }
+                            "commit" => view.replace_text_in_range(None, rest, window, cx),
+                            "unmark" => view.unmark_text(window, cx),
+                            "select" => {
+                                view.set_selected_text_range(
+                                    select_range[0]..select_range[1],
+                                    window,
+                                    cx,
+                                );
+                            }
+                            _ => {}
+                        });
+                        cx.run_until_parked();
+                        let text_input = window
+                            .read_with(&cx, |view, _| view.text_input_state_json())
+                            .unwrap_or(Value::Null);
+                        if op == "bounds" {
+                            let bounds = window
+                                .read_with(&cx, |view, _| {
+                                    view.ime_bounds_json(select_range[0]..select_range[1])
+                                })
+                                .unwrap_or(Value::Null);
+                            ok(id, json!({
+                                "ime": op,
+                                "range": select_range,
+                                "bounds": bounds,
+                                "text_input": text_input,
+                            }))
+                        } else {
+                            ok(id, json!({"ime": op, "text_input": text_input}))
+                        }
+                    }
+                }
+            }
             "message" => {
                 let msg: Value = serde_json::from_str(arg).unwrap_or(Value::Null);
                 let mut background_specs = Vec::new();
@@ -1174,6 +1266,7 @@ fn window_theme_json(window: &WindowHandle<AppView>, cx: &mut VisualTestAppConte
                 "mode": view.theme_mode().as_str(),
                 "system_mode": view.system_mode().as_str(),
                 "focused_field": view.focused_field.map(|f| f.key()),
+                "text_input": view.text_input_state_json(),
                 "notifications_open": view.notifications_open,
                 "notification_filter": view.notification_filter.map(|l| l.id()),
                 "audit_filter_panel_open": view.audit_filter_panel_open,
@@ -1227,6 +1320,15 @@ fn window_layout_json(window: &WindowHandle<AppView>, cx: &mut VisualTestAppCont
                     "content_y0": metrics.content_bounds.top().as_f32(),
                     "content_w": metrics.content_bounds.size.width.as_f32(),
                     "content_h": metrics.content_bounds.size.height.as_f32(),
+                    "line_height": metrics.line_height.as_f32(),
+                    "caret_bounds": metrics.caret_bounds.as_ref().map(|b| json!({
+                        "left": b.left().as_f32(),
+                        "top": b.top().as_f32(),
+                        "right": b.right().as_f32(),
+                        "bottom": b.bottom().as_f32(),
+                        "width": b.size.width.as_f32(),
+                        "height": b.size.height.as_f32(),
+                    })),
                 }));
             json!({
                 "scroll": {
