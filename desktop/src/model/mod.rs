@@ -21,8 +21,8 @@ pub use frp::{
     AddressForm, ExternalAddress, FRP_DEFAULT_LISTEN_HOST, FRP_DEFAULT_LISTEN_PORT,
     FRP_MAX_LABEL_LEN, FrpAddressField, FrpClientView, FrpConfirm, FrpEventView, FrpForm,
     FrpFormError, FrpMetricsView, FrpProxyView, FrpPublicConfig, FrpState, FrpTabs,
-    client_state_label, client_state_tone, format_unix_hms, frp_status_label, frp_status_tone,
-    proxy_protocol_label, proxy_state_label, proxy_state_tone,
+    client_is_history, client_state_label, client_state_tone, format_unix_hms, frp_status_label,
+    frp_status_tone, proxy_is_history, proxy_protocol_label, proxy_state_label, proxy_state_tone,
 };
 pub use keys::{
     ADVANCED_CAPS, AdvancedCap, AdvancedCapInfo, AdvancedCaps, KeyEditState, KeyRecord, KeySubmitAction,

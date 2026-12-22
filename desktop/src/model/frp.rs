@@ -14,7 +14,7 @@ pub const FRP_DEFAULT_LISTEN_HOST: &str = "127.0.0.1";
 pub const FRP_DEFAULT_LISTEN_PORT: u32 = 7000;
 pub const FRP_MAX_LABEL_LEN: usize = 80;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum FrpTabs {
     #[default]
     Services,
@@ -588,6 +588,11 @@ pub struct FrpState {
     pub form: FrpForm,
     pub form_dirty: bool,
     pub active_tab: FrpTabs,
+    /// Per-tab collapse state for the history rows. Both default to collapsed,
+    /// persist across tab switches and same-run refreshes, and reset when the
+    /// history set is cleared or a new frps run replaces `started_at`.
+    pub services_history_expanded: bool,
+    pub clients_history_expanded: bool,
     pub one_time_token: Option<String>,
     pub apply_start: bool,
     pub pending_confirm: Option<FrpConfirm>,
@@ -620,6 +625,8 @@ impl Default for FrpState {
             form: FrpForm::default(),
             form_dirty: false,
             active_tab: FrpTabs::Services,
+            services_history_expanded: false,
+            clients_history_expanded: false,
             one_time_token: None,
             apply_start: true,
             pending_confirm: None,
@@ -676,6 +683,7 @@ impl FrpState {
         let state_value = value.get("state").unwrap_or(value);
         let view: FrpStateView = serde_json::from_value(state_value.clone())
             .map_err(|e| format!("invalid frp state: {e}"))?;
+        let previous_started_at = self.started_at.clone();
         self.loaded = true;
         self.status = if view.status.trim().is_empty() {
             "disabled".into()
@@ -698,6 +706,22 @@ impl FrpState {
         self.clients = view.clients;
         self.metrics = view.metrics;
         self.events = view.events;
+        // A new frps run invalidates the previous run's history set; collapse
+        // both history sections so the next run starts from the default.
+        let restarted = !previous_started_at.is_empty()
+            && !self.started_at.is_empty()
+            && previous_started_at != self.started_at;
+        if restarted {
+            self.services_history_expanded = false;
+            self.clients_history_expanded = false;
+        }
+        // Once a page's history empties, hide its entry and reset to collapsed.
+        if !self.proxies.iter().any(proxy_is_history) {
+            self.services_history_expanded = false;
+        }
+        if !self.clients.iter().any(client_is_history) {
+            self.clients_history_expanded = false;
+        }
         if sync_form || !self.form_dirty {
             self.form = FrpForm::from_config(&self.draft);
             self.form_dirty = false;
@@ -932,6 +956,52 @@ impl FrpState {
         }
     }
 
+    pub fn current_proxies(&self) -> Vec<&FrpProxyView> {
+        self.proxies
+            .iter()
+            .filter(|proxy| !proxy_is_history(proxy))
+            .collect()
+    }
+
+    pub fn history_proxies(&self) -> Vec<&FrpProxyView> {
+        self.proxies
+            .iter()
+            .filter(|proxy| proxy_is_history(proxy))
+            .collect()
+    }
+
+    pub fn current_clients(&self) -> Vec<&FrpClientView> {
+        self.clients
+            .iter()
+            .filter(|client| !client_is_history(client))
+            .collect()
+    }
+
+    pub fn history_clients(&self) -> Vec<&FrpClientView> {
+        self.clients
+            .iter()
+            .filter(|client| client_is_history(client))
+            .collect()
+    }
+
+    pub fn set_services_history_expanded(&mut self, expanded: bool) {
+        self.services_history_expanded = expanded;
+    }
+
+    pub fn set_clients_history_expanded(&mut self, expanded: bool) {
+        self.clients_history_expanded = expanded;
+    }
+
+    pub fn toggle_services_history(&mut self) -> bool {
+        self.services_history_expanded = !self.services_history_expanded;
+        self.services_history_expanded
+    }
+
+    pub fn toggle_clients_history(&mut self) -> bool {
+        self.clients_history_expanded = !self.clients_history_expanded;
+        self.clients_history_expanded
+    }
+
     pub fn proxy_client_name(&self, proxy: &FrpProxyView) -> String {
         if proxy.client_known {
             if let Some(c) = self.clients.iter().find(|c| c.key == proxy.client_key) {
@@ -1006,6 +1076,19 @@ pub fn proxy_protocol_label(proxy: &FrpProxyView) -> String {
     } else {
         proxy.proxy_type.trim().to_uppercase()
     }
+}
+
+/// Services are grouped as history only when the proxy itself is offline.
+/// Client disconnects and a zero connection count never take a service out of
+/// the current section on their own.
+pub fn proxy_is_history(proxy: &FrpProxyView) -> bool {
+    proxy.state.trim() == "offline"
+}
+
+/// Clients are grouped as history only when they are disconnected after having
+/// connected at least once in this frps run. Unknown clients stay current.
+pub fn client_is_history(client: &FrpClientView) -> bool {
+    !client.online && (client.first_connected_at > 0 || client.disconnected_at > 0)
 }
 
 pub fn client_state_label(client: &FrpClientView) -> &'static str {
@@ -1212,6 +1295,232 @@ mod tests {
         state.remove_address(0);
         assert!(state.form.external_addresses.is_empty());
     }
+    fn state_with_records(
+        started_at: &str,
+        proxies: Vec<Value>,
+        clients: Vec<Value>,
+    ) -> Value {
+        json!({
+            "state": {
+                "status": "running",
+                "running": true,
+                "dirty": false,
+                "applied": {
+                    "listen_host": "127.0.0.1",
+                    "listen_port": 7000,
+                    "proxy_bind_host": "127.0.0.1",
+                    "token_configured": true,
+                    "tls_force": true,
+                    "allowed_ports": "6000-6100",
+                    "http_port": 0,
+                    "https_port": 0,
+                    "external_addresses": []
+                },
+                "draft": {
+                    "listen_host": "127.0.0.1",
+                    "listen_port": 7000,
+                    "proxy_bind_host": "127.0.0.1",
+                    "token_configured": true,
+                    "tls_force": true,
+                    "allowed_ports": "6000-6100",
+                    "http_port": 0,
+                    "https_port": 0,
+                    "external_addresses": []
+                },
+                "token_configured": true,
+                "token_masked": "••••••••••••",
+                "version": "0.72.1",
+                "started_at": started_at,
+                "proxies": proxies,
+                "clients": clients,
+                "metrics": {},
+                "events": []
+            }
+        })
+    }
+
+    fn proxy(name: &str, state: &str) -> Value {
+        json!({
+            "name": name, "type": "tcp", "entry": "frp.example.com:6000",
+            "entry_available": true, "client_id": "c1", "client_key": "c1",
+            "client_online": true, "client_known": true, "state": state,
+            "registered": state != "offline", "today_traffic_in": 0, "today_traffic_out": 0
+        })
+    }
+
+    fn client(key: &str, online: bool, first_connected_at: i64, disconnected_at: i64) -> Value {
+        json!({
+            "key": key, "name": key, "client_id": key,
+            "online": online,
+            "first_connected_at": first_connected_at,
+            "disconnected_at": disconnected_at,
+            "registered": 0, "total": 0
+        })
+    }
+
+    #[test]
+    fn test_history_grouping_and_order_are_stable() {
+        let mut state = FrpState::new();
+        state
+            .apply_state_value(
+                &state_with_records(
+                    "2026-12-21T10:00:00Z",
+                    vec![
+                        proxy("offline-a", "offline"),
+                        proxy("online-b", "online"),
+                        proxy("failed-c", "registration_failed"),
+                        proxy("unknown-d", "something_else"),
+                        proxy("offline-e", "offline"),
+                    ],
+                    vec![
+                        client("connected", true, 100, 0),
+                        client("disconnected-first", false, 100, 0),
+                        client("disconnected-close", false, 0, 200),
+                        client("unknown", false, 0, 0),
+                        client("connected-no-proxy", true, 0, 0),
+                    ],
+                ),
+                true,
+            )
+            .expect("state");
+
+        let current_services: Vec<&str> = state
+            .current_proxies()
+            .iter()
+            .map(|p| p.name.as_str())
+            .collect();
+        let history_services: Vec<&str> = state
+            .history_proxies()
+            .iter()
+            .map(|p| p.name.as_str())
+            .collect();
+        assert_eq!(current_services, vec!["online-b", "failed-c", "unknown-d"]);
+        assert_eq!(history_services, vec!["offline-a", "offline-e"]);
+
+        let current_clients: Vec<&str> = state
+            .current_clients()
+            .iter()
+            .map(|c| c.key.as_str())
+            .collect();
+        let history_clients: Vec<&str> = state
+            .history_clients()
+            .iter()
+            .map(|c| c.key.as_str())
+            .collect();
+        assert_eq!(
+            current_clients,
+            vec!["connected", "unknown", "connected-no-proxy"]
+        );
+        assert_eq!(
+            history_clients,
+            vec!["disconnected-first", "disconnected-close"]
+        );
+        assert!(!state.services_history_expanded);
+        assert!(!state.clients_history_expanded);
+    }
+
+    #[test]
+    fn test_history_expansion_persists_on_refresh_and_resets_when_cleared_or_restarted() {
+        let initial = state_with_records(
+            "2026-12-21T10:00:00Z",
+            vec![proxy("offline-a", "offline"), proxy("online-b", "online")],
+            vec![client("gone", false, 100, 200), client("here", true, 100, 0)],
+        );
+        let mut state = FrpState::new();
+        state.apply_state_value(&initial, true).expect("initial");
+        state.set_services_history_expanded(true);
+        state.set_clients_history_expanded(true);
+        assert!(state.services_history_expanded);
+        assert!(state.clients_history_expanded);
+
+        // Same-run refresh keeps both expansion states even after switching tab.
+        state.active_tab = FrpTabs::Clients;
+        state.apply_state_value(&initial, false).expect("refresh");
+        assert!(state.services_history_expanded);
+        assert!(state.clients_history_expanded);
+
+        // Clearing services history resets only the services collapse state.
+        state
+            .apply_state_value(
+                &state_with_records(
+                    "2026-12-21T10:00:00Z",
+                    vec![proxy("online-b", "online")],
+                    vec![client("gone", false, 100, 200), client("here", true, 100, 0)],
+                ),
+                false,
+            )
+            .expect("services cleared");
+        assert!(!state.services_history_expanded);
+        assert!(state.clients_history_expanded);
+
+        // A new frps run resets both even if history is immediately present.
+        state.set_services_history_expanded(true);
+        state
+            .apply_state_value(
+                &state_with_records(
+                    "2026-12-21T11:00:00Z",
+                    vec![proxy("offline-new", "offline")],
+                    vec![client("gone", false, 100, 200)],
+                ),
+                false,
+            )
+            .expect("restarted");
+        assert!(!state.services_history_expanded);
+        assert!(!state.clients_history_expanded);
+    }
+
+    #[test]
+    fn test_reonline_moves_record_from_history_to_current_without_duplicate() {
+        let mut state = FrpState::new();
+        state
+            .apply_state_value(
+                &state_with_records(
+                    "2026-12-21T10:00:00Z",
+                    vec![proxy("test-html", "offline")],
+                    vec![client("c1", false, 100, 200)],
+                ),
+                true,
+            )
+            .expect("history only");
+        assert!(state.current_proxies().is_empty());
+        assert_eq!(state.history_proxies().len(), 1);
+        assert!(state.current_clients().is_empty());
+        assert_eq!(state.history_clients().len(), 1);
+        state.set_services_history_expanded(true);
+        state.set_clients_history_expanded(true);
+
+        state
+            .apply_state_value(
+                &state_with_records(
+                    "2026-12-21T10:00:00Z",
+                    vec![proxy("test-html", "online")],
+                    vec![client("c1", true, 100, 0)],
+                ),
+                false,
+            )
+            .expect("re-online");
+        assert_eq!(
+            state
+                .current_proxies()
+                .iter()
+                .map(|p| p.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["test-html"]
+        );
+        assert!(state.history_proxies().is_empty());
+        assert_eq!(
+            state
+                .current_clients()
+                .iter()
+                .map(|c| c.key.as_str())
+                .collect::<Vec<_>>(),
+            vec!["c1"]
+        );
+        assert!(state.history_clients().is_empty());
+        assert!(!state.services_history_expanded);
+        assert!(!state.clients_history_expanded);
+    }
+
     #[test]
     fn test_display_error_merges_duplicate_state_error() {
         let mut state = FrpState::new();

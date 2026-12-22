@@ -519,8 +519,8 @@ pub(crate) fn render(
                 .text_size(px(11.5))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(rgb(theme.accent))
-                .on_click(cx.listener(move |view, _, _, cx| match action {
-                    FrpCardAction::OpenSettings => view.open_tunnel_settings(cx),
+                .on_click(cx.listener(move |view, _, window, cx| match action {
+                    FrpCardAction::OpenSettings => view.open_tunnel_settings(window, cx),
                     _ => view.select_workspace(cx, Workspace::Tunnel),
                 }))
                 .child(frp.action_label),
