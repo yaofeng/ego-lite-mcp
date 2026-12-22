@@ -4,7 +4,7 @@ use gpui::{
     AnyElement, Context, FontWeight, IntoElement, div, img, prelude::*, px, rgb,
 };
 
-use super::{button, faint, named_id, secondary_button, status_pill};
+use super::{button, faint, named_id, secondary_button};
 use crate::app::AppView;
 use crate::model::{AppModel, StatusTone, Workspace};
 use crate::theme::{Theme, ThemePreference};
@@ -397,27 +397,11 @@ pub(crate) fn page_header(
     cx: &mut Context<AppView>,
 ) -> AnyElement {
     let ws = model.workspace;
-    let stopped = !model.sidecar_running && model.sidecar_line.contains("已停止");
     let mut actions = div().flex().flex_row().items_center().gap(px(8.0)).flex_none();
     match ws {
-        Workspace::Overview => {
-            actions = actions
-                .child(view.record_control_flex_none(
-                    "hdr-copy-url",
-                    secondary_button("hdr-copy-url", "复制 URL", theme)
-                        .on_click(cx.listener(|view, _, _, cx| view.copy_url(cx))),
-                ))
-                .child(view.record_control_flex_none(
-                    "hdr-refresh",
-                    secondary_button("hdr-refresh", "全部刷新", theme)
-                        .on_click(cx.listener(|view, _, _, cx| view.refresh_all(cx))),
-                ));
-            if stopped {
-                actions = actions.child(
-                    status_pill("服务已停止", StatusTone::Danger, theme),
-                );
-            }
-        }
+        // Overview/Tunnel/History refresh in the background without routine
+        // header copy or a dedicated refresh icon; only the shared bell stays.
+        Workspace::Overview | Workspace::Tunnel | Workspace::History => {}
         Workspace::Keys => {
             actions = actions
                 .child(view.record_control_flex_none(
@@ -435,7 +419,6 @@ pub(crate) fn page_header(
                     .on_click(cx.listener(|view, _, _, cx| view.toggle_key_wizard(cx))),
                 ));
         }
-        Workspace::Tunnel => {}
         Workspace::Settings => {
             actions = actions
                 .child(view.record_control_flex_none(
@@ -449,7 +432,6 @@ pub(crate) fn page_header(
                         .on_click(cx.listener(|view, _, _, cx| view.settings_save(cx))),
                 ));
         }
-        Workspace::History => {}
     }
     let unread = model.notifications.unread_count();
     view.record_icon_hint("notifications-bell", "消息中心");

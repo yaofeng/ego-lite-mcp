@@ -72,6 +72,21 @@ def rgb_tuple(v):
     return ((v >> 16) & 255, (v >> 8) & 255, v & 255)
 
 
+def wcag_contrast(fg, bg):
+    """WCAG 2.1 relative-luminance contrast ratio for two 0xRRGGBB colors."""
+    def linear(channel):
+        c = channel / 255.0
+        return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+
+    def luminance(value):
+        r, g, b = rgb_tuple(value)
+        return 0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
+
+    a, b = luminance(fg), luminance(bg)
+    hi, lo = max(a, b), min(a, b)
+    return (hi + 0.05) / (lo + 0.05)
+
+
 def close_rgb(a, b, tol=5):
     return abs(a[0] - b[0]) <= tol and abs(a[1] - b[1]) <= tol and abs(a[2] - b[2]) <= tol
 
@@ -1500,11 +1515,20 @@ class Runner:
                 return not (a["x1"] <= b["x0"] or b["x1"] <= a["x0"]
                             or a["y1"] <= b["y0"] or b["y1"] <= a["y0"])
 
+            # PPY-54: the overview page header no longer carries manual
+            # "复制 URL" / "全部刷新" buttons; only the bell stays on the right.
+            bell = controls.get("notifications-bell")
+            self.check(prefix + ".header_manual_buttons_removed",
+                       controls.get("hdr-copy-url") is None
+                       and controls.get("hdr-refresh") is None
+                       and bool(bell),
+                       {"hdr_copy_url": controls.get("hdr-copy-url"),
+                        "hdr_refresh": controls.get("hdr-refresh"),
+                        "bell": bell})
             # Drag hot zones must not overlap header action buttons or sidebar nav rows.
-            hdr_actions = [controls.get(k) for k in ("hdr-copy-url", "hdr-refresh")
-                           if controls.get(k)]
+            hdr_actions = [b for b in (bell,) if b]
             self.check(prefix + ".drag_header_clear_of_actions",
-                       bool(hd) and len(hdr_actions) == 2
+                       bool(hd) and len(hdr_actions) == 1
                        and all(hd["x1"] <= b["x0"] - 8.0 + 0.5 for b in hdr_actions),
                        {"drag_header": hd, "actions": hdr_actions})
             nav_bounds = [controls.get("nav-" + k) for k in
@@ -1541,28 +1565,26 @@ class Runner:
                            and st["model_meta"]["next_request_seq"] == seq0,
                            {"events": ev})
 
-            # Overview header actions: copy URL (no IPC) + refresh (Status request).
+            # Overview header action: the bell opens the notification drawer
+            # (no IPC, not swallowed by the drag header). The address copy icon
+            # lives in the MCP card and is covered by run_overview_icon_actions.
             drag_count = len(d.state().get("drag_events") or [])
-            result, _ = self.click_header_control(d, "hdr-copy-url", W, H,
-                                                  prefix + ".hdr_copy_url")
+            result, _ = self.click_header_control(d, "notifications-bell", W, H,
+                                                  prefix + ".hdr_bell")
             st = d.state()
-            self.check(prefix + ".hdr_copy_url_click_works",
+            self.check(prefix + ".hdr_bell_click_works",
                        result is not None
-                       and st.get("clipboard_notice") == "已复制接入 URL：" + url
+                       and (st.get("theme") or {}).get("notifications_open") is True
                        and st["model_meta"]["next_request_seq"] == seq0
                        and len(st.get("drag_events") or []) == drag_count,
-                       {"clipboard_notice": st.get("clipboard_notice"),
-                        "seq": st["model_meta"]["next_request_seq"]})
-            seq_before = st["model_meta"]["next_request_seq"]
-            result, _ = self.click_header_control(d, "hdr-refresh", W, H,
-                                                  prefix + ".hdr_refresh")
-            st = d.state()
-            reqs = self.requests_after(st, seq_before)
-            self.check(prefix + ".hdr_refresh_click_works",
-                       result is not None and any(r.get("kind") == "Status" for r in reqs)
-                       and len(st.get("drag_events") or []) == drag_count,
-                       {"requests": [r.get("kind") for r in reqs[:6]],
+                       {"notifications_open": (st.get("theme") or {}).get("notifications_open"),
+                        "seq": st["model_meta"]["next_request_seq"],
                         "drag_events": st.get("drag_events")})
+            self.click_recorded(d, "notifications-close", prefix + ".hdr_bell_close")
+            st = d.state()
+            self.check(prefix + ".hdr_bell_drawer_closes",
+                       (st.get("theme") or {}).get("notifications_open") is False,
+                       {"theme": st.get("theme")})
 
             # Sidebar navigation click must not be swallowed by drag hot zones.
             result, _ = self.click_sidebar_control(d, "nav-keys", W, H, prefix + ".nav_keys")
@@ -2217,25 +2239,30 @@ class Runner:
                                 width=width, height=height)
 
     def run_overview_responsive_layouts(self, fixture, stress):
-        """R-01/R-03: overview metric cards wrap to 2x2 below 925px and stay
-        single-row at >=925px, keeping values/helpers inside card borders."""
+        """PPY-54: two service cards share one row at >=1000px with equal
+        heights and equal-height dividers; below 1000px they stack vertically.
+        MCP and FRP footer metrics stay inside their cells at every width."""
         cases = [
             (720, 800, fixture, "normal"),
             (720, 720, fixture, "normal"),
             (760, 800, fixture, "normal"),
             (800, 800, fixture, "normal"),
-            (899, 800, fixture, "normal"),
             (900, 800, fixture, "normal"),
             (924, 800, fixture, "normal"),
             (925, 800, fixture, "normal"),
+            (999, 800, fixture, "normal"),
+            (1000, 800, fixture, "normal"),
+            (1100, 720, fixture, "normal"),
+            (1280, 800, fixture, "normal"),
             (720, 800, stress, "stress"),
-            (760, 800, stress, "stress"),
             (800, 800, stress, "stress"),
             (900, 800, stress, "stress"),
-            (924, 800, stress, "stress"),
-            (925, 800, stress, "stress"),
+            (999, 800, stress, "stress"),
+            (1000, 800, stress, "stress"),
+            (1280, 800, stress, "stress"),
         ]
-        keys = ["sessions", "approvals", "calls", "avg"]
+        mcp_keys = ["sessions", "approvals", "calls", "avg"]
+        frp_keys = ["online", "registered", "connections"]
         for W, H, fx, kind in cases:
             tag = "overview-responsive-%s-%dx%d" % (kind, W, H)
             d, _ = self.start_fixture(fx, "overview", tag, width=W, height=H)
@@ -2249,43 +2276,96 @@ class Runner:
                            st.get("window_size") == {"width": W, "height": H}
                            and st.get("workspace") == "Overview",
                            {"window_size": st.get("window_size"), "workspace": st.get("workspace")})
-                cards = {}
-                for key in keys:
+                mcp_card = controls.get("overview-service-card-mcp")
+                frp_card = controls.get("overview-service-card-frp")
+                mcp_div = controls.get("overview-service-mcp-divider")
+                frp_div = controls.get("overview-service-frp-divider")
+                for name, box in (("mcp_card", mcp_card), ("frp_card", frp_card)):
+                    self.check(prefix + ".%s_in_window" % name,
+                               bool(box) and box["x0"] >= 208.0 - 0.5
+                               and box["x1"] <= W - 6.0 + 0.5
+                               and box["y0"] >= 66.0 - 0.5
+                               and box["y1"] <= H - 6.0 + 0.5
+                               and box["w"] >= 200.0 and box["h"] >= 140.0,
+                               {"bounds": box})
+                for name, div, card in (("mcp", mcp_div, mcp_card), ("frp", frp_div, frp_card)):
+                    self.check(prefix + ".%s_divider_inside_card" % name,
+                               bool(div) and bool(card)
+                               and div["x0"] >= card["x0"] - 0.5
+                               and div["x1"] <= card["x1"] + 0.5
+                               and div["y0"] >= card["y0"]
+                               and div["y1"] <= card["y1"]
+                               and 0.5 <= (div["y1"] - div["y0"]) <= 2.0
+                               and 55.0 <= (card["y1"] - div["y0"]) <= 80.0,
+                               {"divider": div, "card": card})
+                if bool(mcp_card) and bool(frp_card):
+                    if W < 1000:
+                        self.check(prefix + ".service_cards_stacked",
+                                   frp_card["y0"] >= mcp_card["y1"] - 0.5
+                                   and abs(mcp_card["x0"] - frp_card["x0"]) <= 0.5
+                                   and abs(mcp_card["w"] - frp_card["w"]) <= 0.5,
+                                   {"mcp": mcp_card, "frp": frp_card})
+                    else:
+                        self.check(prefix + ".service_cards_side_by_side",
+                                   mcp_card["x1"] <= frp_card["x0"] - 8.0
+                                   and abs(mcp_card["y0"] - frp_card["y0"]) <= 0.5
+                                   and abs(mcp_card["h"] - frp_card["h"]) <= 0.5
+                                   and abs(mcp_card["w"] - frp_card["w"]) <= 1.0,
+                                   {"mcp": mcp_card, "frp": frp_card})
+                        self.check(prefix + ".dividers_equal_height",
+                                   bool(mcp_div) and bool(frp_div)
+                                   and abs(mcp_div["y0"] - frp_div["y0"]) <= 0.5
+                                   and abs(mcp_div["y1"] - frp_div["y1"]) <= 0.5,
+                                   {"mcp_divider": mcp_div, "frp_divider": frp_div})
+                for key in mcp_keys:
                     c = controls.get("overview-metric-" + key)
                     v = controls.get("overview-metric-" + key + "-value")
                     h = controls.get("overview-metric-" + key + "-helper")
-                    cards[key] = c
-                    self.check(prefix + ".card_in_window." + key,
-                               bool(c) and c["x0"] >= 208.0 - 0.5
-                               and c["x1"] <= W - 6.0 + 0.5
-                               and c["y0"] >= 66.0 - 0.5
-                               and c["y1"] <= H - 6.0 + 0.5
-                               and c["w"] >= 100.0,
-                               {"bounds": c})
-                    for name, box in (("value", v), ("helper", h)):
-                        self.check(prefix + ".%s_inside_card.%s" % (name, key),
-                                   bool(box) and bool(c)
-                                   and box["x0"] >= c["x0"] - 0.5
-                                   and box["x1"] <= c["x1"] + 0.5
-                                   and box["y0"] >= c["y0"] - 0.5
-                                   and box["y1"] <= c["y1"] + 0.5,
-                                   {"bounds": box, "card": c})
-                if all(cards.get(k) for k in keys):
-                    if W < 925:
-                        self.check(prefix + ".cards_wrap_2x2",
-                                   abs(cards["sessions"]["y0"] - cards["approvals"]["y0"]) <= 0.5
-                                   and abs(cards["calls"]["y0"] - cards["avg"]["y0"]) <= 0.5
-                                   and cards["calls"]["y0"] > cards["sessions"]["y0"] + 1.0
-                                   and abs(cards["sessions"]["x0"] - cards["calls"]["x0"]) <= 0.5
-                                   and abs(cards["approvals"]["x0"] - cards["avg"]["x0"]) <= 0.5,
-                                   {k: cards[k] for k in keys})
-                    else:
-                        self.check(prefix + ".cards_single_row",
-                                   all(abs(cards[k]["y0"] - cards["sessions"]["y0"]) <= 0.5 for k in keys),
-                                   {k: cards[k] for k in keys})
+                    self.check(prefix + ".mcp_metric_in_footer." + key,
+                               bool(c) and bool(mcp_card) and bool(mcp_div)
+                               and c["x0"] >= mcp_card["x0"] - 0.5
+                               and c["x1"] <= mcp_card["x1"] + 0.5
+                               and c["y0"] >= mcp_div["y0"] - 0.5
+                               and c["y1"] <= mcp_card["y1"] + 0.5
+                               and c["w"] >= 40.0,
+                               {"bounds": c, "divider": mcp_div, "card": mcp_card})
+                    self.check(prefix + ".mcp_metric_value_inside_cell." + key,
+                               bool(v) and bool(c)
+                               and v["x0"] >= c["x0"] - 0.5
+                               and v["x1"] <= c["x1"] + 0.5
+                               and v["y0"] >= c["y0"] - 0.5
+                               and v["y1"] <= c["y1"] + 0.5,
+                               {"bounds": v, "cell": c})
+                    if key in ("calls", "avg"):
+                        self.check(prefix + ".mcp_metric_helper_inside_cell." + key,
+                                   bool(h) and bool(c)
+                                   and h["x0"] >= c["x0"] - 0.5
+                                   and h["x1"] <= c["x1"] + 0.5
+                                   and h["y0"] >= c["y0"] - 0.5
+                                   and h["y1"] <= c["y1"] + 0.5,
+                                   {"bounds": h, "cell": c})
+                for key in frp_keys:
+                    c = controls.get("overview-frp-metric-" + key)
+                    v = controls.get("overview-frp-metric-" + key + "-value")
+                    self.check(prefix + ".frp_metric_in_footer." + key,
+                               bool(c) and bool(frp_card) and bool(frp_div)
+                               and c["x0"] >= frp_card["x0"] - 0.5
+                               and c["x1"] <= frp_card["x1"] + 0.5
+                               and c["y0"] >= frp_div["y0"] - 0.5
+                               and c["y1"] <= frp_card["y1"] + 0.5
+                               and c["w"] >= 40.0,
+                               {"bounds": c, "divider": frp_div, "card": frp_card})
+                    self.check(prefix + ".frp_metric_value_inside_cell." + key,
+                               bool(v) and bool(c)
+                               and v["x0"] >= c["x0"] - 0.5
+                               and v["x1"] <= c["x1"] + 0.5
+                               and v["y0"] >= c["y0"] - 0.5
+                               and v["y1"] <= c["y1"] + 0.5,
+                               {"bounds": v, "cell": c})
                 out = {k: b for k, b in controls.items()
                        if b["x1"] > W + 0.5 or b["y1"] > H + 0.5 or b["x0"] < -0.5 or b["y0"] < -0.5}
-                self.check(prefix + ".no_cropped_recorded_controls", not out, {"out_of_window": out})
+                self.check(prefix + ".no_cropped_recorded_controls", not out,
+                           {"out_of_window": out})
             finally:
                 d.quit()
 
@@ -3707,14 +3787,437 @@ class Runner:
             finally:
                 d.quit()
 
+    def run_overview_service_cards(self, fixture):
+        """PPY-54: dual service cards, compact coloured risk label beside the
+        browser check (AA readable in light/dark, no narrow overflow), aligned
+        status/metrics dividers for long wrapped copy, FRP disabled/stale
+        states, reduced card height, plus nav-return immediate refresh and FRP
+        card actions."""
+        base = json.loads(Path(fixture).read_text(encoding="utf-8"))
+        long_error = (
+            "启动失败：listen tcp 127.0.0.1:7000: bind: address already in use；"
+            "端口仍被其他进程占用，请停止占用该端口的进程并确认 TLS 强制配置后重试。"
+            "错误详情：无法绑定监听端口，frps 未开始监听，客户端接入将失败。"
+        )
+        risk_cases = {
+            "loopback": ("低风险｜本地回环", "Info", "success"),
+            "vpn": ("中风险｜VPN/内网明文", "Warning", "warning"),
+            "reverse_proxy": ("中风险｜HTTPS 反向代理", "Warning", "warning"),
+            "dev_plaintext": ("高风险｜局域网明文", "Danger", "danger"),
+        }
+
+        def write_variant(name, mutate):
+            fx = json.loads(json.dumps(base))
+            mutate(fx)
+            path = self.work / ("overview-%s.json" % name)
+            path.write_text(json.dumps(fx, ensure_ascii=False), encoding="utf-8")
+            return path
+
+        def mutate_wrap(fx):
+            fx["status"]["network_mode"] = "dev_plaintext"
+            fx["frp"].update({
+                "status": "failed",
+                "running": False,
+                "stale": False,
+                "last_error": long_error,
+                "proxies": [],
+                "clients": [],
+                "metrics": {"online_clients": 1, "registered_proxies": 2, "offline_proxies": 0},
+            })
+
+        def mutate_disabled(fx):
+            fx["frp"].update({
+                "status": "disabled",
+                "running": False,
+                "dirty": False,
+                "applied": None,
+                "stale": False,
+                "snapshot_at": "",
+                "snapshot_error": "",
+                "last_error": "",
+                "proxies": [],
+                "clients": [],
+                "metrics": {"online_clients": 0, "registered_proxies": 0, "offline_proxies": 0},
+            })
+
+        def mutate_stale(fx):
+            fx["frp"].update({
+                "status": "running",
+                "running": True,
+                "stale": True,
+                "snapshot_at": "2026-12-18T14:32:03Z",
+                "snapshot_error": "frp snapshot timeout",
+                "metrics": {"online_clients": 1, "registered_proxies": 2, "offline_proxies": 0},
+            })
+            fx["frp"]["proxies"][0]["conns"] = 1
+            fx["frp"]["proxies"][1]["conns"] = 2
+
+        wrap_path = write_variant("wrap", mutate_wrap)
+        disabled_path = write_variant("disabled", mutate_disabled)
+        stale_path = write_variant("stale", mutate_stale)
+        shots_dir = self.out / "screenshots" / "overview"
+        shots_dir.mkdir(parents=True, exist_ok=True)
+
+        def check_cards(prefix, cb, W, expect_side_by_side):
+            mcp_card = cb.get("overview-service-card-mcp")
+            frp_card = cb.get("overview-service-card-frp")
+            mcp_div = cb.get("overview-service-mcp-divider")
+            frp_div = cb.get("overview-service-frp-divider")
+            if not (mcp_card and frp_card and mcp_div and frp_div):
+                self.check(prefix + ".service_card_controls_present", False,
+                           {"mcp_card": mcp_card, "frp_card": frp_card,
+                            "mcp_divider": mcp_div, "frp_divider": frp_div})
+                return
+            if expect_side_by_side:
+                self.check(prefix + ".cards_side_by_side_equal_height",
+                           mcp_card["x1"] <= frp_card["x0"] - 8.0
+                           and abs(mcp_card["y0"] - frp_card["y0"]) <= 0.5
+                           and abs(mcp_card["h"] - frp_card["h"]) <= 0.5,
+                           {"mcp": mcp_card, "frp": frp_card})
+                self.check(prefix + ".dividers_same_y",
+                           abs(mcp_div["y0"] - frp_div["y0"]) <= 0.5
+                           and abs(mcp_div["y1"] - frp_div["y1"]) <= 0.5
+                           and abs((mcp_card["y1"] - mcp_div["y0"])
+                                   - (frp_card["y1"] - frp_div["y0"])) <= 0.5,
+                           {"mcp_divider": mcp_div, "frp_divider": frp_div,
+                            "mcp_card": mcp_card, "frp_card": frp_card})
+                self.check(prefix + ".cards_reduced_height",
+                           mcp_card["h"] <= 265.0 and frp_card["h"] <= 265.0,
+                           {"mcp_h": mcp_card["h"], "frp_h": frp_card["h"],
+                            "baseline_h": 281.0})
+            else:
+                self.check(prefix + ".cards_stacked",
+                           frp_card["y0"] >= mcp_card["y1"] - 0.5
+                           and abs(mcp_card["x0"] - frp_card["x0"]) <= 0.5
+                           and abs(mcp_card["w"] - frp_card["w"]) <= 0.5,
+                           {"mcp": mcp_card, "frp": frp_card})
+                self.check(prefix + ".cards_reduced_height",
+                           mcp_card["h"] <= 265.0 and frp_card["h"] <= 265.0,
+                           {"mcp_h": mcp_card["h"], "frp_h": frp_card["h"],
+                            "baseline_mcp_h": 281.0})
+            for name, div, card in (("mcp", mcp_div, mcp_card), ("frp", frp_div, frp_card)):
+                self.check(prefix + ".%s_divider_inside_card" % name,
+                           div["x0"] >= card["x0"] - 0.5 and div["x1"] <= card["x1"] + 0.5
+                           and div["y0"] >= card["y0"] and div["y1"] <= card["y1"]
+                           and 55.0 <= (card["y1"] - div["y0"]) <= 80.0,
+                           {"divider": div, "card": card})
+
+        def check_risk_row(prefix, st, cb, W, H, mode):
+            label, level, token = risk_cases[mode]
+            sc = (st.get("overview") or {}).get("service_cards") or {}
+            palette = (st.get("theme") or {}).get("palette") or {}
+            surface = palette.get("surface")
+            fg = palette.get(token)
+            ratio = (wcag_contrast(fg, surface)
+                     if isinstance(fg, int) and isinstance(surface, int) else None)
+            card = cb.get("overview-service-card-mcp")
+            browser = cb.get("overview-browser-check")
+            risk = cb.get("overview-service-mcp-risk")
+            divider = cb.get("overview-service-mcp-divider")
+            self.check(prefix + ".risk_label_copy_and_level",
+                       sc.get("risk_mode") == mode
+                       and sc.get("risk_label") == label
+                       and sc.get("risk_level") == level,
+                       {"risk_mode": sc.get("risk_mode"),
+                        "risk_label": sc.get("risk_label"),
+                        "risk_level": sc.get("risk_level")})
+            self.check(prefix + ".risk_label_contrast_" + token,
+                       ratio is not None and ratio >= 4.5,
+                       {"level": level, "token": token, "fg": fg,
+                        "surface": surface, "ratio": ratio})
+            self.check(prefix + ".risk_label_same_row_right_of_browser",
+                       bool(card) and bool(browser) and bool(risk) and bool(divider)
+                       and risk["w"] > 0.0 and 8.0 <= risk["h"] <= 22.0
+                       and browser["x0"] >= card["x0"] + 15.0
+                       and risk["x0"] >= browser["x1"] - 0.5
+                       and risk["x0"] - browser["x1"] <= 12.0
+                       and abs((risk["y0"] + risk["y1"]) / 2.0
+                               - (browser["y0"] + browser["y1"]) / 2.0) <= 2.0
+                       and risk["x1"] <= card["x1"] - 15.5
+                       and risk["x1"] >= card["x1"] - 20.0
+                       and risk["x0"] >= card["x0"] + 15.0
+                       and risk["y0"] >= card["y0"]
+                       and risk["y1"] <= divider["y0"] + 0.5
+                       and risk["x1"] <= W - 6.0 + 0.5
+                       and risk["y1"] <= H - 6.0 + 0.5,
+                       {"risk": risk, "browser": browser, "card": card,
+                        "divider": divider, "W": W, "H": H})
+            return sc
+
+        # ---- Default running/idle fixture ----
+        prefix = "overview.service_cards.default"
+        d, _ = self.start_fixture(fixture, "overview", "overview-service-default",
+                                  width=1280, height=800)
+        try:
+            d.theme("light")
+            st = d.state()
+            cb = d.layout().get("control_bounds") or {}
+            sc = (st.get("overview") or {}).get("service_cards") or {}
+            self.check(prefix + ".manual_refresh_controls_removed",
+                       cb.get("hdr-copy-url") is None and cb.get("hdr-refresh") is None
+                       and cb.get("ov-refresh") is None
+                       and bool(cb.get("notifications-bell"))
+                       and bool(cb.get("ov-copy-url")) and bool(cb.get("ov-doctor"))
+                       and bool(cb.get("ov-pause")),
+                       {"hdr_copy_url": cb.get("hdr-copy-url"),
+                        "hdr_refresh": cb.get("hdr-refresh"),
+                        "ov_refresh": cb.get("ov-refresh")})
+            self.check(prefix + ".mcp_card_status_and_browser",
+                       sc.get("mcp_status") == "运行中"
+                       and sc.get("mcp_status_tone") == "Success"
+                       and sc.get("browser_label") == "浏览器 · 23:00 检测通过"
+                       and sc.get("browser_compatible") is True,
+                       {"service_cards": sc})
+            self.check(prefix + ".frp_card_running_idle",
+                       sc.get("frp_status_label") == "运行中"
+                       and sc.get("frp_tone") == "Success"
+                       and sc.get("frp_stale") is False
+                       and sc.get("frp_dimmed") is False
+                       and sc.get("frp_headline") == "代理已注册，当前空闲"
+                       and sc.get("frp_detail") == "尚未检测 MCP 入口是否可达"
+                       and sc.get("frp_action") == "ViewDetails"
+                       and sc.get("frp_action_label") == "查看内网穿透详情 →"
+                       and sc.get("frp_online_clients") == 1
+                       and sc.get("frp_registered_proxies") == 2
+                       and sc.get("frp_current_connections") == 0,
+                       {"service_cards": sc})
+            check_cards(prefix, cb, 1280, True)
+            mcp_card_b = cb.get("overview-service-card-mcp")
+            frp_card_b = cb.get("overview-service-card-frp")
+            mcp_div_b = cb.get("overview-service-mcp-divider")
+            self.check(prefix + ".cards_height_reduced_from_baseline",
+                       bool(mcp_card_b) and bool(frp_card_b) and bool(mcp_div_b)
+                       and mcp_card_b["h"] <= 230.0 and frp_card_b["h"] <= 230.0
+                       and mcp_div_b["y0"] <= 240.0,
+                       {"mcp_h": (mcp_card_b or {}).get("h"),
+                        "frp_h": (frp_card_b or {}).get("h"),
+                        "divider_y": (mcp_div_b or {}).get("y0"),
+                        "baseline_h": 281.0, "baseline_divider_y": 292.0})
+            check_risk_row(prefix + ".light", st, cb, 1280, 800, "loopback")
+            p = shots_dir / "overview-service-cards-1280x800.png"
+            r = d.shot(str(p))
+            self.check(prefix + ".screenshot_dims", r.get("dims") == [2560, 1600], r)
+            self.artifacts.setdefault("overview_service_screenshots", []).append(p.name)
+
+            # Dark theme: same compact label, AA contrast on the dark surface.
+            d.theme("dark")
+            st_dark = d.state()
+            cb_dark = d.layout().get("control_bounds") or {}
+            check_cards(prefix + ".dark", cb_dark, 1280, True)
+            check_risk_row(prefix + ".dark", st_dark, cb_dark, 1280, 800, "loopback")
+            p_dark = shots_dir / "overview-service-cards-dark-1280x800.png"
+            r_dark = d.shot(str(p_dark))
+            self.check(prefix + ".dark.screenshot_dims",
+                       r_dark.get("dims") == [2560, 1600], r_dark)
+            self.artifacts.setdefault("overview_service_screenshots", []).append(p_dark.name)
+            d.theme("light")
+
+            # Returning to Overview refreshes all visible data immediately.
+            seq0 = st["model_meta"]["next_request_seq"]
+            d.nav("keys")
+            s_keys = d.state()
+            self.check(prefix + ".leaving_overview_sends_nothing",
+                       s_keys["workspace"] == "Keys"
+                       and self.requests_after(s_keys, seq0) == [],
+                       {"requests": self.requests_after(s_keys, seq0)})
+            d.nav("overview")
+            s_back = d.state()
+            back_reqs = self.requests_after(s_back, seq0)
+            kinds = [r.get("kind") for r in back_reqs]
+            expected_kinds = ["OverviewTodayStats", "OverviewYesterdayStats",
+                              "OverviewRecent", "FrpGet", "SessionsList",
+                              "ApprovalsList"]
+            self.check(prefix + ".return_refreshes_everything_immediately",
+                       kinds == expected_kinds
+                       and all(r.get("origin") == "Background" for r in back_reqs)
+                       and sorted(s_back["auto_refresh"]["pending"]) == sorted([
+                           "approvals_list", "frp_get", "overview_recent",
+                           "overview_today_stats", "overview_yesterday_stats",
+                           "sessions_list"]),
+                       {"kinds": kinds, "pending": s_back["auto_refresh"]["pending"]})
+        finally:
+            d.quit()
+
+        # ---- Long wrapped explanation copy + long-risk short label ----
+        for W, H in ((1280, 800), (1000, 800), (760, 800), (720, 800)):
+            prefix = "overview.service_cards.wrap.%dx%d" % (W, H)
+            d, _ = self.start_fixture(wrap_path, "overview", "overview-wrap-%dx%d" % (W, H),
+                                      width=W, height=H)
+            try:
+                d.theme("light")
+                st = d.state()
+                cb = d.layout().get("control_bounds") or {}
+                sc = (st.get("overview") or {}).get("service_cards") or {}
+                check_cards(prefix, cb, W, W >= 1000)
+                check_risk_row(prefix + ".light", st, cb, W, H, "dev_plaintext")
+                risk = cb.get("overview-service-mcp-risk")
+                frp_body = cb.get("overview-service-frp-body")
+                self.check(prefix + ".frp_copy_wraps_and_risk_is_short_label",
+                           bool(risk) and bool(frp_body)
+                           and 8.0 <= risk["h"] <= 22.0 and frp_body["h"] >= 70.0,
+                           {"risk": risk, "frp_body": frp_body})
+                self.check(prefix + ".frp_failed_withdraws_numbers",
+                           sc.get("frp_status_label") == "启动失败"
+                           and sc.get("frp_tone") == "Danger"
+                           and (sc.get("frp_detail") or "").startswith("原因：启动失败")
+                           and len(sc.get("frp_detail") or "") > 60
+                           and sc.get("frp_online_clients") is None
+                           and sc.get("frp_registered_proxies") is None
+                           and sc.get("frp_current_connections") is None,
+                           {"service_cards": sc})
+                if W == 1280:
+                    p = shots_dir / "overview-service-cards-wrap-1280x800.png"
+                    r = d.shot(str(p))
+                    self.check(prefix + ".screenshot_dims", r.get("dims") == [2560, 1600], r)
+                    self.artifacts.setdefault("overview_service_screenshots", []).append(p.name)
+                if W == 760:
+                    p = shots_dir / "overview-service-cards-stacked-760x800.png"
+                    r = d.shot(str(p))
+                    self.check(prefix + ".screenshot_dims", r.get("dims") == [1520, 1600], r)
+                    self.artifacts.setdefault("overview_service_screenshots", []).append(p.name)
+                # Dark theme at every width: contrast + narrow overflow.
+                d.theme("dark")
+                st_d = d.state()
+                cb_d = d.layout().get("control_bounds") or {}
+                check_cards(prefix + ".dark", cb_d, W, W >= 1000)
+                check_risk_row(prefix + ".dark", st_d, cb_d, W, H, "dev_plaintext")
+                if W == 1280:
+                    p_d = shots_dir / "overview-service-cards-wrap-dark-1280x800.png"
+                    r_d = d.shot(str(p_d))
+                    self.check(prefix + ".dark.screenshot_dims",
+                               r_d.get("dims") == [2560, 1600], r_d)
+                    self.artifacts.setdefault("overview_service_screenshots", []).append(p_d.name)
+                if W == 760:
+                    p_d = shots_dir / "overview-service-cards-stacked-dark-760x800.png"
+                    r_d = d.shot(str(p_d))
+                    self.check(prefix + ".dark.screenshot_dims",
+                               r_d.get("dims") == [1520, 1600], r_d)
+                    self.artifacts.setdefault("overview_service_screenshots", []).append(p_d.name)
+            finally:
+                d.quit()
+
+        # ---- VPN and reverse-proxy medium-risk labels (light + dark) ----
+        for mode in ("vpn", "reverse_proxy"):
+            path = write_variant("risk-" + mode,
+                                 lambda fx, mode=mode: fx["status"].__setitem__(
+                                     "network_mode", mode))
+            prefix = "overview.service_cards.risk.%s" % mode
+            d, _ = self.start_fixture(path, "overview", "overview-risk-" + mode,
+                                      width=1280, height=800)
+            try:
+                d.theme("light")
+                st = d.state()
+                cb = d.layout().get("control_bounds") or {}
+                check_cards(prefix + ".light", cb, 1280, True)
+                check_risk_row(prefix + ".light", st, cb, 1280, 800, mode)
+                d.theme("dark")
+                st_d = d.state()
+                cb_d = d.layout().get("control_bounds") or {}
+                check_cards(prefix + ".dark", cb_d, 1280, True)
+                check_risk_row(prefix + ".dark", st_d, cb_d, 1280, 800, mode)
+            finally:
+                d.quit()
+
+        # ---- FRP disabled ----
+        for W, H in ((1280, 800), (1000, 800), (760, 800)):
+            prefix = "overview.service_cards.disabled.%dx%d" % (W, H)
+            d, _ = self.start_fixture(disabled_path, "overview", "overview-disabled-%dx%d" % (W, H),
+                                      width=W, height=H)
+            try:
+                d.theme("light")
+                st = d.state()
+                cb = d.layout().get("control_bounds") or {}
+                sc = (st.get("overview") or {}).get("service_cards") or {}
+                check_cards(prefix, cb, W, W >= 1000)
+                check_risk_row(prefix + ".light", st, cb, W, H, "loopback")
+                self.check(prefix + ".frp_disabled_hides_numbers_with_settings_link",
+                           sc.get("frp_status_label") == "未启用"
+                           and sc.get("frp_tone") == "Neutral"
+                           and sc.get("frp_stale") is False
+                           and sc.get("frp_headline") == "启用后可查看 frpc 客户端和代理连接。"
+                           and sc.get("frp_action") == "OpenSettings"
+                           and sc.get("frp_action_label") == "前往内网穿透设置 →"
+                           and sc.get("frp_online_clients") is None
+                           and sc.get("frp_registered_proxies") is None
+                           and sc.get("frp_current_connections") is None,
+                           {"service_cards": sc})
+                self.check(prefix + ".mcp_independent_of_frp",
+                           sc.get("mcp_status") == "运行中"
+                           and sc.get("mcp_status_tone") == "Success"
+                           and bool(cb.get("ov-copy-url")) and bool(cb.get("ov-doctor"))
+                           and bool(cb.get("ov-pause")),
+                           {"service_cards": sc})
+                if W == 1280:
+                    p = shots_dir / "overview-service-cards-disabled-1280x800.png"
+                    r = d.shot(str(p))
+                    self.check(prefix + ".screenshot_dims", r.get("dims") == [2560, 1600], r)
+                    self.artifacts.setdefault("overview_service_screenshots", []).append(p.name)
+                    seq = st["model_meta"]["next_request_seq"]
+                    res, _ = self.click_recorded(d, "overview-frp-action", prefix + ".click_action", W, H)
+                    s2 = d.state()
+                    reqs = self.requests_after(s2, seq)
+                    self.check(prefix + ".settings_link_opens_tunnel_config",
+                               res is not None and s2["workspace"] == "Tunnel"
+                               and s2["frp"]["active_tab"] == "config"
+                               and any(r.get("kind") == "FrpGet" for r in reqs),
+                               {"workspace": s2["workspace"], "tab": s2["frp"]["active_tab"],
+                                "requests": [r.get("kind") for r in reqs]})
+            finally:
+                d.quit()
+
+        # ---- FRP stale snapshot ----
+        for W, H in ((1280, 800), (1000, 800), (760, 800)):
+            prefix = "overview.service_cards.stale.%dx%d" % (W, H)
+            d, _ = self.start_fixture(stale_path, "overview", "overview-stale-%dx%d" % (W, H),
+                                      width=W, height=H)
+            try:
+                d.theme("light")
+                st = d.state()
+                cb = d.layout().get("control_bounds") or {}
+                sc = (st.get("overview") or {}).get("service_cards") or {}
+                check_cards(prefix, cb, W, W >= 1000)
+                check_risk_row(prefix + ".light", st, cb, W, H, "loopback")
+                self.check(prefix + ".frp_stale_keeps_dimmed_values",
+                           sc.get("frp_status_label") == "数据已过期"
+                           and sc.get("frp_tone") == "Warning"
+                           and sc.get("frp_stale") is True
+                           and sc.get("frp_dimmed") is True
+                           and sc.get("frp_headline") == "上次成功 22:32:03 · 正在重试"
+                           and sc.get("frp_detail") == "以下为上次记录，当前状态未知"
+                           and sc.get("frp_action") == "ViewDetails"
+                           and sc.get("frp_action_label") == "查看内网穿透详情 →"
+                           and sc.get("frp_online_clients") == 1
+                           and sc.get("frp_registered_proxies") == 2
+                           and sc.get("frp_current_connections") == 3,
+                           {"service_cards": sc})
+                self.check(prefix + ".mcp_remains_fresh",
+                           sc.get("mcp_status") == "运行中"
+                           and sc.get("mcp_status_tone") == "Success",
+                           {"service_cards": sc})
+                if W == 1280:
+                    p = shots_dir / "overview-service-cards-stale-1280x800.png"
+                    r = d.shot(str(p))
+                    self.check(prefix + ".screenshot_dims", r.get("dims") == [2560, 1600], r)
+                    self.artifacts.setdefault("overview_service_screenshots", []).append(p.name)
+                    seq = st["model_meta"]["next_request_seq"]
+                    res, _ = self.click_recorded(d, "overview-frp-action", prefix + ".click_action", W, H)
+                    s2 = d.state()
+                    self.check(prefix + ".details_link_opens_tunnel",
+                               res is not None and s2["workspace"] == "Tunnel"
+                               and any(r.get("kind") == "FrpGet"
+                                       for r in self.requests_after(s2, seq)),
+                               {"workspace": s2["workspace"],
+                                "requests": [r.get("kind") for r in self.requests_after(s2, seq)]})
+            finally:
+                d.quit()
+
     def run_overview_icon_actions(self, fixture):
-        """Overview hero compact icon-only actions: inline copy next to the
-        URL, top-right refresh/doctor/pause group with tooltips/aria hints,
-        and pause/resume icon hint switching."""
+        """Overview MCP card compact icon-only actions: inline copy next to
+        the URL, doctor/pause group in the card header with tooltips/aria
+        hints, pause/resume icon hint switching, and no manual refresh icon."""
         fix = json.loads(Path(fixture).read_text(encoding="utf-8"))
         expected = {
             "ov-copy-url": "复制接入地址",
-            "ov-refresh": "刷新状态",
             "ov-doctor": "运行 Doctor 诊断",
             "ov-pause": "暂停服务",
         }
@@ -3754,25 +4257,30 @@ class Runner:
                     self.check(prefix + ".copy_inline_screenshot_dims",
                                r.get("dims") == [W * 2, H * 2], r)
                     self.artifacts.setdefault("overview_screenshots", []).append(p.name)
-                action_bounds = [cb.get(k) for k in ("ov-refresh", "ov-doctor", "ov-pause")]
-                self.check(prefix + ".action_group_top_right",
-                           all(action_bounds)
+                self.check(prefix + ".refresh_icon_removed",
+                           cb.get("ov-refresh") is None
+                           and hints.get("ov-refresh") is None,
+                           {"bounds": cb.get("ov-refresh"),
+                            "hint": hints.get("ov-refresh")})
+                action_bounds = [cb.get(k) for k in ("ov-doctor", "ov-pause")]
+                mcp_card = cb.get("overview-service-card-mcp")
+                self.check(prefix + ".action_group_in_mcp_card_header",
+                           all(action_bounds) and bool(mcp_card)
                            and abs(action_bounds[0]["y0"] - action_bounds[1]["y0"]) <= 0.5
-                           and abs(action_bounds[1]["y0"] - action_bounds[2]["y0"]) <= 0.5
                            and action_bounds[0]["x1"] <= action_bounds[1]["x0"]
-                           and action_bounds[1]["x1"] <= action_bounds[2]["x0"]
-                           and action_bounds[2]["x1"] >= W - 22.0 - 30.0
-                           and action_bounds[2]["x1"] <= W - 22.0 - 8.0,
-                           {"actions": action_bounds})
-                # Refresh and Doctor clicks stay functional.
-                for ctrl, kind in (("ov-refresh", "Status"), ("ov-doctor", "Doctor")):
-                    before = d.state()["model_meta"]["next_request_seq"]
-                    res, _ = self.click_recorded(d, ctrl, prefix + ".click_" + ctrl, W, H)
-                    after = d.state()
-                    reqs = self.requests_after(after, before)
-                    self.check(prefix + ".click_" + ctrl + "_sends_request",
-                               res is not None and any(r.get("kind") == kind for r in reqs),
-                               {"requests": [r.get("kind") for r in reqs]})
+                           and action_bounds[0]["x0"] >= mcp_card["x0"]
+                           and action_bounds[0]["y0"] >= mcp_card["y0"]
+                           and action_bounds[1]["x1"] <= mcp_card["x1"] - 16.0 + 0.5
+                           and action_bounds[1]["x1"] >= mcp_card["x1"] - 16.0 - 30.0,
+                           {"actions": action_bounds, "mcp_card": mcp_card})
+                # Doctor click stays functional (manual refresh is automatic).
+                before = d.state()["model_meta"]["next_request_seq"]
+                res, _ = self.click_recorded(d, "ov-doctor", prefix + ".click_ov-doctor", W, H)
+                after = d.state()
+                reqs = self.requests_after(after, before)
+                self.check(prefix + ".click_ov-doctor_sends_request",
+                           res is not None and any(r.get("kind") == "Doctor" for r in reqs),
+                           {"requests": [r.get("kind") for r in reqs]})
                 # Pause click switches icon hint to resume; resume switches back.
                 before = d.state()["model_meta"]["next_request_seq"]
                 self.click_recorded(d, "ov-pause", prefix + ".click_pause", W, H)
@@ -5633,6 +6141,226 @@ class Runner:
         finally:
             d.quit()
 
+    def run_history_title_states(self, fixture):
+        """PPY-54 D-1: verify the history title row in light/dark across the
+        loading, success and failure states. The permanent green '实时' pill is
+        removed; first load shows '加载中…', success shows '最近更新 HH:MM:SS',
+        and auto-refresh failures keep both the timestamp and the page hint."""
+        base = json.loads(Path(fixture).read_text(encoding="utf-8"))
+        fx = json.loads(json.dumps(base))
+        fx["name"] = "history-title-states"
+        fx["audit_loading"] = True
+        drafts = fx.setdefault("drafts", {})
+        drafts["audit_tool"] = ""
+        drafts["audit_selected_id"] = None
+        fx_path = self.work / "history-title-states.json"
+        fx_path.write_text(json.dumps(fx, ensure_ascii=False), encoding="utf-8")
+        items = base["audit_page"]["items"]
+        stats = base["audit_stats"]
+        sessions_doc = base["sessions"]
+        approvals_doc = base["approvals"]
+        offset = base.get("utc_offset_seconds", 0)
+        local = (base["now_unix"] + offset) % 86400
+        expected_time = "%02d:%02d:%02d" % (
+            local // 3600, (local % 3600) // 60, local % 60)
+        success_label = "最近更新 " + expected_time
+        shots_dir = self.out / "screenshots" / "history"
+        shots_dir.mkdir(parents=True, exist_ok=True)
+        W, H = 1280, 800
+
+        def check_title_row(prefix, state_name, d, mode, st):
+            name = prefix + "." + state_name
+            cb = d.layout().get("control_bounds") or {}
+            title = cb.get("history-header-title")
+            meta = cb.get("history-header-meta")
+            row = cb.get("history-header-row")
+            palette = (st.get("theme") or {}).get("palette") or {}
+            layout_ok = (
+                bool(title) and bool(meta) and bool(row)
+                and title["w"] > 0 and title["h"] > 0
+                and meta["w"] > 0 and meta["h"] > 0
+                and row["x0"] <= title["x0"] + 0.5
+                and row["x1"] >= meta["x1"] - 0.5
+                and row["x0"] >= 208.0
+                and row["x1"] <= W - 6.0 + 0.5
+                and row["y0"] >= 66.0
+                and row["y1"] <= H - 6.0 + 0.5
+                and meta["x0"] > title["x1"]
+                and meta["x0"] - title["x1"] <= 16.0
+                and abs((title["y0"] + title["y1"]) / 2.0
+                        - (meta["y0"] + meta["y1"]) / 2.0) <= 2.0
+            )
+            self.check(name + ".header_row_layout",
+                       layout_ok,
+                       {"title": title, "meta": meta, "row": row,
+                        "gap": (meta["x0"] - title["x1"])
+                        if title and meta else None})
+            has_palette = all(isinstance(palette.get(k), int) for k in
+                              ("bg", "text", "text_faint", "success_soft"))
+            title_contrast = (wcag_contrast(palette["text"], palette["bg"])
+                              if has_palette else None)
+            meta_contrast = (wcag_contrast(palette["text_faint"], palette["bg"])
+                             if has_palette else None)
+            self.check(name + ".theme_mode_and_contrast",
+                       (st.get("theme") or {}).get("mode") == mode
+                       and has_palette
+                       and title_contrast >= 4.5
+                       and meta_contrast >= 4.5,
+                       {"mode": (st.get("theme") or {}).get("mode"),
+                        "title_contrast": round(title_contrast, 2)
+                        if title_contrast is not None else None,
+                        "meta_contrast": round(meta_contrast, 2)
+                        if meta_contrast is not None else None})
+            path = shots_dir / ("history-title-%s-%s.png" % (state_name, mode))
+            shot = d.shot(str(path))
+            self.check(name + ".screenshot",
+                       shot.get("dims") == [W * 2, H * 2]
+                       and path.exists() and path.stat().st_size > 20000,
+                       {"path": path.name, "dims": shot.get("dims"),
+                        "bytes": path.stat().st_size if path.exists() else 0})
+            im = load_image(path)
+            if im["pixel"] is None or not layout_ok or not has_palette:
+                self.skip(name + ".no_green_realtime_pill_pixels",
+                          "sips/PIL image decoder unavailable or layout/palette missing")
+            else:
+                scale = im["width"] / float(W)
+                x0 = max(0, int((title["x0"] - 2.0) * scale))
+                x1 = min(im["width"], int((title["x0"] + 260.0) * scale))
+                y0 = max(0, int((row["y0"] - 5.0) * scale))
+                y1 = min(im["height"], int((row["y1"] + 5.0) * scale))
+                target = rgb_tuple(palette["success_soft"])
+                hits = 0
+                for yy in range(y0, y1):
+                    for xx in range(x0, x1):
+                        pixel = im["pixel"](xx, yy)
+                        if pixel is not None and close_rgb(pixel, target, 2):
+                            hits += 1
+                self.check(name + ".no_green_realtime_pill_pixels",
+                           hits == 0,
+                           {"success_soft": palette["success_soft"], "hits": hits,
+                            "region": [x0, y0, x1, y1]})
+            self.artifacts.setdefault("history_title_screenshots", []).append(path.name)
+            return cb
+
+        for mode in ("light", "dark"):
+            prefix = "history_title." + mode
+            d, _ = self.start_fixture(fx_path, "history",
+                                      "history-title-" + mode,
+                                      width=W, height=H)
+            try:
+                d.theme(mode)
+                s_loading = d.state()
+                self.check(prefix + ".loading.model",
+                           s_loading.get("workspace") == "History"
+                           and s_loading["audit"].get("last_refreshed_ms") == 0
+                           and s_loading["audit"].get("last_updated_label") == "加载中…"
+                           and s_loading["audit"].get("error") is None
+                           and s_loading["auto_refresh"].get("history_hint") is None,
+                           {"workspace": s_loading.get("workspace"),
+                            "last_refreshed_ms": s_loading["audit"].get("last_refreshed_ms"),
+                            "last_updated_label": s_loading["audit"].get("last_updated_label"),
+                            "error": s_loading["audit"].get("error"),
+                            "history_hint": s_loading["auto_refresh"].get("history_hint")})
+                check_title_row(prefix, "loading", d, mode, s_loading)
+
+                seq = d.state()["model_meta"]["next_request_seq"]
+                result, _ = self.click_control(d, "audit-query", W, H,
+                                               prefix + ".query")
+                s_click = d.state()
+                query_reqs = self.requests_after(s_click, seq)
+                self.check(prefix + ".success.query_issue_requests",
+                           result is not None
+                           and [r.get("kind") for r in query_reqs]
+                           == ["AuditQuery", "AuditStats"],
+                           {"requests": query_reqs})
+                if len(query_reqs) >= 2:
+                    d.respond(query_reqs[0]["seq"],
+                              {"items": items, "total": len(items)})
+                    d.respond(query_reqs[1]["seq"], stats)
+                # Let the transient user-action success toast expire so the
+                # state screenshots focus on the title row; last_refreshed_ms
+                # stays at the fixture's fixed 23:00:00 timestamp.
+                d.tick(5000)
+                s_ok = d.state()
+                self.check(prefix + ".success.model",
+                           s_ok["audit"].get("last_refreshed_ms", 0) > 0
+                           and s_ok["audit"].get("last_updated_label") == success_label
+                           and s_ok["audit"].get("error") is None
+                           and s_ok["auto_refresh"].get("history_hint") is None,
+                           {"last_refreshed_ms": s_ok["audit"].get("last_refreshed_ms"),
+                            "last_updated_label": s_ok["audit"].get("last_updated_label"),
+                            "expected": success_label,
+                            "error": s_ok["audit"].get("error"),
+                            "history_hint": s_ok["auto_refresh"].get("history_hint")})
+                check_title_row(prefix, "success", d, mode, s_ok)
+
+                def fail_batch(attempt):
+                    for i in range(3):
+                        poll = d.poll()
+                        self.check("%s.failure%d.quiet_poll_%d"
+                                   % (prefix, attempt, i + 1),
+                                   poll["requests"] == [] and poll["planned"] == [],
+                                   poll)
+                    poll = d.poll()
+                    reqs = poll["requests"]
+                    self.check("%s.failure%d.batch" % (prefix, attempt),
+                               [r.get("kind") for r in reqs]
+                               == ["AuditRefresh", "AuditStats",
+                                   "SessionsList", "ApprovalsList"]
+                               and all(r.get("origin") == "Background" for r in reqs),
+                               {"poll": poll})
+                    for req in reqs:
+                        if req["kind"] == "AuditRefresh":
+                            d.respond(req["seq"], error={
+                                "code": "sidecar_unavailable",
+                                "message": "ipc timeout"})
+                        elif req["kind"] == "AuditStats":
+                            d.respond(req["seq"], stats)
+                        elif req["kind"] == "SessionsList":
+                            d.respond(req["seq"], sessions_doc)
+                        else:
+                            d.respond(req["seq"], approvals_doc)
+
+                fail_batch(1)
+                s_f1 = d.state()
+                cb_f1 = d.layout().get("control_bounds") or {}
+                self.check(prefix + ".failure.first_failure_no_hint_keeps_time",
+                           s_f1["auto_refresh"].get("history_hint") is None
+                           and "history-auto-refresh-hint" not in cb_f1
+                           and s_f1["audit"].get("last_refreshed_ms", 0) > 0
+                           and s_f1["audit"].get("last_updated_label") == success_label
+                           and s_f1["audit"].get("error") is None,
+                           {"last_updated_label": s_f1["audit"].get("last_updated_label"),
+                            "history_hint": s_f1["auto_refresh"].get("history_hint"),
+                            "has_hint_control": "history-auto-refresh-hint" in cb_f1,
+                            "error": s_f1["audit"].get("error")})
+
+                fail_batch(2)
+                s_fail = d.state()
+                hint = s_fail["auto_refresh"].get("history_hint") or ""
+                self.check(prefix + ".failure.second_failure_hint_keeps_time",
+                           "活动历史自动请求记录刷新连续失败 2 次" in hint
+                           and "ipc timeout" in hint
+                           and s_fail["audit"].get("last_refreshed_ms", 0) > 0
+                           and s_fail["audit"].get("last_updated_label") == success_label
+                           and s_fail["audit"].get("error") is None,
+                           {"history_hint": hint,
+                            "last_updated_label": s_fail["audit"].get("last_updated_label"),
+                            "error": s_fail["audit"].get("error")})
+                cb_fail = check_title_row(prefix, "failure", d, mode, s_fail)
+                hint_b = cb_fail.get("history-auto-refresh-hint")
+                title_b = cb_fail.get("history-header-title")
+                self.check(prefix + ".failure.hint_visible_above_title",
+                           bool(hint_b) and bool(title_b)
+                           and hint_b["w"] > 0 and hint_b["h"] > 0
+                           and hint_b["x0"] >= 208.0
+                           and hint_b["x1"] <= W - 6.0 + 0.5
+                           and hint_b["y0"] >= 66.0
+                           and hint_b["y1"] <= title_b["y0"] + 0.5,
+                           {"hint": hint_b, "title": title_b})
+            finally:
+                d.quit()
+
     def run_auto_refresh_and_screenshot(self, fixture):
         """Tunnel/History entry + timer auto refresh, removed manual refresh
         buttons, polling stop on leaving, failure page hints, and screenshot
@@ -7014,6 +7742,7 @@ def main():
             runner.run_ppy44_features(fixture)
             runner.run_notification_layout_regression(fixture)
             runner.run_auto_refresh_and_screenshot(fixture)
+            runner.run_history_title_states(fixture)
             runner.run_notifications_bell_icon(fixture)
             runner.run_audit_filter_toolbar(fixture)
             runner.run_row_and_detail_redesign(fixture)
@@ -7026,6 +7755,7 @@ def main():
             runner.run_ppy53_ipv6_900_acceptance(fixture)
             runner.run_ppy53_port_width_acceptance(fixture)
             runner.run_overview_icon_actions(fixture)
+            runner.run_overview_service_cards(fixture)
             if stress.is_file():
                 runner.run_settings_layout(fixture, stress)
             runner.run_runtime_phase()
