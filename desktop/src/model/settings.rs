@@ -34,6 +34,20 @@ pub struct NetworkRisk {
     pub body: &'static str,
 }
 
+impl NetworkRisk {
+    /// Compact risk label for surfaces that only have one line (overview card
+    /// browser row). It keeps the level words while colour conveys severity.
+    pub fn short_label(&self) -> &'static str {
+        match self.mode {
+            "loopback" => "低风险｜本地回环",
+            "vpn" => "中风险｜VPN/内网明文",
+            "reverse_proxy" => "中风险｜HTTPS 反向代理",
+            "dev_plaintext" => "高风险｜局域网明文",
+            _ => "高风险｜未知网络模式",
+        }
+    }
+}
+
 pub const NETWORK_MODES: [&str; 4] = ["loopback", "vpn", "reverse_proxy", "dev_plaintext"];
 
 /// Preset listen addresses offered by the settings dropdown, in display order.
@@ -1093,6 +1107,7 @@ mod tests {
                 RiskLevel::Info,
                 "提示",
                 "低风险：仅本机回环",
+                "低风险｜本地回环",
                 "仅监听回环地址（如 127.0.0.1），只有本机进程可访问 MCP 服务。",
             ),
             (
@@ -1100,6 +1115,7 @@ mod tests {
                 RiskLevel::Warning,
                 "注意",
                 "中风险：VPN/内网明文",
+                "中风险｜VPN/内网明文",
                 "服务将监听非回环地址且使用明文 HTTP；请确保仅在可信 VPN 或内网内可达，并用防火墙限制来源。",
             ),
             (
@@ -1107,6 +1123,7 @@ mod tests {
                 RiskLevel::Warning,
                 "注意",
                 "中风险：HTTPS 反向代理",
+                "中风险｜HTTPS 反向代理",
                 "服务只监听回环地址；请在反向代理终止 TLS（HTTPS），转发 Authorization 与 MCP-Protocol-Version，并限制代理来源。",
             ),
             (
@@ -1114,20 +1131,23 @@ mod tests {
                 RiskLevel::Danger,
                 "高风险",
                 "高风险：局域网明文开发模式",
+                "高风险｜局域网明文",
                 "仅供开发测试：非回环地址上的明文 HTTP，任何能访问该地址的设备都可能连接；切勿在生产环境使用。",
             ),
         ];
-        for (mode, level, label, title, body) in cases {
+        for (mode, level, label, title, short_label, body) in cases {
             let risk = network_mode_risk(mode);
             assert_eq!(risk.mode, mode);
             assert_eq!(risk.level, level, "level for {mode}");
             assert_eq!(risk.level.label(), label, "label for {mode}");
             assert_eq!(risk.title, title, "title for {mode}");
+            assert_eq!(risk.short_label(), short_label, "short label for {mode}");
             assert_eq!(risk.body, body, "body for {mode}");
         }
         let unknown = network_mode_risk("bogus");
         assert_eq!(unknown.level, RiskLevel::Danger);
         assert_eq!(unknown.title, "未知网络模式");
+        assert_eq!(unknown.short_label(), "高风险｜未知网络模式");
     }
 
     #[test]

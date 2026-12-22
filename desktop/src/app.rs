@@ -1909,25 +1909,6 @@ impl AppView {
         }
     }
 
-    pub(crate) fn refresh_all(&mut self, cx: &mut Context<Self>) {
-        let mut specs = vec![AppModel::status_request()];
-        {
-            let mut m = self.model.borrow_mut();
-            specs.extend(m.initial_refresh_requests());
-        }
-        self.send_specs(cx, specs);
-    }
-
-    pub(crate) fn refresh_overview(&mut self, cx: &mut Context<Self>) {
-        self.send_specs(
-            cx,
-            vec![
-                AppModel::status_request(),
-                AppModel::doctor_request().background(),
-            ],
-        );
-    }
-
     pub(crate) fn run_doctor(&mut self, cx: &mut Context<Self>) {
         self.send_spec(cx, AppModel::doctor_request());
     }
@@ -2134,6 +2115,13 @@ impl AppView {
     pub(crate) fn frp_open_config(&mut self, cx: &mut Context<Self>) {
         self.model.borrow_mut().frp.active_tab = FrpTabs::Config;
         cx.notify();
+    }
+
+    /// From the overview's FRP disabled state: open 内网穿透 and land on the
+    /// configuration tab where frps can be enabled.
+    pub(crate) fn open_tunnel_settings(&mut self, cx: &mut Context<Self>) {
+        self.select_workspace(cx, Workspace::Tunnel);
+        self.frp_open_config(cx);
     }
 
     pub(crate) fn frp_toggle_tls_force(&mut self, cx: &mut Context<Self>) {

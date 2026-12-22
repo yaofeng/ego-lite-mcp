@@ -441,6 +441,18 @@ pub struct OverviewState {
     pub today_stats: Option<AuditStats>,
     pub yesterday_stats: Option<AuditStats>,
     pub recent: Vec<AuditRecord>,
+    /// Local Unix seconds of the last successful browser diagnostic (doctor).
+    pub doctor_checked_unix: Option<i64>,
+    /// Local Unix seconds of the last successful MCP status poll.
+    pub status_last_success_unix: Option<i64>,
+    /// Latest background status poll failed while the sidecar is running;
+    /// keep the last card values and render the amber stale state.
+    pub mcp_stale: bool,
+    /// Local Unix seconds of the last successful FRP state apply.
+    pub frp_last_success_unix: Option<i64>,
+    /// Latest background frp.get/frp.refresh failed; the FRP card keeps the
+    /// last snapshot dimmed until a refresh succeeds again.
+    pub frp_refresh_failed: bool,
 }
 
 impl OverviewState {
@@ -986,6 +998,8 @@ impl AppModel {
                         if let Err(err) = self.apply_status_value_quiet(&value) {
                             self.status_line = format!("状态解析失败: {err}");
                         }
+                        self.overview.mcp_stale = false;
+                        self.overview.status_last_success_unix = Some(self.now_unix());
                         self.status_poll_count = self.status_poll_count.saturating_add(1);
                         if !self.initial_loaded {
                             self.initial_loaded = true;
@@ -994,6 +1008,9 @@ impl AppModel {
                     }
                     Err(err) => {
                         self.status_line = format!("状态查询失败: {err}");
+                        if self.overview.status.is_some() {
+                            self.overview.mcp_stale = true;
+                        }
                     }
                 }
             }
@@ -1001,6 +1018,7 @@ impl AppModel {
                 self.notifications.resolve_sticky("服务");
                 let already_stopped = self.sidecar_line.contains("已停止");
                 self.sidecar_running = false;
+                self.overview.mcp_stale = false;
                 self.initial_loaded = false;
                 self.sidecar_line = format!("sidecar: 已停止（{reason}）");
                 self.status_line =
@@ -1218,6 +1236,16 @@ impl AppModel {
         ]
     }
 
+    /// Full background refresh batch for the Overview page: MCP metrics,
+    /// recent activity, FRP state (new service card), sessions and approvals.
+    pub fn overview_page_requests(now_ms: i64) -> Vec<RequestSpec> {
+        let mut specs = Self::overview_refresh_requests(now_ms);
+        specs.push(Self::frp_get_request().background());
+        specs.push(Self::sessions_list_request().background());
+        specs.push(Self::approvals_list_request().background());
+        specs
+    }
+
     /// Background refresh batch for the History page: request records, stats,
     /// sessions and approvals all use the existing event builders so polling
     /// shares the same silent apply paths.
@@ -1230,24 +1258,35 @@ impl AppModel {
         ]
     }
 
-    /// One-shot background refresh when entering Tunnel or History.
+    /// One-shot background refresh when entering a workspace. Overview
+    /// refreshes immediately on entry/return; Tunnel and History keep their
+    /// existing one-shot batches; Keys/Settings stay manual.
     pub fn enter_workspace_requests(&mut self) -> Vec<RequestSpec> {
         match self.workspace {
+            Workspace::Overview => Self::overview_page_requests(self.now_unix_ms()),
             Workspace::Tunnel => vec![Self::frp_get_request().background()],
             Workspace::History => self.history_refresh_requests(),
-            _ => Vec::new(),
+            Workspace::Keys | Workspace::Settings => Vec::new(),
         }
     }
 
     /// Called from the 1.5s status loop; every 4th poll refreshes the current
-    /// workspace (~6s cadence): overview metrics, Tunnel FRP state or History
-    /// records/stats/sessions/approvals. Switched-away pages stop polling.
+    /// workspace (~6s cadence): overview metrics/FRP/sessions/approvals,
+    /// Tunnel FRP state or History records/stats/sessions/approvals. Browser
+    /// diagnostics refresh about once a minute on the overview page.
+    /// Switched-away pages stop polling.
     pub fn overview_poll_requests(&mut self, now_ms: i64) -> Vec<RequestSpec> {
         if self.status_poll_count == 0 || self.status_poll_count % 4 != 0 {
             return Vec::new();
         }
         match self.workspace {
-            Workspace::Overview => Self::overview_refresh_requests(now_ms),
+            Workspace::Overview => {
+                let mut specs = Self::overview_page_requests(now_ms);
+                if self.status_poll_count % 40 == 0 {
+                    specs.push(Self::doctor_request().background());
+                }
+                specs
+            }
             Workspace::Tunnel => vec![Self::frp_get_request().background()],
             Workspace::History => self.history_refresh_requests(),
             Workspace::Keys | Workspace::Settings => Vec::new(),
@@ -1901,11 +1940,27 @@ impl AppModel {
             RequestKind::AuditStats => Some("audit_stats"),
             RequestKind::SessionsList => Some("sessions_list"),
             RequestKind::ApprovalsList => Some("approvals_list"),
+            RequestKind::OverviewTodayStats => Some("overview_today_stats"),
+            RequestKind::OverviewYesterdayStats => Some("overview_yesterday_stats"),
+            RequestKind::OverviewRecent => Some("overview_recent"),
+            RequestKind::Doctor => Some("doctor"),
             _ => None,
         }
     }
 
     pub fn is_auto_refresh_pending(&self, kind: &RequestKind) -> bool {
+        // Overview-only metric queries stay page-scoped: events arriving on
+        // other pages may still fire them silently, but they must not enter
+        // another page's in-flight set (or block its own refresh cadence).
+        let is_overview_metric = matches!(
+            kind,
+            RequestKind::OverviewTodayStats
+                | RequestKind::OverviewYesterdayStats
+                | RequestKind::OverviewRecent
+        );
+        if is_overview_metric && self.workspace != Workspace::Overview {
+            return false;
+        }
         Self::auto_refresh_key(kind)
             .is_some_and(|key| self.auto_refresh_pending.contains_key(key))
     }
@@ -1913,8 +1968,18 @@ impl AppModel {
     /// Issue a request produced by the page auto-refresh/event paths and mark
     /// its domain in flight so duplicate event/poll requests coalesce.
     pub fn issue_auto_refresh_request(&mut self, spec: RequestSpec) -> RequestSpec {
+        let track_pending = {
+            let kind = &spec.kind;
+            let is_overview_metric = matches!(
+                kind,
+                RequestKind::OverviewTodayStats
+                    | RequestKind::OverviewYesterdayStats
+                    | RequestKind::OverviewRecent
+            );
+            !is_overview_metric || self.workspace == Workspace::Overview
+        };
         let issued = self.issue_request(spec);
-        if issued.origin == RequestOrigin::Background {
+        if issued.origin == RequestOrigin::Background && track_pending {
             if let Some(key) = Self::auto_refresh_key(&issued.kind) {
                 self.auto_refresh_pending.insert(key, issued.seq);
             }
@@ -2330,6 +2395,7 @@ impl AppModel {
             }
             RequestKind::Doctor => {
                 let report = self.overview.apply_doctor_value(value)?;
+                self.overview.doctor_checked_unix = Some(self.now_unix());
                 let summary = report.summary();
                 self.overview.last_result = Some(summary.clone());
                 Ok(Some(summary))
@@ -2524,10 +2590,14 @@ impl AppModel {
             }
             RequestKind::FrpGet => {
                 self.frp.apply_state_value(value, false)?;
+                self.overview.frp_refresh_failed = false;
+                self.overview.frp_last_success_unix = Some(self.now_unix());
                 Ok(None)
             }
             RequestKind::FrpRefresh => {
                 self.frp.apply_state_value(value, false)?;
+                self.overview.frp_refresh_failed = false;
+                self.overview.frp_last_success_unix = Some(self.now_unix());
                 self.frp.error = None;
                 self.frp.error_field = None;
                 let msg = format!("已刷新内网穿透状态：{}", self.frp.status_label());
@@ -2536,6 +2606,8 @@ impl AppModel {
             }
             RequestKind::FrpSaveDraft => {
                 self.frp.apply_state_value(value, true)?;
+                self.overview.frp_refresh_failed = false;
+                self.overview.frp_last_success_unix = Some(self.now_unix());
                 self.frp.error = None;
                 self.frp.error_field = None;
                 let msg = "已保存配置草稿（运行配置不变）".to_string();
@@ -2544,6 +2616,8 @@ impl AppModel {
             }
             RequestKind::FrpDiscardDraft => {
                 self.frp.apply_state_value(value, true)?;
+                self.overview.frp_refresh_failed = false;
+                self.overview.frp_last_success_unix = Some(self.now_unix());
                 self.frp.error = None;
                 self.frp.error_field = None;
                 let msg = "已还原配置草稿".to_string();
@@ -2552,6 +2626,8 @@ impl AppModel {
             }
             RequestKind::FrpGenerateToken => {
                 self.frp.apply_generate_token_result(value)?;
+                self.overview.frp_refresh_failed = false;
+                self.overview.frp_last_success_unix = Some(self.now_unix());
                 self.frp.error = None;
                 self.frp.error_field = None;
                 let msg = "已生成 frpc 接入令牌（仅显示一次，已写入配置草稿）".to_string();
@@ -2560,6 +2636,8 @@ impl AppModel {
             }
             RequestKind::FrpApply { .. } => {
                 self.frp.apply_state_value(value, true)?;
+                self.overview.frp_refresh_failed = false;
+                self.overview.frp_last_success_unix = Some(self.now_unix());
                 self.frp.error = None;
                 self.frp.error_field = None;
                 let msg = Self::frp_apply_feedback(value);
@@ -2568,6 +2646,8 @@ impl AppModel {
             }
             RequestKind::FrpStart => {
                 self.frp.apply_state_value(value, false)?;
+                self.overview.frp_refresh_failed = false;
+                self.overview.frp_last_success_unix = Some(self.now_unix());
                 self.frp.error = None;
                 self.frp.error_field = None;
                 let msg = "frps 已启动".to_string();
@@ -2576,6 +2656,8 @@ impl AppModel {
             }
             RequestKind::FrpStop => {
                 self.frp.apply_state_value(value, false)?;
+                self.overview.frp_refresh_failed = false;
+                self.overview.frp_last_success_unix = Some(self.now_unix());
                 self.frp.error = None;
                 self.frp.error_field = None;
                 let msg = "frps 已停止，客户端无法接入".to_string();
@@ -2584,6 +2666,8 @@ impl AppModel {
             }
             RequestKind::FrpRestart => {
                 self.frp.apply_state_value(value, false)?;
+                self.overview.frp_refresh_failed = false;
+                self.overview.frp_last_success_unix = Some(self.now_unix());
                 self.frp.error = None;
                 self.frp.error_field = None;
                 let msg = "frps 已按当前配置重启".to_string();
@@ -2592,6 +2676,8 @@ impl AppModel {
             }
             RequestKind::FrpRestoreAndStart => {
                 self.frp.apply_state_value(value, true)?;
+                self.overview.frp_refresh_failed = false;
+                self.overview.frp_last_success_unix = Some(self.now_unix());
                 self.frp.error = None;
                 self.frp.error_field = None;
                 let msg = "已恢复上次可用配置并启动 frps".to_string();
@@ -3075,6 +3161,9 @@ impl AppModel {
                 }
                 if origin == RequestOrigin::Background && !stale_state {
                     self.note_background_refresh_failure(&kind, &err);
+                }
+                if matches!(kind, RequestKind::FrpGet | RequestKind::FrpRefresh) && !stale_state {
+                    self.overview.frp_refresh_failed = true;
                 }
                 if seq > 0 {
                     for d in domains {
@@ -3714,6 +3803,153 @@ mod tests {
             }
         }
         assert_eq!(polls, 2, "polls 4 and 8 refresh overview");
+    }
+
+    #[test]
+    fn test_overview_auto_refresh_batch_cadence_and_freshness_flags() {
+        let mut model = AppModel::default();
+        model.clock_unix_override = Some(1_797_606_000);
+        model.utc_offset_override = Some(28800);
+        let status = json!({"version": "0.1.0-internal.2", "pid": 1, "url": "http://127.0.0.1:38471/mcp"});
+        let now = 1_797_606_000_000i64;
+        model.apply_status_poll(SidecarState::Running, Ok(status.clone()));
+        assert_eq!(model.overview.status_last_success_unix, Some(1_797_606_000));
+        assert!(!model.overview.mcp_stale);
+
+        // Entering/returning to Overview refreshes all visible data immediately.
+        assert_eq!(model.workspace, Workspace::Overview);
+        assert!(model.select_workspace(Workspace::Keys));
+        assert!(model.select_workspace(Workspace::Overview));
+        let enter = model.enter_workspace_requests();
+        let kinds: Vec<&str> = enter.iter().map(|s| s.kind.name()).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                "OverviewTodayStats",
+                "OverviewYesterdayStats",
+                "OverviewRecent",
+                "FrpGet",
+                "SessionsList",
+                "ApprovalsList",
+            ]
+        );
+        assert!(enter.iter().all(|s| s.origin == RequestOrigin::Background));
+
+        // Poll 4..=40: page batch every 4th poll, Doctor only on the 40th (~60s).
+        let mut batch_polls = 0;
+        let mut doctor_polls = 0;
+        for _ in 0..40 {
+            model.apply_status_poll(SidecarState::Running, Ok(status.clone()));
+            let reqs = model.overview_poll_requests(now);
+            if !reqs.is_empty() {
+                batch_polls += 1;
+                let has_doctor = reqs.iter().any(|s| s.kind == RequestKind::Doctor);
+                if has_doctor {
+                    doctor_polls += 1;
+                    assert_eq!(reqs.len(), 7);
+                    assert_eq!(model.status_poll_count, 40);
+                } else {
+                    assert_eq!(reqs.len(), 6);
+                }
+                assert!(reqs.iter().any(|s| s.kind == RequestKind::FrpGet));
+                assert!(reqs.iter().any(|s| s.kind == RequestKind::SessionsList));
+                assert!(reqs.iter().any(|s| s.kind == RequestKind::ApprovalsList));
+                assert!(reqs.iter().all(|s| s.origin == RequestOrigin::Background));
+            }
+        }
+        assert_eq!(batch_polls, 10);
+        assert_eq!(doctor_polls, 1);
+
+        // Doctor success records the browser check timestamp (~1 min cadence).
+        assert!(model.overview.doctor_checked_unix.is_none());
+        let doctor = model.issue_auto_refresh_request(AppModel::doctor_request());
+        model.apply_response(
+            &doctor,
+            Ok(json!({
+                "cli_path": "", "cli_available": false, "run_version": "",
+                "disk_version": "", "skill_version": "", "skill_compatible": false,
+                "probe_ok": false, "compatible": false, "warnings": [], "checks": []
+            })),
+        );
+        assert_eq!(model.overview.doctor_checked_unix, Some(1_797_606_000));
+        let browser = super::super::overview::browser_check_view(&model, 28800);
+        assert_eq!(browser.label, "浏览器 · 23:00 需检查");
+
+        // MCP status poll failure marks existing status stale; recovery clears it.
+        model.apply_status_poll(SidecarState::Running, Err(remote_error("sidecar_unavailable", "timeout")));
+        assert!(model.overview.mcp_stale);
+        assert_eq!(
+            super::super::overview::mcp_status_view(&model),
+            ("数据已过期", crate::model::StatusTone::Warning)
+        );
+        model.apply_status_poll(SidecarState::Running, Ok(status.clone()));
+        assert!(!model.overview.mcp_stale);
+        assert_eq!(
+            super::super::overview::mcp_status_view(&model),
+            ("运行中", crate::model::StatusTone::Success)
+        );
+
+        // FRP background refresh success updates state + freshness timestamp.
+        let frp_success = model.issue_auto_refresh_request(AppModel::frp_get_request().background());
+        model.apply_response(
+            &frp_success,
+            Ok(frp_state_json(
+                "running",
+                json!({"listen_host": "127.0.0.1", "listen_port": 7000}),
+            )),
+        );
+        assert_eq!(model.overview.frp_last_success_unix, Some(1_797_606_000));
+        assert!(!model.overview.frp_refresh_failed);
+        assert!(!super::super::overview::frp_card_view(&model, 28800).stale);
+
+        // A failed background refresh keeps the last snapshot but marks it stale.
+        let frp_fail = model.issue_auto_refresh_request(AppModel::frp_get_request().background());
+        model.apply_response(&frp_fail, Err(remote_error("sidecar_unavailable", "timeout")));
+        assert!(model.overview.frp_refresh_failed);
+        let view = super::super::overview::frp_card_view(&model, 28800);
+        assert!(view.stale);
+        assert_eq!(view.status_label, "数据已过期");
+        assert!(view.online_clients.is_some(), "stale snapshot keeps prior values");
+        assert!(view.dimmed);
+
+        // Next success clears the stale flag and restores fresh values.
+        let frp_recover = model.issue_auto_refresh_request(AppModel::frp_get_request().background());
+        model.apply_response(
+            &frp_recover,
+            Ok(frp_state_json(
+                "running",
+                json!({"listen_host": "127.0.0.1", "listen_port": 7000}),
+            )),
+        );
+        assert!(!model.overview.frp_refresh_failed);
+        assert!(!super::super::overview::frp_card_view(&model, 28800).stale);
+
+        // Off Overview, event-driven overview metric queries stay untracked so
+        // they never leak into another page's pending auto-refresh set.
+        model.select_workspace(Workspace::History);
+        let specs = model.background_specs_for_event(&event(1, "audit.updated"));
+        let overview_specs: Vec<RequestSpec> = specs
+            .into_iter()
+            .filter(|s| {
+                matches!(
+                    s.kind,
+                    RequestKind::OverviewTodayStats
+                        | RequestKind::OverviewYesterdayStats
+                        | RequestKind::OverviewRecent
+                )
+            })
+            .collect();
+        assert_eq!(overview_specs.len(), 3);
+        for spec in overview_specs {
+            assert!(!model.is_auto_refresh_pending(&spec.kind));
+            let issued = model.issue_auto_refresh_request(spec);
+            assert_eq!(issued.origin, RequestOrigin::Background);
+            assert!(!model.is_auto_refresh_pending(&issued.kind));
+        }
+        assert!(!model
+            .pending_auto_refresh_kinds()
+            .iter()
+            .any(|key| key.starts_with("overview_")));
     }
 
     #[test]

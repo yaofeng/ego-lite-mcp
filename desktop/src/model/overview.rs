@@ -378,6 +378,254 @@ pub fn recent_rows(model: &AppModel, limit: usize) -> Vec<AuditRecord> {
     rows
 }
 
+/// Primary action offered by the overview FRP service card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrpCardAction {
+    None,
+    ViewDetails,
+    OpenSettings,
+}
+
+/// Presentation values for the overview 内网穿透（frps） service card.
+///
+/// Fresh running snapshots show real counts (including a confirmed zero);
+/// disabled/stopped/starting/failed states hide the numbers by returning
+/// `None` (rendered as `—`). Stale snapshots keep the previous numbers but
+/// flag `dimmed` and replace the status pill with 数据已过期.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FrpCardView {
+    pub status_label: &'static str,
+    pub tone: StatusTone,
+    pub stale: bool,
+    pub stale_time: String,
+    pub headline: String,
+    pub detail: String,
+    pub action: FrpCardAction,
+    pub action_label: &'static str,
+    pub dimmed: bool,
+    pub online_clients: Option<u32>,
+    pub registered_proxies: Option<u32>,
+    pub current_connections: Option<i64>,
+}
+
+/// Sum of `conns` across registered proxies (concurrent connections observed
+/// in the latest snapshot; 0 may simply mean idle).
+pub fn frp_current_connections(frp: &super::frp::FrpState) -> i64 {
+    frp.proxies
+        .iter()
+        .filter(|p| p.registered || p.state == "online")
+        .map(|p| p.conns.max(0))
+        .sum()
+}
+
+/// Local `HH:MM:SS` of the last successful FRP snapshot, preferring the
+/// server snapshot timestamp and falling back to the desktop apply time.
+pub fn frp_stale_time(model: &AppModel, utc_offset_seconds: i64) -> String {
+    if let Some(ts) = parse_rfc3339_utc(&model.frp.snapshot_at) {
+        return super::frp::format_unix_hms(ts, utc_offset_seconds);
+    }
+    match model.overview.frp_last_success_unix {
+        Some(ts) => super::frp::format_unix_hms(ts, utc_offset_seconds),
+        None => "—".to_string(),
+    }
+}
+
+pub fn frp_card_view(model: &AppModel, utc_offset_seconds: i64) -> FrpCardView {
+    let frp = &model.frp;
+    let stale_time = frp_stale_time(model, utc_offset_seconds);
+    let stale = frp.loaded
+        && frp.status != "disabled"
+        && (frp.stale || model.overview.frp_refresh_failed);
+    let fresh_running = frp.loaded && !stale && frp.status == "running";
+    let show_values = fresh_running || (stale && frp.status == "running");
+    let (online_clients, registered_proxies, current_connections) = if show_values {
+        (
+            Some(frp.metrics.online_clients),
+            Some(frp.metrics.registered_proxies),
+            Some(frp_current_connections(frp)),
+        )
+    } else {
+        (None, None, None)
+    };
+
+    let (status_label, tone) = if stale {
+        ("数据已过期", StatusTone::Warning)
+    } else if !frp.loaded {
+        ("未知", StatusTone::Neutral)
+    } else {
+        (frp.status_label(), frp.status_tone())
+    };
+
+    let (headline, detail, action, action_label) = if stale {
+        (
+            format!("上次成功 {stale_time} · 正在重试"),
+            "以下为上次记录，当前状态未知".to_string(),
+            FrpCardAction::ViewDetails,
+            "查看内网穿透详情 →",
+        )
+    } else if !frp.loaded {
+        (
+            "正在读取内网穿透状态…".to_string(),
+            "状态与连接数暂不可用".to_string(),
+            FrpCardAction::None,
+            "",
+        )
+    } else {
+        match frp.status.as_str() {
+            "disabled" | "" => (
+                "启用后可查看 frpc 客户端和代理连接。".to_string(),
+                String::new(),
+                FrpCardAction::OpenSettings,
+                "前往内网穿透设置 →",
+            ),
+            "starting" => (
+                "frps 启动中…".to_string(),
+                "稍候自动刷新状态".to_string(),
+                FrpCardAction::ViewDetails,
+                "查看内网穿透详情 →",
+            ),
+            "stopped" => (
+                "frps 已停止，客户端无法接入".to_string(),
+                if !frp.state_last_error.trim().is_empty() {
+                    format!("最近错误：{}", frp.state_last_error.trim())
+                } else {
+                    "可在内网穿透页启动服务".to_string()
+                },
+                FrpCardAction::ViewDetails,
+                "查看内网穿透详情 →",
+            ),
+            "failed" => (
+                "frps 启动失败".to_string(),
+                if !frp.state_last_error.trim().is_empty() {
+                    format!("原因：{}", frp.state_last_error.trim())
+                } else {
+                    "可在内网穿透页恢复上次可用配置并启动".to_string()
+                },
+                FrpCardAction::ViewDetails,
+                "查看内网穿透详情 →",
+            ),
+            "running" => {
+                let online = frp.metrics.online_clients;
+                let registered = frp.metrics.registered_proxies;
+                let conns = frp_current_connections(frp);
+                let headline = if online == 0 {
+                    "暂无客户端接入".to_string()
+                } else if registered == 0 {
+                    "客户端已连接，暂无已注册代理".to_string()
+                } else if conns > 0 {
+                    format!("代理已注册，当前 {conns} 条连接")
+                } else {
+                    "代理已注册，当前空闲".to_string()
+                };
+                (
+                    headline,
+                    "尚未检测 MCP 入口是否可达".to_string(),
+                    FrpCardAction::ViewDetails,
+                    "查看内网穿透详情 →",
+                )
+            }
+            _ => (
+                "状态未知".to_string(),
+                "尚未检测 MCP 入口是否可达".to_string(),
+                FrpCardAction::ViewDetails,
+                "查看内网穿透详情 →",
+            ),
+        }
+    };
+
+    FrpCardView {
+        status_label,
+        tone,
+        stale,
+        stale_time,
+        headline,
+        detail,
+        action,
+        action_label,
+        dimmed: stale,
+        online_clients,
+        registered_proxies,
+        current_connections,
+    }
+}
+
+/// Presentation values for the overview browser diagnostic line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrowserCheckView {
+    pub label: String,
+    pub tone: StatusTone,
+    pub compatible: bool,
+}
+
+pub fn browser_check_view(model: &AppModel, utc_offset_seconds: i64) -> BrowserCheckView {
+    let Some(doctor) = model.overview.doctor.as_ref() else {
+        return BrowserCheckView {
+            label: "浏览器 · 未检测".to_string(),
+            tone: StatusTone::Neutral,
+            compatible: false,
+        };
+    };
+    let state_text = if doctor.compatible {
+        "检测通过"
+    } else {
+        "需检查"
+    };
+    let tone = if doctor.compatible {
+        StatusTone::Success
+    } else {
+        StatusTone::Warning
+    };
+    let label = match model.overview.doctor_checked_unix {
+        Some(ts) => {
+            let local = ts.saturating_add(utc_offset_seconds);
+            let rem = local.rem_euclid(86_400);
+            format!(
+                "浏览器 · {:02}:{:02} {}",
+                rem / 3600,
+                (rem % 3600) / 60,
+                state_text
+            )
+        }
+        None => format!("浏览器 · {state_text}"),
+    };
+    BrowserCheckView {
+        label,
+        tone,
+        compatible: doctor.compatible,
+    }
+}
+
+/// Status pill text/tone for the Ego-Lite MCP service card.
+pub fn mcp_status_view(model: &AppModel) -> (&'static str, StatusTone) {
+    let stopped = !model.sidecar_running && model.sidecar_line.contains("已停止");
+    let paused = model
+        .overview
+        .status
+        .as_ref()
+        .map(|s| s.paused)
+        .unwrap_or(false);
+    if stopped {
+        return ("已停止", StatusTone::Danger);
+    }
+    if model.overview.mcp_stale && model.overview.status.is_some() {
+        return ("数据已过期", StatusTone::Warning);
+    }
+    if paused {
+        return ("已暂停", StatusTone::Warning);
+    }
+    if !model.sidecar_running || model.overview.status.is_none() {
+        return ("启动中", StatusTone::Warning);
+    }
+    ("运行中", StatusTone::Success)
+}
+
+pub fn mcp_stale_time(model: &AppModel, utc_offset_seconds: i64) -> String {
+    match model.overview.status_last_success_unix {
+        Some(ts) => super::frp::format_unix_hms(ts, utc_offset_seconds),
+        None => "—".to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -582,5 +830,179 @@ mod tests {
         assert_eq!(session_display_title(&s, Some("Claude Code")), "Claude Code 的浏览器会话");
         let s2 = SessionRecord { title: "  ".into(), space_name: "space-x".into(), ..Default::default() };
         assert_eq!(session_display_title(&s2, Some("K")), "space-x");
+    }
+
+    fn frp_state(status: &str, stale: bool, online: u32, registered: u32, conns: &[i64]) -> serde_json::Value {
+        let proxies: Vec<serde_json::Value> = conns
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                json!({
+                    "name": format!("p{i}"), "type": "tcp", "entry": format!("frp.example.com:{}", 6000 + i),
+                    "registered": true, "state": if status == "running" { "online" } else { "" },
+                    "client_id": "c1", "client_key": "c1", "client_online": true, "client_known": true,
+                    "conns": c
+                })
+            })
+            .collect();
+        json!({
+            "state": {
+                "status": status,
+                "running": status == "running",
+                "dirty": false,
+                "applied": null,
+                "draft": {
+                    "listen_host": "127.0.0.1", "listen_port": 7000, "proxy_bind_host": "127.0.0.1",
+                    "tls_force": true, "allowed_ports": "6000-6100", "http_port": 0, "https_port": 0,
+                    "external_addresses": []
+                },
+                "token_configured": true, "token_masked": "••••",
+                "snapshot_at": "2026-12-18T14:32:03Z",
+                "stale": stale,
+                "proxies": proxies,
+                "clients": [],
+                "metrics": {"online_clients": online, "registered_proxies": registered, "offline_proxies": 0},
+                "events": []
+            }
+        })
+    }
+
+    #[test]
+    fn test_frp_card_view_states_and_metrics() {
+        let mut model = AppModel::default();
+        let offset = 8 * 3600;
+        // Not loaded yet: unknown, no fake zero.
+        let v = frp_card_view(&model, offset);
+        assert_eq!(v.status_label, "未知");
+        assert_eq!(v.tone, StatusTone::Neutral);
+        assert_eq!(v.online_clients, None);
+        assert_eq!(v.registered_proxies, None);
+        assert_eq!(v.current_connections, None);
+        assert_eq!(v.action, FrpCardAction::None);
+
+        // Running with clients + registered proxies but 0 connections: idle.
+        model.frp.apply_state_value(&frp_state("running", false, 1, 2, &[0, 0]), false).unwrap();
+        let v = frp_card_view(&model, offset);
+        assert_eq!(v.status_label, "运行中");
+        assert_eq!(v.tone, StatusTone::Success);
+        assert!(!v.stale);
+        assert_eq!(v.headline, "代理已注册，当前空闲");
+        assert_eq!(v.detail, "尚未检测 MCP 入口是否可达");
+        assert_eq!(v.online_clients, Some(1));
+        assert_eq!(v.registered_proxies, Some(2));
+        assert_eq!(v.current_connections, Some(0));
+        assert_eq!(v.action, FrpCardAction::ViewDetails);
+        assert_eq!(v.action_label, "查看内网穿透详情 →");
+
+        // Concurrent connections are summed across registered proxies.
+        model.frp.apply_state_value(&frp_state("running", false, 1, 2, &[3, 2]), false).unwrap();
+        let v = frp_card_view(&model, offset);
+        assert_eq!(v.current_connections, Some(5));
+        assert_eq!(v.headline, "代理已注册，当前 5 条连接");
+
+        // No online clients.
+        model.frp.apply_state_value(&frp_state("running", false, 0, 0, &[]), false).unwrap();
+        let v = frp_card_view(&model, offset);
+        assert_eq!(v.headline, "暂无客户端接入");
+        assert_eq!(v.online_clients, Some(0));
+        assert_eq!(v.registered_proxies, Some(0));
+
+        // Disabled: hide numbers, offer settings entry.
+        model.frp.apply_state_value(&frp_state("disabled", false, 1, 2, &[4, 5]), false).unwrap();
+        let v = frp_card_view(&model, offset);
+        assert_eq!(v.status_label, "未启用");
+        assert_eq!(v.tone, StatusTone::Neutral);
+        assert_eq!(v.headline, "启用后可查看 frpc 客户端和代理连接。");
+        assert_eq!(v.online_clients, None);
+        assert_eq!(v.registered_proxies, None);
+        assert_eq!(v.current_connections, None);
+        assert_eq!(v.action, FrpCardAction::OpenSettings);
+
+        // Stopped / failed withdraw stale numbers and explain why.
+        model.frp.apply_state_value(&frp_state("stopped", false, 1, 2, &[4, 5]), false).unwrap();
+        let v = frp_card_view(&model, offset);
+        assert_eq!(v.status_label, "已停止");
+        assert_eq!(v.tone, StatusTone::Warning);
+        assert_eq!(v.online_clients, None);
+        assert_eq!(v.detail, "可在内网穿透页启动服务");
+        model.frp.state_last_error = "端口被占用".into();
+        let v = frp_card_view(&model, offset);
+        assert_eq!(v.detail, "最近错误：端口被占用");
+        model.frp.apply_state_value(&frp_state("failed", false, 1, 2, &[4, 5]), false).unwrap();
+        model.frp.state_last_error = "端口被占用".into();
+        let v = frp_card_view(&model, offset);
+        assert_eq!(v.status_label, "启动失败");
+        assert_eq!(v.tone, StatusTone::Danger);
+        assert_eq!(v.online_clients, None);
+        assert_eq!(v.detail, "原因：端口被占用");
+
+        // Server snapshot stale keeps previous values, dimmed + amber stale pill.
+        model.frp.apply_state_value(&frp_state("running", true, 1, 2, &[3, 2]), false).unwrap();
+        let v = frp_card_view(&model, offset);
+        assert!(v.stale);
+        assert_eq!(v.status_label, "数据已过期");
+        assert_eq!(v.tone, StatusTone::Warning);
+        assert_eq!(v.stale_time, "22:32:03");
+        assert_eq!(v.headline, "上次成功 22:32:03 · 正在重试");
+        assert_eq!(v.detail, "以下为上次记录，当前状态未知");
+        assert!(v.dimmed);
+        assert_eq!(v.online_clients, Some(1));
+        assert_eq!(v.registered_proxies, Some(2));
+        assert_eq!(v.current_connections, Some(5));
+
+        // Request failure also marks the card stale; recovery clears it.
+        model.frp.apply_state_value(&frp_state("running", false, 1, 2, &[3, 2]), false).unwrap();
+        model.overview.frp_refresh_failed = true;
+        model.overview.frp_last_success_unix = Some(parse_rfc3339_utc("2026-12-18T15:00:00Z").unwrap());
+        model.frp.snapshot_at.clear();
+        let v = frp_card_view(&model, offset);
+        assert!(v.stale);
+        assert_eq!(v.stale_time, "23:00:00");
+        model.overview.frp_refresh_failed = false;
+        let v = frp_card_view(&model, offset);
+        assert!(!v.stale);
+        assert_eq!(v.status_label, "运行中");
+    }
+
+    #[test]
+    fn test_browser_check_and_mcp_status_views() {
+        let mut model = AppModel::default();
+        let offset = 8 * 3600;
+        let v = browser_check_view(&model, offset);
+        assert_eq!(v.label, "浏览器 · 未检测");
+        assert_eq!(v.tone, StatusTone::Neutral);
+
+        model.apply_result(
+            RequestKind::Doctor,
+            Ok(json!({"compatible": true, "cli_available": true, "run_version": "0.6.5", "skill_version": "2.3.1"})),
+        );
+        model.overview.doctor_checked_unix = Some(parse_rfc3339_utc("2026-12-18T14:32:00Z").unwrap());
+        let v = browser_check_view(&model, offset);
+        assert_eq!(v.label, "浏览器 · 22:32 检测通过");
+        assert_eq!(v.tone, StatusTone::Success);
+        assert!(v.compatible);
+
+        model.overview.doctor_checked_unix = None;
+        model.overview.doctor = Some(crate::model::DoctorReport { compatible: false, ..Default::default() });
+        let v = browser_check_view(&model, offset);
+        assert_eq!(v.label, "浏览器 · 需检查");
+        assert_eq!(v.tone, StatusTone::Warning);
+
+        assert_eq!(mcp_status_view(&model), ("启动中", StatusTone::Warning));
+        model.sidecar_running = true;
+        model.apply_result(
+            RequestKind::Status,
+            Ok(json!({"version": "0.1.0", "pid": 1, "url": "http://127.0.0.1:38471/mcp"})),
+        );
+        assert_eq!(mcp_status_view(&model), ("运行中", StatusTone::Success));
+        model.overview.status.as_mut().unwrap().paused = true;
+        assert_eq!(mcp_status_view(&model), ("已暂停", StatusTone::Warning));
+        model.overview.status.as_mut().unwrap().paused = false;
+        model.overview.mcp_stale = true;
+        assert_eq!(mcp_status_view(&model), ("数据已过期", StatusTone::Warning));
+        model.overview.mcp_stale = false;
+        model.sidecar_running = false;
+        model.sidecar_line = "sidecar: 已停止（exit）".into();
+        assert_eq!(mcp_status_view(&model), ("已停止", StatusTone::Danger));
     }
 }

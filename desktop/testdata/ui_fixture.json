@@ -601,5 +601,123 @@
     "detail_tab": "timeline",
     "dialog_approval_id": "appr_q4_resume",
     "focused_field": "settings-port"
+  },
+  "frp":   {
+    "status": "running",
+    "running": true,
+    "dirty": false,
+    "applied": {
+      "listen_host": "127.0.0.1",
+      "listen_port": 7000,
+      "proxy_bind_host": "127.0.0.1",
+      "token_configured": true,
+      "tls_force": true,
+      "allowed_ports": "6000-6100",
+      "http_port": 0,
+      "https_port": 0,
+      "external_addresses": [
+        {
+          "id": "addr_1",
+          "label": "公网入口",
+          "host": "frp.example.com",
+          "port": 7000,
+          "enabled": true
+        }
+      ]
+    },
+    "draft": {
+      "listen_host": "127.0.0.1",
+      "listen_port": 7000,
+      "proxy_bind_host": "127.0.0.1",
+      "token_configured": true,
+      "tls_force": true,
+      "allowed_ports": "6000-6100",
+      "http_port": 0,
+      "https_port": 0,
+      "external_addresses": [
+        {
+          "id": "addr_1",
+          "label": "公网入口",
+          "host": "frp.example.com",
+          "port": 7000,
+          "enabled": true
+        }
+      ]
+    },
+    "token_configured": true,
+    "token_masked": "egofrp_••••••••",
+    "version": "0.72.1",
+    "started_at": "2026-12-18T14:20:00Z",
+    "last_error": "",
+    "snapshot_at": "2026-12-18T14:32:03Z",
+    "stale": false,
+    "snapshot_error": "",
+    "proxies": [
+      {
+        "name": "mcp-web",
+        "type": "tcp",
+        "entry": "frp.example.com:6000",
+        "entry_available": true,
+        "private": false,
+        "remote_port": 6000,
+        "domains": [],
+        "client_id": "office-pc",
+        "client_key": "client_office",
+        "client_online": true,
+        "client_known": true,
+        "state": "online",
+        "registered": true,
+        "last_start_at": 1797600000,
+        "last_close_at": 0,
+        "conns": 0,
+        "today_traffic_in": 1200,
+        "today_traffic_out": 8400
+      },
+      {
+        "name": "mcp-web-api",
+        "type": "tcp",
+        "entry": "frp.example.com:6001",
+        "entry_available": true,
+        "private": false,
+        "remote_port": 6001,
+        "domains": [],
+        "client_id": "office-pc",
+        "client_key": "client_office",
+        "client_online": true,
+        "client_known": true,
+        "state": "online",
+        "registered": true,
+        "last_start_at": 1797600000,
+        "last_close_at": 0,
+        "conns": 0,
+        "today_traffic_in": 320,
+        "today_traffic_out": 2100
+      }
+    ],
+    "clients": [
+      {
+        "key": "client_office",
+        "name": "office-pc",
+        "user": "office",
+        "client_id": "office-pc",
+        "run_id": "run_1",
+        "hostname": "office-pc.local",
+        "version": "0.72.1",
+        "client_ip": "203.0.113.10",
+        "wire_protocol": "quic",
+        "online": true,
+        "first_connected_at": 1797600000,
+        "last_connected_at": 1797600000,
+        "disconnected_at": 0,
+        "registered": 2,
+        "total": 2
+      }
+    ],
+    "metrics": {
+      "online_clients": 1,
+      "registered_proxies": 2,
+      "offline_proxies": 0
+    },
+    "events": []
   }
 }
