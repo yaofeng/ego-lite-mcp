@@ -926,14 +926,17 @@ impl AppView {
         event: &gpui::MouseDownEvent,
         cx: &mut Context<Self>,
     ) {
-        if let Some(field) = self
+        // Copy the field out and drop the model borrow before the block:
+        // an `if let` scrutinee borrow would otherwise stay alive while the
+        // outside-click branch calls `borrow_mut()` below (panic).
+        let profile_dropdown_field = self
             .model
             .borrow()
             .keys
             .profile_dropdown
             .as_ref()
-            .map(|dd| dd.field)
-        {
+            .map(|dd| dd.field);
+        if let Some(field) = profile_dropdown_field {
             let in_field = self
                 .profile_field_bounds
                 .borrow()
@@ -3925,4 +3928,87 @@ fn begin_quit(cx: &mut App) {
         });
     })
     .detach();
+}
+
+#[cfg(test)]
+mod root_click_tests {
+    use super::*;
+    use gpui::{Modifiers, MouseButton, MouseDownEvent, TestAppContext};
+
+    fn dummy_slot() -> Arc<SidecarSlot> {
+        #[cfg(unix)]
+        let config = SidecarConfig::new("/usr/bin/true");
+        #[cfg(target_os = "windows")]
+        let config = SidecarConfig::new("cmd.exe").arg("/C").arg("exit");
+        let sidecar = Arc::new(Sidecar::spawn(config.clone()).expect("spawn dummy sidecar"));
+        Arc::new(SidecarSlot::new(config, sidecar))
+    }
+
+    fn mouse_down_at(x: f32, y: f32) -> MouseDownEvent {
+        MouseDownEvent {
+            button: MouseButton::Left,
+            position: point(px(x), px(y)),
+            modifiers: Modifiers::default(),
+            click_count: 1,
+            first_mouse: false,
+        }
+    }
+
+    #[gpui::test]
+    fn clicking_outside_open_profile_dropdown_closes_it_without_panicking(
+        cx: &mut TestAppContext,
+    ) {
+        let model: SharedAppModel = Rc::new(RefCell::new(AppModel::default()));
+        let slot = dummy_slot();
+        let handle = cx.add_window(|_window, cx| AppView::new(cx, model.clone(), slot.clone()));
+        let event = mouse_down_at(640.0, 600.0);
+        handle
+            .update(cx, |view, _window, cx| {
+                view.model
+                    .borrow_mut()
+                    .keys
+                    .open_profile_dropdown(ProfileField::Create);
+                assert!(
+                    view.model.borrow().keys.profile_dropdown.is_some(),
+                    "precondition: profile dropdown is open"
+                );
+
+                view.on_root_mouse_down(&event, cx);
+
+                assert!(
+                    view.model.borrow().keys.profile_dropdown.is_none(),
+                    "outside click must close the profile dropdown"
+                );
+            })
+            .expect("view update");
+    }
+
+    #[gpui::test]
+    fn clicking_outside_open_listen_host_dropdown_closes_it_without_panicking(
+        cx: &mut TestAppContext,
+    ) {
+        let model: SharedAppModel = Rc::new(RefCell::new(AppModel::default()));
+        let slot = dummy_slot();
+        let handle = cx.add_window(|_window, cx| AppView::new(cx, model.clone(), slot.clone()));
+        let event = mouse_down_at(640.0, 600.0);
+        handle
+            .update(cx, |view, _window, cx| {
+                view.model
+                    .borrow_mut()
+                    .settings
+                    .toggle_listen_host_dropdown();
+                assert!(
+                    view.model.borrow().settings.listen_host_dropdown_open,
+                    "precondition: listen-host dropdown is open"
+                );
+
+                view.on_root_mouse_down(&event, cx);
+
+                assert!(
+                    !view.model.borrow().settings.listen_host_dropdown_open,
+                    "outside click must close the listen-host dropdown"
+                );
+            })
+            .expect("view update");
+    }
 }
