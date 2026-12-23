@@ -87,3 +87,35 @@ scripts/test-package-scripts.sh
 - 本工作流不创建/移动 tag；tag 由维护者推送后触发。重复执行会更新已有 Release 资产（`--clobber`）。
 - Windows 原生桌面链接/打包仅能在 GitHub Windows runner 或真实 Windows 机器验证；Linux 宿主只能完成交叉类型检查与 Go 包冒烟。
 - 真实 macOS 系统外观通知、原生标题栏、硬件滚轮等既有未覆盖项与发布构建无关，仍按既有验收清单待测。
+
+## 7. 手动触发测试 workflow（`.github/workflows/test.yml`）
+
+`.github/workflows/test.yml`（workflow 名称 `Manual Tests`）仅由 `workflow_dispatch` 手动触发，不在 push / PR 时自动运行，也不会创建 tag 或 GitHub Release。它把原本只在发版打 tag 时才执行的测试（尤其是 Windows 专属测试）变成可随时手动运行的任务。
+
+### 触发方式
+
+- GitHub Web：Actions → `Manual Tests` → `Run workflow`。`Use workflow from` 选择包含本 workflow 的分支（合并后保持 `main`）；`ref` 输入要测试的分支、tag 或 commit SHA，默认 `main`。
+- GitHub CLI：
+
+  ```bash
+  gh workflow run test.yml --ref main -f ref=main
+  gh workflow run test.yml --ref main -f ref=v0.1.0
+  gh workflow run test.yml --ref main -f ref=feature/my-branch
+  ```
+
+- 若 `ref` 匹配 `v<major>.<minor>.<patch>` 的 tag，Ubuntu 任务用 `scripts/release-version.sh` 从 tag 派生版本号；其他分支或 commit 回退到 `desktop/Cargo.toml` 的包版本（当前 `0.1.0-internal.2`）。两种情况下都执行与发版一致的 `EGOMCP_VERSION` / `EGOMCP_EXPECT_*` 版本注入校验。
+
+### 任务内容
+
+| 任务 | runner | 内容 |
+| --- | --- | --- |
+| `test-ubuntu` | `ubuntu-24.04` | 命令与 `release.yml` 的 `test` 任务一致：`python3 scripts/test-release-workflow.py`（PyYAML 可用时）、`release-version.sh` 与 shell 脚本语法校验、`CGO_ENABLED=0 go test ./...`、构建 `bin/egomcp` 与 `bin/fakeego` 并核对 `egomcp --version`、以 `EGOMCP_VERSION` / `EGOMCP_EXPECT_*` 注入运行 `cargo test --manifest-path desktop/Cargo.toml --locked` 及桌面端 `--version` |
+| `test-windows` | `windows-2025` | 覆盖 Windows 专属测试（如 `//go:build windows` 的 Go 测试与 `#[cfg(target_os = "windows")]` 的桌面端测试）：`CGO_ENABLED=0 go test ./...`、`go test ./testdata/fakeego`，构建 `bin/egomcp` 与 `bin/fakeego`，再执行 `cargo test --manifest-path desktop/Cargo.toml --locked` |
+
+两个任务的工具链与 `release.yml` 保持一致：`actions/setup-go@v5`（`go-version-file: go.mod`、`cache: true`）与 `dtolnay/rust-toolchain@stable`。
+
+### 查看结果与失败日志
+
+- Actions → `Manual Tests` 中打开对应运行，可分别查看 `test-ubuntu` / `test-windows` 的状态与完整步骤日志。
+- 任一任务失败时，该任务会把全部步骤输出汇总到 `logs/ubuntu.log` 或 `logs/windows.log`，并以 artifact `test-logs-ubuntu` / `test-logs-windows` 上传（保留 14 天）。在运行页面底部 `Artifacts` 区域下载即可定位失败原因，无需重新运行。
+- 本地校验两个 workflow 的结构（需要 PyYAML）：`python3 scripts/test-release-workflow.py`，同时校验 `release.yml` 与 `test.yml`。
