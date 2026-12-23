@@ -22,6 +22,12 @@ use std::time::{Duration, Instant};
 /// How long a single request waits for its response by default.
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// How long `profiles.create` waits for its response. The Go side runs the
+/// runtime `createProfile` call with a 15s deadline, so the desktop must wait
+/// longer than that (plus IPC/startup headroom) instead of timing out at the
+/// 5s default and losing the late response.
+pub const PROFILE_CREATE_REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+
 #[derive(Debug, Clone)]
 pub struct SidecarConfig {
     pub program: PathBuf,

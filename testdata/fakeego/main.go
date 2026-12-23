@@ -9,7 +9,7 @@
 //
 // Behaviour is selected with environment variables:
 //
-//	FAKEEGO_SCENARIO   ok | exit1 | pause | result_error | hang | delayed_write | node_reuse | ownership_user (default ok)
+//	FAKEEGO_SCENARIO   ok | exit1 | pause | result_error | hang | delayed_write | lingering_child | node_reuse | ownership_user (default ok)
 //	FAKEEGO_EXIT_CODE  override the process exit code
 //	FAKEEGO_LOG        append one JSON line per invocation to this file
 //	FAKEEGO_HANG_MS    hang duration (default 60000)
@@ -407,6 +407,10 @@ func main() {
 		runDelayedWriter()
 		return
 	}
+	if os.Getenv(internalLingerEnv) == "1" {
+		runLingeringChild()
+		return
+	}
 	scriptBytes, err := io.ReadAll(os.Stdin)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error: fakeego read stdin: %v\n", err)
@@ -478,6 +482,8 @@ func main() {
 		})
 	case "delayed_write":
 		exitCode = scenarioDelayedWrite(sc)
+	case "lingering_child":
+		exitCode = scenarioLingeringChild(sc)
 	case "node_reuse":
 		exitCode = scenarioNodeReuse(sc)
 	case "pause":

@@ -39,7 +39,8 @@ fn run_spec(
     let spec = model.issue_request(spec);
     let method = spec.method;
     let params = spec.params.clone();
-    let result = sidecar.request(method, params);
+    let timeout = spec.request_timeout();
+    let result = sidecar.request_timeout(method, params, timeout);
     match result {
         Ok(value) => {
             model.apply_response(&spec, Ok(value.clone()));

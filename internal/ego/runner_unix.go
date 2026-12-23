@@ -50,7 +50,8 @@ func (p *procHandle) KillExternal() {
 
 func (p *procHandle) wasExternallyKilled() bool { return p.external.Load() }
 
-// Close kills any process still left in the group after the leader exited.
-func (p *procHandle) Close() {
-	_ = syscall.Kill(-p.pgid, syscall.SIGKILL)
-}
+// Close releases the process-group handle without signalling survivors.
+// Normal completion must not kill descendants that outlive the CLI (for
+// example a newly launched profile); timeout, cancellation and KillAll
+// terminate the tree through Kill/KillExternal.
+func (p *procHandle) Close() {}

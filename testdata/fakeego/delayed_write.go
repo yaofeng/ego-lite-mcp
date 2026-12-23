@@ -67,10 +67,13 @@ func runDelayedWriter() {
 	}
 }
 
-// startDelayedWriter spawns the writer in its own session / process group so
-// it survives both the CLI exiting and any process-group cleanup aimed at the
-// CLI process tree. This models a download finished by the browser runtime
-// after the CLI command has already returned.
+// startDelayedWriter spawns the writer detached from the CLI's console and
+// process group. On Unix Setsid takes it outside the runner's process group;
+// on Windows DETACHED_PROCESS|CREATE_NEW_PROCESS_GROUP does not escape the
+// CLI's Job, so it relies on normal completion not terminating the job (an
+// explicit timeout/cancel/KillAll would terminate the whole job tree). This
+// models a download finished by the browser runtime after the CLI command has
+// already returned.
 func startDelayedWriter() (int, error) {
 	cmd := exec.Command(os.Args[0])
 	cmd.Env = append(os.Environ(), internalWriterEnv+"=1")
