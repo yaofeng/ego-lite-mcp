@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -217,7 +218,10 @@ func TestAdvancedFiles(t *testing.T) {
 		if err != nil {
 			t.Errorf("staged file missing at runtime call: %v", err)
 		} else {
-			if info.Mode().Perm() != 0o600 {
+			// Windows does not expose POSIX mode bits (Chmod only toggles
+			// read-only), so this assertion is POSIX-only; staging still
+			// requests 0600 and the content check below runs everywhere.
+			if runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
 				t.Errorf("staged mode = %o, want 600", info.Mode().Perm())
 			}
 			data, _ := os.ReadFile(sp)

@@ -207,7 +207,8 @@ func TestIPCSettingsLiveFileAndScreenshotPolicy(t *testing.T) {
 		t.Errorf("persistent policy did not persist screenshot row (%d -> %d)", countBefore, countAfter)
 	}
 	rec, err := a.Store().GetScreenshot(shotID)
-	if err != nil || !strings.HasPrefix(rec.FilePath, a.DataDir()+"/screenshots/") {
+	screenshotDir := filepath.Join(a.DataDir(), "screenshots") + string(filepath.Separator)
+	if err != nil || !strings.HasPrefix(rec.FilePath, screenshotDir) {
 		t.Errorf("persistent screenshot record = %+v err=%v", rec, err)
 	}
 	// Switch to session_cache: next screenshot is memory-only (no new DB row).
@@ -573,7 +574,7 @@ func TestSettingsAndKeyConfigFailureRollback(t *testing.T) {
 	evBefore := eventsLen()
 	_, ierr := callIPC(t, a, "settings.update", map[string]any{
 		"listen_port": busyPort, "allowed_origins": []string{"https://x.test"},
-		"retention_days": 90, "upload_roots": []string{"/tmp/other"}, "screenshot_storage": "none",
+		"retention_days": 90, "upload_roots": []string{filepath.Join(t.TempDir(), "other")}, "screenshot_storage": "none",
 		"max_upload_bytes": 123,
 	})
 	if ierr == nil || ierr.Code != "listen_failed" {

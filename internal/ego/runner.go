@@ -166,7 +166,15 @@ func (r *ExecRunner) Run(ctx context.Context, script string, opts RunOptions) (R
 	}
 	var exitErr *exec.ExitError
 	if errors.As(waitErr, &exitErr) {
-		res.ExitCode = exitErr.ExitCode()
+		// A run terminated by us (cancel, timeout, KillAll/shutdown) has no
+		// meaningful child exit code: Unix reports -1 for SIGKILL while
+		// Windows reports the code passed to TerminateJobObject. Normalize
+		// those to -1 so callers observe the same value on every platform.
+		if res.Canceled || res.TimedOut {
+			res.ExitCode = -1
+		} else {
+			res.ExitCode = exitErr.ExitCode()
+		}
 		return res, nil
 	}
 	return res, waitErr

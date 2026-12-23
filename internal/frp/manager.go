@@ -19,7 +19,6 @@ import (
 	"github.com/fatedier/frp/pkg/config/types"
 	v1 "github.com/fatedier/frp/pkg/config/v1"
 	"github.com/fatedier/frp/pkg/metrics/mem"
-	frplog "github.com/fatedier/frp/pkg/util/log"
 	frpserver "github.com/fatedier/frp/server"
 
 	"github.com/yaofeng/ego-lite-mcp/internal/store"
@@ -154,6 +153,7 @@ type Manager struct {
 	status      string
 	lastError   string
 	svc         *frpserver.Service
+	logSink     *frpLogSink
 	cancel      context.CancelFunc
 	admin       *adminClient
 	adminPort   int
@@ -573,6 +573,9 @@ func (m *Manager) Close() {
 	if m.svc != nil {
 		m.stopLocked(false)
 	}
+	// Always detach/close the log file so the data directory can be removed
+	// on Windows even if the manager never reached running state.
+	m.closeFRPLogLocked()
 }
 
 // startWithLocked starts frps with cfg; caller must validate and hold m.mu.
@@ -589,8 +592,9 @@ func (m *Manager) startWithLocked(cfg Config) *Error {
 	}
 	logPath := filepath.Join(logDir, "frps.log")
 	// frp's default logger writes to stdout, which is the IPC channel. Route
-	// its logs to a file before building the service.
-	frplog.InitLogger(logPath, "info", 7, true)
+	// its logs to a file before building the service, keeping ownership of
+	// the file so it can be closed when frps stops.
+	m.openFRPLogLocked(logPath)
 
 	adminPort, err := freeLocalPort()
 	if err != nil {
@@ -665,6 +669,7 @@ func (m *Manager) failStartLockedWithField(field, message string) *Error {
 		}
 		_ = m.svc.Close()
 	}
+	m.closeFRPLogLocked()
 	m.svc = nil
 	m.cancel = nil
 	m.admin = nil
@@ -683,6 +688,7 @@ func (m *Manager) stopLocked(emit bool) {
 		m.cancel()
 	}
 	_ = m.svc.Close()
+	m.closeFRPLogLocked()
 	m.svc = nil
 	m.cancel = nil
 	m.admin = nil

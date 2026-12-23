@@ -176,6 +176,10 @@ jobs:
             git rev-parse HEAD
           } 2>&1 | tee -a "$log"
       - name: Go tests
+        id: go_tests
+        # Keep running the remaining independent checks so one run exposes
+        # every Windows failure; the final summary step fails the job.
+        continue-on-error: true
         shell: bash
         run: |
           set -euo pipefail
@@ -183,10 +187,21 @@ jobs:
           {
             echo "=== CGO_ENABLED=0 go test ./... ==="
             CGO_ENABLED=0 go test ./...
+          } 2>&1 | tee -a "$log"
+      - name: fakeego tests
+        id: fakeego_tests
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          log="logs/windows.log"
+          {
             echo "=== go test ./testdata/fakeego ==="
             CGO_ENABLED=0 go test ./testdata/fakeego
           } 2>&1 | tee -a "$log"
       - name: Build test sidecar binaries
+        id: build_sidecars
+        continue-on-error: true
         shell: bash
         run: |
           set -euo pipefail
@@ -194,11 +209,13 @@ jobs:
           {
             echo "=== build sidecar binaries ==="
             mkdir -p bin
-            CGO_ENABLED=0 go build -trimpath -o bin/egomcp ./cmd/egomcp
-            CGO_ENABLED=0 go build -trimpath -o bin/fakeego ./testdata/fakeego
+            CGO_ENABLED=0 go build -trimpath -o bin/egomcp.exe ./cmd/egomcp
+            CGO_ENABLED=0 go build -trimpath -o bin/fakeego.exe ./testdata/fakeego
             ls -l bin
           } 2>&1 | tee -a "$log"
       - name: Rust tests
+        id: rust_tests
+        continue-on-error: true
         shell: bash
         run: |
           set -euo pipefail
@@ -206,6 +223,47 @@ jobs:
           {
             echo "=== cargo test ==="
             cargo test --manifest-path desktop/Cargo.toml --locked
+          } 2>&1 | tee -a "$log"
+      - name: Check test results
+        id: result_summary
+        # continue-on-error turns each step's conclusion into success; this
+        # gate inspects the original outcomes and fails the job if any step
+        # did not really pass, while still uploading the logs below.
+        if: always()
+        shell: bash
+        env:
+          GO_TESTS_OUTCOME: ${{ steps.go_tests.outcome }}
+          FAKEEGO_TESTS_OUTCOME: ${{ steps.fakeego_tests.outcome }}
+          BUILD_SIDECARS_OUTCOME: ${{ steps.build_sidecars.outcome }}
+          RUST_TESTS_OUTCOME: ${{ steps.rust_tests.outcome }}
+        run: |
+          set -euo pipefail
+          mkdir -p logs
+          log="logs/windows.log"
+          {
+            echo "=== test result summary ==="
+            echo "go-tests=$GO_TESTS_OUTCOME"
+            echo "fakeego-tests=$FAKEEGO_TESTS_OUTCOME"
+            echo "build-sidecars=$BUILD_SIDECARS_OUTCOME"
+            echo "rust-tests=$RUST_TESTS_OUTCOME"
+            failed=0
+            for item in \
+              "go-tests:$GO_TESTS_OUTCOME" \
+              "fakeego-tests:$FAKEEGO_TESTS_OUTCOME" \
+              "build-sidecars:$BUILD_SIDECARS_OUTCOME" \
+              "rust-tests:$RUST_TESTS_OUTCOME"; do
+              name="${item%%:*}"
+              outcome="${item#*:}"
+              if [ "$outcome" != "success" ]; then
+                echo "FAILED: $name outcome=$outcome"
+                failed=1
+              fi
+            done
+            if [ "$failed" -ne 0 ]; then
+              echo "One or more test steps did not succeed."
+              exit 1
+            fi
+            echo "All test steps succeeded."
           } 2>&1 | tee -a "$log"
       - name: Upload failure logs
         if: failure()

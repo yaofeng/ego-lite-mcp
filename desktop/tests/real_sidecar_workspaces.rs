@@ -1,6 +1,6 @@
 //! Integration test: drive the four management workspaces through the real Go
-//! sidecar (`bin/egomcp` + `bin/fakeego`) using the same request builders and
-//! result appliers as the GPUI views.
+//! sidecar (`bin/egomcp` + `bin/fakeego`, `.exe` on Windows) using the same
+//! request builders and result appliers as the GPUI views.
 //!
 //! Requires `bin/egomcp` and `bin/fakeego` (verify-s1.sh builds them before
 //! running cargo test). If missing, the test prints a SKIP line and returns.
@@ -20,10 +20,15 @@ use ego_lite_mcp_desktop::sidecar::{Sidecar, SidecarConfig, SidecarError, Sideca
 use serde_json::{Value, json};
 
 fn repo_bin(name: &str) -> PathBuf {
+    let file = if cfg!(windows) {
+        format!("{name}.exe")
+    } else {
+        name.to_string()
+    };
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("..")
         .join("bin")
-        .join(name)
+        .join(file)
 }
 
 fn free_port() -> u16 {
