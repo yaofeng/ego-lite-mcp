@@ -8,14 +8,15 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
-	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
 
 // procHandle owns a Job Object containing the child and every descendant it
-// spawns. Closing the job handle with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-// terminates the whole tree.
+// spawns. The job intentionally has no kill-on-close limit: normal completion
+// only releases the job handle and leaves surviving descendants (for example
+// a newly launched profile process) running. Timeout, cancellation, KillAll
+// and shutdown terminate the whole tree explicitly via TerminateJobObject.
 type procHandle struct {
 	pid       int
 	label     string
@@ -33,17 +34,6 @@ func startProcessTree(cmd *exec.Cmd) (*procHandle, error) {
 
 	job, err := windows.CreateJobObject(nil, nil)
 	if err != nil {
-		return nil, err
-	}
-	var info windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION
-	info.BasicLimitInformation.LimitFlags = windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-	if _, err := windows.SetInformationJobObject(
-		job,
-		windows.JobObjectExtendedLimitInformation,
-		uintptr(unsafe.Pointer(&info)),
-		uint32(unsafe.Sizeof(info)),
-	); err != nil {
-		_ = windows.CloseHandle(job)
 		return nil, err
 	}
 
@@ -101,7 +91,8 @@ func (p *procHandle) KillExternal() {
 
 func (p *procHandle) wasExternallyKilled() bool { return p.external.Load() }
 
-// Close releases the job handle; KILL_ON_JOB_CLOSE reaps any leftovers.
+// Close releases the job handle without terminating processes still in the
+// job. Only Kill/KillExternal terminate the tree.
 func (p *procHandle) Close() {
 	p.mu.Lock()
 	defer p.mu.Unlock()

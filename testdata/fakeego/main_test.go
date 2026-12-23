@@ -265,6 +265,33 @@ func waitDelayedWriteLog(t *testing.T, path string, timeout time.Duration) delay
 	return delayedWriteLogEntry{}
 }
 
+func TestFakeEgoLingeringChildAfterExit(t *testing.T) {
+	bin := buildFakeEgo(t)
+	dir := t.TempDir()
+	target := filepath.Join(dir, "linger", "done.txt")
+	pidFile := filepath.Join(dir, "linger.pid")
+	stdout, stderr, code := runFakeEgo(t, bin, sampleScript,
+		"FAKEEGO_SCENARIO=lingering_child",
+		"FAKEEGO_LINGER_MS=300",
+		"FAKEEGO_LINGER_PIDFILE="+pidFile,
+		"FAKEEGO_LINGER_WRITE_PATH="+target,
+		"FAKEEGO_LINGER_CONTENT=linger-bytes",
+	)
+	if code != 0 {
+		t.Fatalf("exit code = %d, want 0, stderr=%q", code, stderr)
+	}
+	if stdout != "" {
+		t.Errorf("stdout = %q, want empty", stdout)
+	}
+	if _, err := os.Stat(pidFile); err != nil {
+		t.Errorf("lingering pid file missing: %v", err)
+	}
+	if !strings.Contains(stderr, "[fakeego] lingering child pid=") {
+		t.Errorf("stderr missing lingering child line: %q", stderr)
+	}
+	waitFileContent(t, target, "linger-bytes", 4*time.Second)
+}
+
 func TestFakeEgoDelayedWriteStillWritesWhenCLIExitFails(t *testing.T) {
 	bin := buildFakeEgo(t)
 	dir := t.TempDir()

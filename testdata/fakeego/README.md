@@ -9,12 +9,15 @@
 
 | 变量 | 作用 |
 | --- | --- |
-| `FAKEEGO_SCENARIO` | `ok`（默认）、`exit1`、`result_error`、`pause`、`hang`、`delayed_write`、`node_reuse`、`ownership_user` |
+| `FAKEEGO_SCENARIO` | `ok`（默认）、`exit1`、`result_error`、`pause`、`hang`、`delayed_write`、`lingering_child`、`node_reuse`、`ownership_user` |
 | `FAKEEGO_EXIT_CODE` | 覆盖进程退出码 |
 | `FAKEEGO_LOG` | 每次调用追加一行 JSON（ts、pid、op、args、scenario、script_bytes） |
 | `FAKEEGO_HANG_MS` | `hang` 持续时间（默认 60000） |
 | `FAKEEGO_GRANDCHILD_PIDFILE` | `hang` 时写入孙进程 PID（同进程组，用于验证进程树清理） |
 | `FAKEEGO_READY_FILE` | `hang` 时在派生孙进程、写完 pid 文件后写入 `<self-pid> <grandchild-pid>`，作为冷启动完成信号（测试据此把冷启动等待与被测超时/取消计时分开） |
+| `FAKEEGO_LINGER_MS` | `lingering_child` 子进程存活时长（默认 3000） |
+| `FAKEEGO_LINGER_PIDFILE` | `lingering_child` 时写入子进程 PID |
+| `FAKEEGO_LINGER_WRITE_PATH` / `FAKEEGO_LINGER_CONTENT` | `lingering_child` 子进程存活结束后写入的文件路径与内容（默认 `lingering-child-done`） |
 | `FAKEEGO_STARTUP_DELAY_MS` | 在任何输出前额外等待指定毫秒，用于模拟慢冷启动（验证测试不把冷启动算进被测超时） |
 | `FAKEEGO_PROFILES` / `FAKEEGO_PROFILES_JSON` | `profiles` op 返回的运行时 Profile 列表（逗号分隔时 id=name，或直接 JSON 覆盖；默认 `[{"id":"Default","name":"Default","isDefault":true}]`，与真机 `{id,name,isDefault}` 形状一致） |
 | `FAKEGO_DOWNLOAD_CONTENT` / `FAKEGO_DOWNLOAD_NAME` | `ok` 场景 `download` op 写入 `args.save_to` 的暂存内容与建议文件名（用于高级下载端到端） |
@@ -30,15 +33,16 @@
 - `ok` 场景若 `__EGOMCP_ARGS` 含 `__fake_data` 字段，则 marker 结果带 `data` = 该字段值（测试用结构化运行时数据）。
 - CLI 参数：`--version` 输出 `ego-browser <FAKEEGO_VERSION|0.6.5.30>`；`skill` 输出 `<FAKEEGO_SKILL_VERSION|v2.3.1> (macos)`（供 doctor 测试）。
 - `hang`：派生一个同进程组的孙进程（默认 `sleep 600`）并挂起 `FAKEEGO_HANG_MS`，用于超时/取消/KillAll 后进程树清理测试。
+- `lingering_child`：派生一个子进程（自身 re-exec，`FAKEEGO_INTERNAL_LINGER=1`），它继承 CLI 的 stdout/stderr 且**不脱离** CLI 的进程组/Windows Job；CLI 立刻输出成功结果并退出，子进程在 `FAKEEGO_LINGER_MS` 后可选写入 `FAKEEGO_LINGER_WRITE_PATH`。用于验证：正常完成后子进程仍存活，且子进程持有输出管道不会把成功调用误报为 `ErrWaitDelay` / `upstream_unavailable`。
 
 ## `delayed_write`：CLI 退出后延迟写入
 
 用于验证下载的“每请求独立暂存目录 + 成功且仍获授权才原子交付”规则：
 
-- fakeego 启动一个**独立 session/进程组**（Unix `Setsid`，Windows `DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP`）的 writer 子进程（自身 re-exec，`FAKEEGO_INTERNAL_WRITER=1`），随即输出成功结果并退出。
+- fakeego 启动一个脱离 CLI 控制台/进程组的 writer 子进程（自身 re-exec，`FAKEEGO_INTERNAL_WRITER=1`），随即输出成功结果并退出。Unix 用 `Setsid` 把 writer 放到 CLI 进程组之外；Windows 用 `DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP`——注意这两个标志**不会**脱离 Windows Job Object（未设置 `JOB_OBJECT_LIMIT_BREAKAWAY_OK`，也未传 `CREATE_BREAKAWAY_FROM_JOB`），writer 仍在 CLI 的 Job 内。
 - writer 在 `FAKEEGO_DELAY_MS`（默认 1500）后把 `FAKEEGO_DELAYED_CONTENT`（默认 `late-download-payload\n`）写入 `FAKEEGO_DELAYED_WRITE_PATH`，并向 `FAKEEGO_DELAYED_LOG` 追加一行 JSON（`writer_pid`、`path`、`bytes`、`ok`）。
 - `FAKEEGO_DELAYED_PIDFILE` 在 CLI 退出前写入 writer PID。
-- 因为 writer 不在 CLI 的进程组/Job 内，适配器的 `KillAll` / 进程组清理**杀不掉它**；它会在 CLI 退出（或被杀、或 `FAKEEGO_EXIT_CODE` 非零）之后才落盘。测试用它验证：取消/失败后迟到写入仍会发生，但暂存目录里的文件不得被交付，且清理逻辑能够处理这种迟到写入。
+- 由于 runner 在正常完成时不再终止子孙进程（仅超时、取消、KillAll/关停会杀整棵树），writer 会在 CLI 退出（或 `FAKEEGO_EXIT_CODE` 非零）之后才落盘；Windows 上 writer 仍在 Job 内，若调用被超时/取消/KillAll 强制终止则会被一并杀掉，而 `delayed_write` 场景 CLI 会立即退出、不触发这些清理路径。测试用它验证：取消/失败后迟到写入仍会发生，但暂存目录里的文件不得被交付，且清理逻辑能够处理这种迟到写入。
 
 ## `node_reuse`：跨调用节点编号复用
 
@@ -76,4 +80,4 @@ go test ./testdata/fakeego ./internal/ego
 ```
 
 - `testdata/fakeego/main_test.go`：输出通道/退出码/暂停/延迟写入/跨调用编号复用。
-- `internal/ego/runner_test.go`：超时/取消/KillAll 清理进程树；`delayed_write` 的 writer 在 runner 清理进程组后仍完成迟到写入。
+- `internal/ego/runner_test.go`（Unix）与 `runner_windows_test.go`（Windows）：超时/取消/KillAll 清理进程树；正常完成后 `delayed_write` / `lingering_child` 子进程仍存活；`lingering_child` 继承输出管道时成功调用不被误报为 `upstream_unavailable`。
