@@ -1892,9 +1892,10 @@ impl AppView {
         cx.spawn(async move |this, cx| {
             let method = spec.method;
             let params = spec.params.clone();
+            let timeout = spec.request_timeout();
             let result = cx
                 .background_executor()
-                .spawn(async move { sidecar.request(method, params) })
+                .spawn(async move { sidecar.request_timeout(method, params, timeout) })
                 .await;
             let _ = this.update(cx, |view, cx| {
                 {
