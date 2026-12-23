@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -207,6 +208,20 @@ func TestAdapterRunOp(t *testing.T) {
 		_, opErr := bad.RunOp(ctx, "probe", nil, 5*time.Second, nil)
 		if opErr == nil || opErr.Code != "upstream_unavailable" {
 			t.Errorf("opErr = %v, want upstream_unavailable", opErr)
+		}
+	})
+	t.Run("inherited_stdio_pipe_success", func(t *testing.T) {
+		dir := t.TempDir()
+		res, opErr := adapter.RunOp(ctx, "probe", map[string]any{"k": "v"}, 15*time.Second, []string{
+			"FAKEEGO_SCENARIO=lingering_child",
+			"FAKEEGO_LINGER_MS=2500",
+			"FAKEEGO_LINGER_WRITE_PATH=" + filepath.Join(dir, "late.txt"),
+		})
+		if opErr != nil {
+			t.Fatalf("RunOp: %v, want success despite lingering child holding stdio pipes", opErr)
+		}
+		if res.ExitCode != 0 {
+			t.Errorf("ExitCode = %d, want 0", res.ExitCode)
 		}
 	})
 }
