@@ -65,29 +65,6 @@ fn next_frp_tab(tab: FrpTabs, delta: i32) -> FrpTabs {
     tabs[((index + delta).rem_euclid(len)) as usize]
 }
 
-/// Last-painted geometry/text shape of the single-line custom listen-host
-/// input. Used for click-to-place-caret and exposed in acceptance layout JSON
-/// to assert the caret stays visible while the full IP scrolls horizontally.
-#[cfg_attr(not(feature = "acceptance"), allow(dead_code))]
-pub(crate) struct SettingsHostInputMetrics {
-    pub(crate) content_bounds: Bounds<Pixels>,
-    pub(crate) text: String,
-    pub(crate) line: ShapedLine,
-    pub(crate) cursor: usize,
-    pub(crate) caret_x: f32,
-    pub(crate) caret_visible_x: f32,
-    pub(crate) scroll_x: f32,
-    pub(crate) text_width: f32,
-    pub(crate) view_width: f32,
-    /// Shaped line height and paint-only caret rectangle from the last paint.
-    pub(crate) line_height: Pixels,
-    pub(crate) caret_bounds: Option<Bounds<Pixels>>,
-    /// Shaping inputs from the last paint, used to re-shape restored text
-    /// after cancelling IME composition on the same click event.
-    pub(crate) font_size: Pixels,
-    pub(crate) run: TextRun,
-}
-
 const TEXT_FIELDS: [TextFieldId; 25] = [
     TextFieldId::KeyName,
     TextFieldId::KeyProfile,
@@ -356,9 +333,10 @@ pub(crate) struct AppView {
     /// dropdown overlay (tracked in all builds for anchoring/outside clicks).
     settings_host_anchor_bounds: Rc<RefCell<Option<Bounds<gpui::Pixels>>>>,
     settings_host_dropdown_bounds: Rc<RefCell<Option<Bounds<gpui::Pixels>>>>,
-    /// Single-line custom listen-host text/caret metrics (all builds; used by
-    /// mouse-click caret placement and acceptance layout diagnostics).
-    pub(crate) settings_host_input_metrics: Rc<RefCell<Option<SettingsHostInputMetrics>>>,
+    /// Model-side whole-box select-all flag captured when custom listen-host
+    /// IME composition begins, restored together with the composition snapshot
+    /// on cancel.
+    host_select_all_before_composition: Option<bool>,
     field_focus: HashMap<TextFieldId, FocusHandle>,
     /// Caret / selection / IME composition state for text inputs.
     pub(crate) field_edits: HashMap<FieldRef, FieldEdit>,
@@ -468,7 +446,7 @@ impl AppView {
             profile_overlay_notify_pending: false,
             settings_host_anchor_bounds: Rc::new(RefCell::new(None)),
             settings_host_dropdown_bounds: Rc::new(RefCell::new(None)),
-            settings_host_input_metrics: Rc::new(RefCell::new(None)),
+            host_select_all_before_composition: None,
             field_focus,
             field_edits: HashMap::new(),
             field_geometries: HashMap::new(),
@@ -984,51 +962,6 @@ impl AppView {
             .child(element)
     }
 
-    /// Map a click position over the custom listen-host input to a byte
-    /// cursor index using the current model text and the last painted scroll
-    /// offset. When a click cancels an unconfirmed pre-edit, the last painted
-    /// line still contains the pre-edit text, so re-shape the restored text
-    /// with the same style before resolving the clicked byte.
-    pub(crate) fn settings_host_cursor_at(
-        &self,
-        position: Point<Pixels>,
-        window: &Window,
-    ) -> Option<usize> {
-        let current = self.model.borrow().settings.form.listen_host.clone();
-        let metrics = self.settings_host_input_metrics.borrow();
-        let metrics = metrics.as_ref()?;
-        if current.is_empty() {
-            return Some(0);
-        }
-        let display_text = if current.contains('\n') || current.contains('\r') {
-            current
-                .chars()
-                .map(|ch| if matches!(ch, '\n' | '\r') { ' ' } else { ch })
-                .collect::<String>()
-        } else {
-            current.clone()
-        };
-        let reshaped;
-        let line = if metrics.text == display_text {
-            &metrics.line
-        } else {
-            let mut run = metrics.run.clone();
-            run.len = display_text.len();
-            reshaped = window.text_system().shape_line(
-                display_text.into(),
-                metrics.font_size,
-                &[run],
-                None,
-            );
-            &reshaped
-        };
-        let left = metrics.content_bounds.left().as_f32();
-        let right = metrics.content_bounds.right().as_f32();
-        let click_x = position.x.as_f32().clamp(left, right);
-        let local_x = px(click_x - left + metrics.scroll_x);
-        Some(line.closest_index_for_x(local_x))
-    }
-
     fn render_settings_host_dropdown_overlay(
         &mut self,
         model: &AppModel,
@@ -1164,9 +1097,8 @@ impl AppView {
             self.replace_field_range_model(field, 0..current.len(), &snapshot.text);
         }
         if field == FieldRef::Text(TextFieldId::SettingsHost) {
+            let select_all = self.host_select_all_before_composition.take().unwrap_or(false);
             let mut m = self.model.borrow_mut();
-            let select_all =
-                !snapshot.text.is_empty() && snapshot.selected_range == (0..snapshot.text.len());
             m.settings.form.host_select_all = select_all;
             m.settings.form.host_cursor =
                 text_edit::clamp_boundary(&snapshot.text, snapshot.selected_range.end);
@@ -1308,6 +1240,7 @@ impl AppView {
             edit.reversed = false;
             edit.clear_composition();
         }
+        self.host_select_all_before_composition = None;
         self.notify_field_text_changed(field, window);
         cx.notify();
     }
@@ -1342,37 +1275,6 @@ impl AppView {
         }
         self.notify_field_selection_changed(field, window);
         cx.notify();
-    }
-
-    /// Mirror the custom listen-host model state (select-all / painted byte
-    /// cursor) into the shared field-edit state after a pointer or model-side
-    /// caret change.
-    pub(crate) fn sync_settings_host_field_edit(&mut self, window: &mut Window) {
-        if self.focused_field != Some(TextFieldId::SettingsHost) {
-            return;
-        }
-        let field = FieldRef::Text(TextFieldId::SettingsHost);
-        let (value, select_all, cursor) = {
-            let m = self.model.borrow();
-            (
-                m.field_text(TextFieldId::SettingsHost),
-                m.settings.form.host_select_all,
-                m.settings.form.host_cursor,
-            )
-        };
-        let edit = self
-            .field_edits
-            .entry(field)
-            .or_insert_with(|| FieldEdit::new(&value));
-        edit.sync(&value);
-        edit.clear_composition();
-        if select_all {
-            edit.select_all();
-        } else {
-            edit.set_caret(cursor);
-        }
-        self.notify_field_text_changed(field, window);
-        self.notify_field_selection_changed(field, window);
     }
 
     fn handle_edit_key(
@@ -1584,6 +1486,14 @@ impl AppView {
                 edit.select_to(offset);
             } else {
                 edit.set_caret(offset);
+            }
+            if id == TextFieldId::SettingsHost {
+                let cursor = edit.cursor_offset();
+                self.model
+                    .borrow_mut()
+                    .settings
+                    .form
+                    .set_listen_host_cursor(cursor);
             }
         } else if id == TextFieldId::SettingsHost {
             let (select_all, cursor) = {
@@ -3349,6 +3259,7 @@ impl EntityInputHandler for AppView {
             edit.reversed = false;
             edit.clear_composition();
         }
+        self.host_select_all_before_composition = None;
         self.notify_field_text_changed(field, window);
         cx.notify();
     }
@@ -3373,8 +3284,14 @@ impl EntityInputHandler for AppView {
             }
             return;
         }
-        if let Some(edit) = self.field_edits.get_mut(&field) {
-            edit.begin_composition();
+        let started_composition = self
+            .field_edits
+            .get_mut(&field)
+            .map(FieldEdit::begin_composition)
+            .unwrap_or(false);
+        if started_composition && field == FieldRef::Text(TextFieldId::SettingsHost) {
+            self.host_select_all_before_composition =
+                Some(self.model.borrow().settings.form.host_select_all);
         }
         let value = self.field_ref_value(field);
         let range = self.ime_target_range(field, &value, range_utf16);

@@ -30,9 +30,10 @@ use crate::app::{AppView, FieldRef, FrpFocusTarget, SharedAppModel, build_tray, 
 use crate::instance::SingleInstance;
 use crate::ipc::IpcError;
 use crate::model::fixture::{FixtureScreen, UiFixture, parse_text_field};
-use crate::model::{AppModel, FrpAddressField, FrpTabs, RequestKind, RequestOrigin, RequestSpec};
+use crate::model::{AppModel, FrpAddressField, FrpTabs, RequestKind, RequestOrigin, RequestSpec, TextFieldId};
 use crate::sidecar::{Sidecar, SidecarConfig, SidecarError};
 use crate::sidecar_slot::SidecarSlot;
+use crate::text_edit;
 use crate::theme::{SystemAppearance, ThemePreference};
 use crate::tray_protocol::TrayCommand;
 
@@ -1357,32 +1358,48 @@ fn window_layout_json(window: &WindowHandle<AppView>, cx: &mut VisualTestAppCont
                     "w": bounds.size.width.as_f32(), "h": bounds.size.height.as_f32(),
                 }))
             }).collect();
+            let host_field = FieldRef::Text(TextFieldId::SettingsHost);
             let host_input = view
-                .settings_host_input_metrics
-                .borrow()
-                .as_ref()
-                .map(|metrics| json!({
-                    "text": metrics.text,
-                    "cursor": metrics.cursor,
-                    "caret_x": metrics.caret_x,
-                    "caret_visible_x": metrics.caret_visible_x,
-                    "scroll_x": metrics.scroll_x,
-                    "text_width": metrics.text_width,
-                    "view_width": metrics.view_width,
-                    "content_x0": metrics.content_bounds.left().as_f32(),
-                    "content_y0": metrics.content_bounds.top().as_f32(),
-                    "content_w": metrics.content_bounds.size.width.as_f32(),
-                    "content_h": metrics.content_bounds.size.height.as_f32(),
-                    "line_height": metrics.line_height.as_f32(),
-                    "caret_bounds": metrics.caret_bounds.as_ref().map(|b| json!({
-                        "left": b.left().as_f32(),
-                        "top": b.top().as_f32(),
-                        "right": b.right().as_f32(),
-                        "bottom": b.bottom().as_f32(),
-                        "width": b.size.width.as_f32(),
-                        "height": b.size.height.as_f32(),
-                    })),
-                }));
+                .field_geometries
+                .get(&host_field)
+                .map(|geometry| {
+                    let text = geometry.value.clone();
+                    let cursor = text_edit::clamp_boundary(
+                        &text,
+                        view.model.borrow().settings.form.host_cursor,
+                    );
+                    let caret_x = if text.is_empty() {
+                        0.0
+                    } else {
+                        geometry.line.x_for_index(cursor).as_f32()
+                    };
+                    let caret_visible_x = caret_x - geometry.scroll_x.as_f32();
+                    let focused = view.focused_field == Some(TextFieldId::SettingsHost);
+                    let caret_bounds = focused
+                        .then(|| geometry.caret_paint_bounds(cursor, geometry.bounds));
+                    json!({
+                        "text": text,
+                        "cursor": cursor,
+                        "caret_x": caret_x,
+                        "caret_visible_x": caret_visible_x,
+                        "scroll_x": geometry.scroll_x.as_f32(),
+                        "text_width": geometry.line.width().as_f32(),
+                        "view_width": geometry.bounds.size.width.as_f32(),
+                        "content_x0": geometry.bounds.left().as_f32(),
+                        "content_y0": geometry.bounds.top().as_f32(),
+                        "content_w": geometry.bounds.size.width.as_f32(),
+                        "content_h": geometry.bounds.size.height.as_f32(),
+                        "line_height": geometry.line_height.as_f32(),
+                        "caret_bounds": caret_bounds.map(|b| json!({
+                            "left": b.left().as_f32(),
+                            "top": b.top().as_f32(),
+                            "right": b.right().as_f32(),
+                            "bottom": b.bottom().as_f32(),
+                            "width": b.size.width.as_f32(),
+                            "height": b.size.height.as_f32(),
+                        })),
+                    })
+                });
             json!({
                 "scroll": {
                     "x": offset.x.as_f32(), "y": offset.y.as_f32(),

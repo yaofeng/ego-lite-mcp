@@ -129,14 +129,17 @@ impl FieldEdit {
 
     /// Capture the text and selection before a new IME composition starts.
     /// Repeated marked-text updates in the same composition keep the original
-    /// snapshot.
-    pub(crate) fn begin_composition(&mut self) {
+    /// snapshot. Returns true when this call created a new snapshot.
+    pub(crate) fn begin_composition(&mut self) -> bool {
         if self.composition.is_none() {
             self.composition = Some(CompositionSnapshot {
                 text: self.text.clone(),
                 selected_range: self.selected_range.clone(),
                 reversed: self.reversed,
             });
+            true
+        } else {
+            false
         }
     }
 
@@ -263,6 +266,19 @@ pub(crate) fn next_boundary(text: &str, offset: usize) -> usize {
         .nth(1)
         .map(|(idx, _)| offset + idx)
         .unwrap_or(text.len())
+}
+
+/// Single-line display form for editing existing text: malformed CR/LF
+/// characters map to spaces one byte for one byte so UTF-8 byte offsets into
+/// the model value remain valid.
+pub(crate) fn single_line_display_text(text: &str) -> String {
+    if text.contains('\n') || text.contains('\r') {
+        text.chars()
+            .map(|ch| if matches!(ch, '\n' | '\r') { ' ' } else { ch })
+            .collect()
+    } else {
+        text.to_string()
+    }
 }
 
 /// Normalize input coming from IMEs, clipboard paste, or simulated typing for

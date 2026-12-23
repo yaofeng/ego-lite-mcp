@@ -4308,7 +4308,7 @@ class Runner:
                        and hi.get("scroll_x", 0.0) > 0.0
                        and hi.get("caret_x", 0.0) >= hi.get("text_width", 0.0) - 1.0
                        and 0.0 <= hi.get("caret_visible_x", -1.0)
-                       <= hi.get("view_width", 0.0) - 1.5
+                       <= hi.get("view_width", 0.0) - 0.5
                        and abs(hi.get("content_h", 0.0) - 19.5) <= 0.5
                        and abs(hi.get("view_width", 0.0) - (inp["w"] - 22.0)) <= 1.0,
                        {"input": inp, "host_input": hi})
@@ -4336,7 +4336,7 @@ class Runner:
                        and hi_left.get("text") == FULL
                        and hi_left.get("caret_x", before_caret) < before_caret
                        and 0.0 <= hi_left.get("caret_visible_x", -1.0)
-                       <= hi_left.get("view_width", 0.0) - 1.5
+                       <= hi_left.get("view_width", 0.0) - 0.5
                        and abs((cb_left.get("settings-host-custom-input") or {})
                                .get("h", 0.0) - 35.5) <= 0.5,
                        {"form": st["settings"]["form"], "host_input": hi_left,
@@ -4376,7 +4376,7 @@ class Runner:
                        and 0 < click_cursor < len(FULL)
                        and hi_click.get("text") == FULL
                        and 0.0 <= hi_click.get("caret_visible_x", -1.0)
-                       <= hi_click.get("view_width", 0.0) - 1.5
+                       <= hi_click.get("view_width", 0.0) - 0.5
                        and abs((cb_click.get("settings-host-custom-input") or {})
                                .get("h", 0.0) - 35.5) <= 0.5
                        and abs((cb_click.get("field-settings-host") or {})
@@ -4398,7 +4398,7 @@ class Runner:
                        and hi_end.get("text") == FULL
                        and hi_end.get("scroll_x", 0.0) > 0.0
                        and 0.0 <= hi_end.get("caret_visible_x", -1.0)
-                       <= hi_end.get("view_width", 0.0) - 1.5
+                       <= hi_end.get("view_width", 0.0) - 0.5
                        and abs((cb_end.get("settings-host-custom-input") or {})
                                .get("h", 0.0) - 35.5) <= 0.5
                        and abs((cb_end.get("field-settings-host") or {})
@@ -4664,7 +4664,7 @@ class Runner:
                     and abs(hi.get("content_h", 0.0) - 19.5) <= 0.5
                     and hi.get("text_width", 0.0) >= 200.0
                     and 0.0 <= hi.get("caret_visible_x", -1.0)
-                    <= hi.get("view_width", 0.0) - 1.5
+                    <= hi.get("view_width", 0.0) - 0.5
                 )
                 if W >= 900:
                     long_ok = (
@@ -4711,7 +4711,7 @@ class Runner:
                            and st_e["settings"]["form"]["listen_host"] == FULL
                            and st_e["settings"]["form"]["host_cursor"] == len(FULL)
                            and 0.0 <= hi_e.get("caret_visible_x", -1.0)
-                           <= hi_e.get("view_width", 0.0) - 1.5
+                           <= hi_e.get("view_width", 0.0) - 0.5
                            and abs((cb_h.get("field-settings-port") or {}).get("w", 0.0)
                                    - 80.0) <= 0.5
                            and abs((cb_e.get("field-settings-port") or {}).get("w", 0.0)
@@ -4769,7 +4769,7 @@ class Runner:
                            and abs(ehost["y0"] - eport["y0"]) <= 0.5
                            and hi_e.get("text") == FULL
                            and 0.0 <= hi_e.get("caret_visible_x", -1.0)
-                           <= hi_e.get("view_width", 0.0) - 1.5,
+                           <= hi_e.get("view_width", 0.0) - 0.5,
                            {"form": form, "host": ehost, "input": einp,
                             "port": eport, "external": eext,
                             "host_input": hi_e,

@@ -299,6 +299,8 @@ pub(crate) fn text_input_overlay(
     let value = value.to_string();
     let display: SharedString = if value.is_empty() {
         placeholder.to_string().into()
+    } else if field == FieldRef::Text(TextFieldId::SettingsHost) {
+        text_edit::single_line_display_text(&value).into()
     } else {
         value.clone().into()
     };
@@ -341,7 +343,12 @@ pub(crate) fn text_input_overlay(
             let visible_width = (bounds.size.width - px(TEXT_CARET_PAINT_WIDTH)).max(px(0.0));
             let max_scroll = (line.width() - visible_width).max(px(0.0));
             let mut scroll_x = px(0.0);
-            if is_active && !value.is_empty() {
+            if field == FieldRef::Text(TextFieldId::SettingsHost) && !is_active && !value.is_empty()
+            {
+                // Preserve the custom listen-host scroll offset across blur
+                // (PPY-53 echo/layout diagnostics keep the tail in view).
+                scroll_x = previous_scroll.clamp(px(0.0), max_scroll);
+            } else if is_active && !value.is_empty() {
                 scroll_x = previous_scroll.clamp(px(0.0), max_scroll);
                 let cursor_line_x = line.x_for_index(cursor_byte);
                 if cursor_line_x < scroll_x {
@@ -385,7 +392,13 @@ pub(crate) fn text_input_overlay(
             }
         },
         move |bounds, prepaint, window, cx| {
-            let is_active = entity.read(cx).active_field_ref() == Some(field);
+            let (is_active, suppress_selection) = {
+                let view = entity.read(cx);
+                let active = view.active_field_ref() == Some(field);
+                let suppress = field == FieldRef::Text(TextFieldId::SettingsHost)
+                    && view.model.borrow().settings.form.host_select_all;
+                (active, suppress)
+            };
             entity.update(cx, |view, _cx| {
                 view.field_geometries.insert(
                     field,
@@ -410,7 +423,7 @@ pub(crate) fn text_input_overlay(
 
                 let clip_left = bounds.left();
                 let clip_right = bounds.right();
-                if let Some((x0, x1)) = prepaint.selection {
+                if let Some((x0, x1)) = prepaint.selection.filter(|_| !suppress_selection) {
                     let left = (bounds.left() + x0).clamp(clip_left, clip_right);
                     let right = (bounds.left() + x1).clamp(clip_left, clip_right);
                     if right > left {
