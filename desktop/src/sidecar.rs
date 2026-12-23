@@ -356,7 +356,11 @@ fn response_into_result(response: Response) -> Result<Value, SidecarError> {
     }
 }
 
-#[cfg(test)]
+// The test doubles below are POSIX shell scripts driven through /bin/sh, so
+// they only run on Unix. On Windows the sidecar request/response, exit and
+// shutdown paths are exercised against the real Go backend by
+// tests/real_sidecar_workspaces.rs, and app.rs has cmd.exe-based root tests.
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use serde_json::json;

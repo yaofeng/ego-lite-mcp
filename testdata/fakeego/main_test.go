@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -18,7 +19,11 @@ const __EGOMCP_MARKER = "__EGOMCP_RESULT__:test001";
 
 func buildFakeEgo(t *testing.T) string {
 	t.Helper()
-	bin := filepath.Join(t.TempDir(), "fakeego")
+	name := "fakeego"
+	if runtime.GOOS == "windows" {
+		name += ".exe"
+	}
+	bin := filepath.Join(t.TempDir(), name)
 	cmd := exec.Command("go", "build", "-o", bin, ".")
 	cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
 	if out, err := cmd.CombinedOutput(); err != nil {

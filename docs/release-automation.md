@@ -110,12 +110,14 @@ scripts/test-package-scripts.sh
 | 任务 | runner | 内容 |
 | --- | --- | --- |
 | `test-ubuntu` | `ubuntu-24.04` | 命令与 `release.yml` 的 `test` 任务一致：`python3 scripts/test-release-workflow.py`（PyYAML 可用时）、`release-version.sh` 与 shell 脚本语法校验、`CGO_ENABLED=0 go test ./...`、构建 `bin/egomcp` 与 `bin/fakeego` 并核对 `egomcp --version`、以 `EGOMCP_VERSION` / `EGOMCP_EXPECT_*` 注入运行 `cargo test --manifest-path desktop/Cargo.toml --locked` 及桌面端 `--version` |
-| `test-windows` | `windows-2025` | 覆盖 Windows 专属测试（如 `//go:build windows` 的 Go 测试与 `#[cfg(target_os = "windows")]` 的桌面端测试）：`CGO_ENABLED=0 go test ./...`、`go test ./testdata/fakeego`，构建 `bin/egomcp` 与 `bin/fakeego`，再执行 `cargo test --manifest-path desktop/Cargo.toml --locked` |
+| `test-windows` | `windows-2025` | 覆盖 Windows 专属测试（如 `//go:build windows` 的 Go 测试与 `#[cfg(target_os = "windows")]` 的桌面端测试）：`CGO_ENABLED=0 go test ./...`、`CGO_ENABLED=0 go test ./testdata/fakeego`，构建 `bin/egomcp.exe` 与 `bin/fakeego.exe`（与 `release.yml` 的 Windows 产物命名一致，桌面端测试按 `.exe` 后缀查找），再执行 `cargo test --manifest-path desktop/Cargo.toml --locked` |
 
 两个任务的工具链与 `release.yml` 保持一致：`actions/setup-go@v5`（`go-version-file: go.mod`、`cache: true`）与 `dtolnay/rust-toolchain@stable`。
+
+`test-windows` 的 Go 测试、fakeego 测试、sidecar 构建与 Rust 测试步骤设置了 `continue-on-error: true`，前一步失败仍会继续执行后面的独立步骤，便于一次运行暴露全部 Windows 问题。由于 `continue-on-error` 会把步骤结论显示为成功，任务末尾的 `Check test results` 步骤（`if: always()`）会读取各步骤的 `outcome` 并写入汇总日志，只要任一步骤不是 `success` 就以退出码 1 结束，确保任务最终仍为失败状态；随后仍会上传失败日志。
 
 ### 查看结果与失败日志
 
 - Actions → `Manual Tests` 中打开对应运行，可分别查看 `test-ubuntu` / `test-windows` 的状态与完整步骤日志。
-- 任一任务失败时，该任务会把全部步骤输出汇总到 `logs/ubuntu.log` 或 `logs/windows.log`，并以 artifact `test-logs-ubuntu` / `test-logs-windows` 上传（保留 14 天）。在运行页面底部 `Artifacts` 区域下载即可定位失败原因，无需重新运行。
+- 任一任务失败时，该任务会把全部步骤输出汇总到 `logs/ubuntu.log` 或 `logs/windows.log`，并以 artifact `test-logs-ubuntu` / `test-logs-windows` 上传（保留 14 天）。Windows 任务即使中途多个步骤失败也会先跑完剩余独立步骤，并在 `logs/windows.log` 的 `test result summary` 段列出各步骤 `outcome`。在运行页面底部 `Artifacts` 区域下载即可一次定位全部失败原因，无需重新运行。
 - 本地校验两个 workflow 的结构（需要 PyYAML）：`python3 scripts/test-release-workflow.py`，同时校验 `release.yml` 与 `test.yml`。

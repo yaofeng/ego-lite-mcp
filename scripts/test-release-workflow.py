@@ -163,26 +163,55 @@ def check_manual_workflow():
     windows_cmds = commands_text(step_dicts(windows))
     check("manual.windows_runs_go_and_fakeego_tests",
           "CGO_ENABLED=0 go test ./..." in windows_cmds
-          and "go test ./testdata/fakeego" in windows_cmds,
+          and "CGO_ENABLED=0 go test ./testdata/fakeego" in windows_cmds,
           windows_cmds[-1500:])
     check("manual.windows_builds_sidecars_before_cargo_test",
           all(s in windows_cmds for s in [
-              "-o bin/egomcp ./cmd/egomcp",
-              "-o bin/fakeego ./testdata/fakeego",
+              "-o bin/egomcp.exe ./cmd/egomcp",
+              "-o bin/fakeego.exe ./testdata/fakeego",
               "cargo test --manifest-path desktop/Cargo.toml --locked",
           ]), windows_cmds[-1500:])
     if all(s in windows_cmds for s in [
-            "-o bin/fakeego ./testdata/fakeego",
+            "-o bin/fakeego.exe ./testdata/fakeego",
             "cargo test --manifest-path desktop/Cargo.toml --locked"]):
         check("manual.windows_cargo_test_after_sidecar_build",
               windows_cmds.index("cargo test --manifest-path desktop/Cargo.toml --locked")
-              > windows_cmds.index("-o bin/fakeego ./testdata/fakeego"))
+              > windows_cmds.index("-o bin/fakeego.exe ./testdata/fakeego"))
+
+    windows_steps = step_dicts(windows)
+    windows_by_id = {s.get("id"): s for s in windows_steps if s.get("id")}
+    resumable_ids = ["go_tests", "fakeego_tests", "build_sidecars", "rust_tests"]
+    check("manual.windows_keeps_running_after_failures",
+          all(windows_by_id.get(i, {}).get("continue-on-error") is True
+              for i in resumable_ids),
+          repr({i: windows_by_id.get(i, {}).get("continue-on-error")
+                for i in resumable_ids}))
+    summary = windows_by_id.get("result_summary", {})
+    summary_env = summary.get("env") or {}
+    summary_run = str(summary.get("run", ""))
+    check("manual.windows_final_summary_gate",
+          str(summary.get("if", "")) == "always()"
+          and all(any("steps.%s.outcome" % i in str(v)
+                      for v in summary_env.values())
+                  for i in resumable_ids)
+          and "exit 1" in summary_run
+          and "tee" in summary_run,
+          repr((summary.get("if"), summary_env, summary_run[-500:])))
+    if summary in windows_steps:
+        upload_idx = next((i for i, s in enumerate(windows_steps)
+                           if "actions/upload-artifact@" in str(s.get("uses", ""))
+                           and "failure()" in str(s.get("if", ""))), -1)
+        check("manual.windows_failure_upload_after_summary",
+              upload_idx > windows_steps.index(summary),
+              repr((windows_steps.index(summary), upload_idx)))
 
     docs = (ROOT / "docs/release-automation.md").read_text(encoding="utf-8")
     check("manual.docs_describe_trigger_and_logs",
           all(s in docs for s in [
               ".github/workflows/test.yml", "workflow_dispatch",
               "test-logs-ubuntu", "test-logs-windows",
+              "bin/egomcp.exe", "bin/fakeego.exe",
+              "continue-on-error", "Check test results",
           ]), "docs/release-automation.md")
 
 

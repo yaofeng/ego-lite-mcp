@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -727,7 +728,11 @@ func TestIPCAuditQueryStatsScreenshots(t *testing.T) {
 
 func buildFakeEgoAppTest(t *testing.T) string {
 	t.Helper()
-	bin := filepath.Join(t.TempDir(), "fakeego")
+	name := "fakeego"
+	if runtime.GOOS == "windows" {
+		name += ".exe"
+	}
+	bin := filepath.Join(t.TempDir(), name)
 	cmd := exec.Command("go", "build", "-o", bin, "../../testdata/fakeego")
 	cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
 	if out, err := cmd.CombinedOutput(); err != nil {
@@ -850,8 +855,7 @@ func waitGone(t *testing.T, pid int, timeout time.Duration) {
 	t.Helper()
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
-		out, err := exec.Command("ps", "-o", "stat=", "-p", fmt.Sprint(pid)).Output()
-		if err != nil || strings.HasPrefix(strings.TrimSpace(string(out)), "Z") || strings.TrimSpace(string(out)) == "" {
+		if !processExists(pid) {
 			return
 		}
 		time.Sleep(20 * time.Millisecond)
