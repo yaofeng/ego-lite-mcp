@@ -21,13 +21,12 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-#[cfg(target_os = "macos")]
-use gpui::{MouseButton, MouseDownEvent};
+use gpui::{MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent};
 use std::ops::Range;
 
 use gpui::{
     App, Bounds, ClipboardItem, Context, Entity, EntityInputHandler, FocusHandle, Global,
-    KeyDownEvent, Pixels, Point, QuitMode, Render, ScrollHandle, ShapedLine, Subscription,
+    KeyDownEvent, Pixels, Point, QuitMode, Render, ScrollHandle, ShapedLine, Subscription, Task,
     TextRun, TitlebarOptions, UTF16Selection, Window, WindowAppearance, WindowBounds, WindowHandle,
     WindowId, WindowOptions, div, point, prelude::*, px, rgb, size,
 };
@@ -63,6 +62,17 @@ fn next_frp_tab(tab: FrpTabs, delta: i32) -> FrpTabs {
     let index = tabs.iter().position(|item| *item == tab).unwrap_or(0) as i32;
     let len = tabs.len() as i32;
     tabs[((index + delta).rem_euclid(len)) as usize]
+}
+
+fn edit_platform() -> text_edit::EditPlatform {
+    #[cfg(target_os = "windows")]
+    {
+        text_edit::EditPlatform::Windows
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        text_edit::EditPlatform::MacOs
+    }
 }
 
 const TEXT_FIELDS: [TextFieldId; 25] = [
@@ -312,6 +322,28 @@ fn bounds_json(bounds: Bounds<Pixels>) -> serde_json::Value {
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DragMode {
+    Char,
+    Segment { anchor_start: usize },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DragEdge {
+    Inside,
+    Left,
+    Right,
+}
+
+struct TextDragState {
+    field: FieldRef,
+    mode: DragMode,
+    progress: usize,
+    edge: DragEdge,
+    auto_scroll_epoch: u64,
+    auto_scroll_task: Option<Task<()>>,
+}
+
 pub(crate) struct AppView {
     pub(crate) model: SharedAppModel,
     pub(crate) slot: Arc<SidecarSlot>,
@@ -337,12 +369,27 @@ pub(crate) struct AppView {
     /// IME composition begins, restored together with the composition snapshot
     /// on cancel.
     host_select_all_before_composition: Option<bool>,
+    /// True after an explicit Cmd/Ctrl+A in the custom listen-host input:
+    /// the model keeps `host_select_all` set, but the whole-box accent is
+    /// replaced by the shared inline selection highlight.
+    pub(crate) host_select_all_inline: bool,
     field_focus: HashMap<TextFieldId, FocusHandle>,
     /// Caret / selection / IME composition state for text inputs.
     pub(crate) field_edits: HashMap<FieldRef, FieldEdit>,
     /// Last shaped line and bounds of each text input, used for click-to-carets
     /// and IME candidate-window positioning.
     pub(crate) field_geometries: HashMap<FieldRef, FieldGeometry>,
+    /// Fake-clock-compatible instant used as the zero point for caret blink
+    /// timestamps (`Duration` since this origin is passed to the pure blink
+    /// function).
+    blink_origin: std::time::Instant,
+    blink_reset_ms: u64,
+    blink_epoch: u64,
+    blink_timer_active: bool,
+    blink_task: Option<Task<()>>,
+    /// Whether the last painted frame drew the active field's caret.
+    pub(crate) caret_visible: bool,
+    drag: Option<TextDragState>,
     theme_state: ThemeState,
     appearance_sub: Option<Subscription>,
     appearance_window: Option<WindowId>,
@@ -382,6 +429,8 @@ pub(crate) struct AppView {
     #[cfg(feature = "acceptance")]
     simulated_system_appearance: Option<SystemAppearance>,
     #[cfg(feature = "acceptance")]
+    simulated_window_active: bool,
+    #[cfg(feature = "acceptance")]
     pub(crate) appearance_notifications: u64,
     #[cfg(feature = "acceptance")]
     pub(crate) render_count: u64,
@@ -414,6 +463,7 @@ impl AppView {
     pub(crate) fn new(cx: &mut Context<Self>, model: SharedAppModel, slot: Arc<SidecarSlot>) -> Self {
         let prefs_path = ui_prefs::default_path();
         let prefs = UiPrefs::load(&prefs_path);
+        let blink_origin = cx.background_executor().now();
         let mut field_focus = HashMap::new();
         for id in TEXT_FIELDS {
             field_focus.insert(id, cx.focus_handle().tab_stop(true));
@@ -447,9 +497,17 @@ impl AppView {
             settings_host_anchor_bounds: Rc::new(RefCell::new(None)),
             settings_host_dropdown_bounds: Rc::new(RefCell::new(None)),
             host_select_all_before_composition: None,
+            host_select_all_inline: false,
             field_focus,
             field_edits: HashMap::new(),
             field_geometries: HashMap::new(),
+            blink_origin,
+            blink_reset_ms: 0,
+            blink_epoch: 0,
+            blink_timer_active: false,
+            blink_task: None,
+            caret_visible: false,
+            drag: None,
             theme_state: ThemeState::new(prefs.theme, SystemAppearance::Light),
             appearance_sub: None,
             appearance_window: None,
@@ -477,6 +535,8 @@ impl AppView {
             icon_hints: Rc::new(RefCell::new(HashMap::new())),
             #[cfg(feature = "acceptance")]
             simulated_system_appearance: None,
+            #[cfg(feature = "acceptance")]
+            simulated_window_active: true,
             #[cfg(feature = "acceptance")]
             appearance_notifications: 0,
             #[cfg(feature = "acceptance")]
@@ -720,6 +780,21 @@ impl AppView {
         }
         #[cfg(not(feature = "acceptance"))]
         self.on_window_appearance_observed(appearance, cx);
+    }
+
+    /// Acceptance-only switch for window activation state. The offscreen
+    /// window is never active at the OS level, so this stands in for
+    /// `Window::is_window_active()` in the acceptance build only.
+    #[cfg(feature = "acceptance")]
+    pub(crate) fn simulate_window_active(
+        &mut self,
+        active: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.simulated_window_active = active;
+        self.sync_actual_focus(window, cx);
+        cx.notify();
     }
 
     /// Change the persisted preference (跟随系统 / 浅色 / 深色). Forced themes
@@ -1116,20 +1191,127 @@ impl AppView {
         self.cancel_field_composition(field, window)
     }
 
+    fn window_is_active(&self, window: &Window) -> bool {
+        #[cfg(feature = "acceptance")]
+        {
+            let _ = window;
+            self.simulated_window_active
+        }
+        #[cfg(not(feature = "acceptance"))]
+        {
+            window.is_window_active()
+        }
+    }
+
+    fn blink_eligible(&self, window: &Window) -> bool {
+        self.window_is_active(window)
+            && self
+                .active_field_ref()
+                .is_some_and(|field| self.field_ref_focus(field).is_focused(window))
+    }
+
+    /// Current blink brightness for the focused field at executor time `now`.
+    pub(crate) fn caret_blink_bright_at(&self, now: std::time::Instant) -> bool {
+        let now_ms = now
+            .saturating_duration_since(self.blink_origin)
+            .as_millis() as u64;
+        text_edit::caret_blink_bright(self.blink_reset_ms, now_ms)
+    }
+
+    pub(crate) fn caret_should_paint_at(&self, window: &Window, now: std::time::Instant) -> bool {
+        self.window_is_active(window) && self.caret_blink_bright_at(now)
+    }
+
+    fn stop_caret_blink(&mut self) {
+        self.blink_epoch = self.blink_epoch.wrapping_add(1);
+        self.blink_timer_active = false;
+        self.blink_task = None;
+        self.caret_visible = false;
+    }
+
+    /// Restart the bright half of the caret blink cycle and its single timer.
+    /// Only call while the active input is focused and the window active;
+    /// otherwise any timer is stopped.
+    fn reset_caret_blink(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.blink_eligible(window) {
+            self.stop_caret_blink();
+            return;
+        }
+        let now = cx.background_executor().now();
+        self.blink_reset_ms = now
+            .saturating_duration_since(self.blink_origin)
+            .as_millis() as u64;
+        self.blink_epoch = self.blink_epoch.wrapping_add(1);
+        let epoch = self.blink_epoch;
+        self.blink_timer_active = true;
+        self.blink_task = None;
+        let task = cx.spawn(async move |this, cx| {
+            loop {
+                let timer = cx
+                    .background_executor()
+                    .timer(Duration::from_millis(text_edit::CARET_BLINK_HALF_PERIOD_MS));
+                timer.await;
+                let keep = this.update_in(cx, |view, window, cx| {
+                    view.on_caret_blink_timer(epoch, window, cx)
+                });
+                if !matches!(keep, Ok(true)) {
+                    break;
+                }
+            }
+        });
+        self.blink_task = Some(task);
+    }
+
+    fn on_caret_blink_timer(
+        &mut self,
+        epoch: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.blink_epoch != epoch {
+            return false;
+        }
+        if !self.blink_eligible(window) {
+            // Do not drop `blink_task` from inside the task itself; clearing
+            // the active flag lets the next sync/focus restart cleanly.
+            self.blink_epoch = self.blink_epoch.wrapping_add(1);
+            self.blink_timer_active = false;
+            self.caret_visible = false;
+            cx.notify();
+            return false;
+        }
+        cx.notify();
+        true
+    }
+
     /// Reconcile the logical active field with the window's real keyboard
     /// focus. Clicking a non-input control (for example a History request row)
     /// moves keyboard focus without changing `focused_field`, so without this
     /// check the field kept its focus ring, composition underline, marked
     /// range and stale input-handler state.
-    fn sync_actual_focus(&mut self, window: &mut Window) {
-        let window_active = window.is_window_active();
+    fn sync_actual_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let window_active = self.window_is_active(window);
+        let activated = !self.last_window_active && window_active;
         let deactivated = self.last_window_active && !window_active;
         self.last_window_active = window_active;
+        if let Some(drag_field) = self.drag.as_ref().map(|drag| drag.field) {
+            let active_and_focused = self.active_field_ref() == Some(drag_field)
+                && self.field_ref_focus(drag_field).is_focused(window);
+            if deactivated || !active_and_focused {
+                self.end_drag();
+            }
+        }
         let Some(field) = self.active_field_ref() else {
+            if self.blink_timer_active || self.blink_task.is_some() {
+                self.stop_caret_blink();
+            } else {
+                self.caret_visible = false;
+            }
             return;
         };
         if !self.field_ref_focus(field).is_focused(window) {
             self.cancel_field_composition(field, Some(window));
+            self.end_drag();
             match field {
                 FieldRef::Text(id) => {
                     if self.focused_field == Some(id) {
@@ -1142,11 +1324,24 @@ impl AppView {
                     }
                 }
             }
+            self.stop_caret_blink();
         } else if deactivated {
             // Losing window activation cancels unconfirmed composition; keep
             // the field focused so returning can continue from the restored
             // text and selection.
             self.cancel_field_composition(field, Some(window));
+            self.end_drag();
+            self.stop_caret_blink();
+        } else if activated {
+            self.reset_caret_blink(window, cx);
+        } else if window_active {
+            if !self.blink_timer_active {
+                self.reset_caret_blink(window, cx);
+            }
+        } else if self.blink_timer_active || self.blink_task.is_some() {
+            self.stop_caret_blink();
+        } else {
+            self.caret_visible = false;
         }
     }
 
@@ -1189,6 +1384,46 @@ impl AppView {
         let x = position.x - geometry.bounds.left() + geometry.scroll_x;
         let index = line.closest_index_for_x(x);
         Some(text_edit::clamp_boundary(&value, index))
+    }
+
+    /// Byte offset of the character glyph under `position` (used by
+    /// double-click word selection). Unlike caret placement this chooses the
+    /// glyph containing the horizontal point, not the nearest glyph boundary.
+    fn char_start_for_field_point(
+        &self,
+        field: FieldRef,
+        value: &str,
+        position: Point<Pixels>,
+        window: &Window,
+    ) -> Option<usize> {
+        if value.is_empty() {
+            return Some(0);
+        }
+        let geometry = self.field_geometries.get(&field)?;
+        let x = position.x - geometry.bounds.left() + geometry.scroll_x;
+        let (boundary, boundary_x) = if geometry.value == value {
+            let boundary =
+                text_edit::clamp_boundary(value, geometry.line.closest_index_for_x(x));
+            (boundary, geometry.line.x_for_index(boundary))
+        } else {
+            let mut run = geometry.run.clone();
+            run.len = value.len();
+            let line = window.text_system().shape_line(
+                value.to_string().into(),
+                geometry.font_size,
+                &[run],
+                None,
+            );
+            let boundary = text_edit::clamp_boundary(value, line.closest_index_for_x(x));
+            (boundary, line.x_for_index(boundary))
+        };
+        if boundary >= value.len() {
+            Some(text_edit::prev_boundary(value, value.len()))
+        } else if x < boundary_x && boundary > 0 {
+            Some(text_edit::prev_boundary(value, boundary))
+        } else {
+            Some(boundary)
+        }
     }
 
     fn replace_field_range_model(
@@ -1242,6 +1477,7 @@ impl AppView {
         }
         self.host_select_all_before_composition = None;
         self.notify_field_text_changed(field, window);
+        self.reset_caret_blink(window, cx);
         cx.notify();
     }
 
@@ -1254,6 +1490,10 @@ impl AppView {
         cx: &mut Context<Self>,
     ) {
         self.sync_field_edit(field);
+        let before = self
+            .field_edits
+            .get(&field)
+            .map(|edit| (edit.selected_range.clone(), edit.reversed));
         if let Some(edit) = self.field_edits.get_mut(&field) {
             if extend_selection {
                 edit.select_to(offset);
@@ -1261,6 +1501,10 @@ impl AppView {
                 edit.set_caret(offset);
             }
         }
+        let after = self
+            .field_edits
+            .get(&field)
+            .map(|edit| (edit.selected_range.clone(), edit.reversed));
         if field == FieldRef::Text(TextFieldId::SettingsHost) {
             let cursor = self
                 .field_edits
@@ -1272,6 +1516,9 @@ impl AppView {
                 .settings
                 .form
                 .set_listen_host_cursor(cursor);
+        }
+        if before != after {
+            self.reset_caret_blink(window, cx);
         }
         self.notify_field_selection_changed(field, window);
         cx.notify();
@@ -1287,32 +1534,45 @@ impl AppView {
         let key = event.keystroke.key.as_str();
         let modifiers = event.keystroke.modifiers;
         self.sync_field_edit(field);
-        let Some((text_len, selected, cursor, has_selection)) = self.field_edits.get(&field).map(
-            |e| {
+        let Some((text_len, selected, cursor, has_selection, text)) =
+            self.field_edits.get(&field).map(|e| {
                 (
                     e.text.len(),
                     e.selected_range.clone(),
                     e.cursor_offset(),
                     !e.selected_range.is_empty(),
+                    e.text.clone(),
                 )
-            },
-        ) else {
+            })
+        else {
             return false;
         };
 
-        // Cmd shortcuts on macOS, Ctrl elsewhere; Ctrl+Alt is AltGr text input.
-        let command_modifier = modifiers.platform || (modifiers.control && !modifiers.alt);
-        if command_modifier && !modifiers.shift {
-            match key {
-                "a" => {
+        let action = text_edit::map_edit_key(
+            edit_platform(),
+            key,
+            text_edit::EditModifiers {
+                shift: modifiers.shift,
+                control: modifiers.control,
+                alt: modifiers.alt,
+                platform: modifiers.platform,
+            },
+        );
+        if let Some(action) = action {
+            use text_edit::{Direction, EditAction, MoveKind};
+            match action {
+                EditAction::SelectAll => {
                     if let Some(edit) = self.field_edits.get_mut(&field) {
                         edit.select_all();
                     }
+                    self.host_select_all_inline =
+                        field == FieldRef::Text(TextFieldId::SettingsHost);
                     self.notify_field_selection_changed(field, window);
+                    self.reset_caret_blink(window, cx);
                     cx.notify();
                     return true;
                 }
-                "c" => {
+                EditAction::Copy => {
                     if let Some(text) = self
                         .field_edits
                         .get(&field)
@@ -1322,7 +1582,7 @@ impl AppView {
                     }
                     return true;
                 }
-                "x" => {
+                EditAction::Cut => {
                     if let Some(text) = self
                         .field_edits
                         .get(&field)
@@ -1333,7 +1593,7 @@ impl AppView {
                     }
                     return true;
                 }
-                "v" => {
+                EditAction::Paste => {
                     if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
                         let text = text_edit::sanitize_single_line_input(&text);
                         if !text.is_empty() {
@@ -1342,74 +1602,86 @@ impl AppView {
                     }
                     return true;
                 }
-                _ => {}
+                EditAction::Move {
+                    kind,
+                    direction,
+                    extend,
+                } => {
+                    let left = direction == Direction::Left;
+                    let target = match kind {
+                        MoveKind::Line => {
+                            if left {
+                                0
+                            } else {
+                                text_len
+                            }
+                        }
+                        MoveKind::Char => {
+                            if extend {
+                                if left {
+                                    text_edit::prev_boundary(&text, cursor)
+                                } else {
+                                    text_edit::next_boundary(&text, cursor)
+                                }
+                            } else if has_selection {
+                                if left {
+                                    selected.start
+                                } else {
+                                    selected.end
+                                }
+                            } else if left {
+                                text_edit::prev_boundary(&text, cursor)
+                            } else {
+                                text_edit::next_boundary(&text, cursor)
+                            }
+                        }
+                        MoveKind::Segment => {
+                            if !extend && has_selection {
+                                if left {
+                                    selected.start
+                                } else {
+                                    selected.end
+                                }
+                            } else {
+                                text_edit::segment_move_target(&text, cursor, !left)
+                            }
+                        }
+                    };
+                    self.move_field_caret(field, target, extend, window, cx);
+                    return true;
+                }
+                EditAction::DeleteChar(direction) => {
+                    let range = if has_selection {
+                        selected
+                    } else if direction == Direction::Left {
+                        text_edit::prev_boundary(&text, cursor)..cursor
+                    } else {
+                        cursor..text_edit::next_boundary(&text, cursor)
+                    };
+                    if !range.is_empty() {
+                        self.replace_field_edit_range(field, Some(range), "", window, cx);
+                    }
+                    return true;
+                }
+                EditAction::DeleteSegment(direction) => {
+                    let range = if has_selection {
+                        selected
+                    } else {
+                        text_edit::segment_delete_range(
+                            &text,
+                            cursor,
+                            direction == Direction::Left,
+                        )
+                    };
+                    if !range.is_empty() {
+                        self.replace_field_edit_range(field, Some(range), "", window, cx);
+                    }
+                    return true;
+                }
             }
         }
 
         match key {
-            "backspace" | "delete" => {
-                let range = if has_selection {
-                    selected
-                } else if key == "backspace" {
-                    let prev = self
-                        .field_edits
-                        .get(&field)
-                        .map(|e| e.previous_boundary(cursor))
-                        .unwrap_or(cursor);
-                    prev..cursor
-                } else {
-                    let next = self
-                        .field_edits
-                        .get(&field)
-                        .map(|e| e.next_boundary(cursor))
-                        .unwrap_or(text_len);
-                    cursor..next
-                };
-                if !range.is_empty() {
-                    self.replace_field_edit_range(field, Some(range), "", window, cx);
-                }
-                return true;
-            }
-            "left" | "right" | "home" | "end" => {
-                let extend = modifiers.shift;
-                let line_start = key == "home" || (command_modifier && key == "left");
-                let line_end = key == "end" || (command_modifier && key == "right");
-                let target = if line_start {
-                    0
-                } else if line_end {
-                    text_len
-                } else if extend {
-                    self.field_edits
-                        .get(&field)
-                        .map(|e| {
-                            if key == "left" {
-                                e.previous_boundary(e.cursor_offset())
-                            } else {
-                                e.next_boundary(e.cursor_offset())
-                            }
-                        })
-                        .unwrap_or(cursor)
-                } else if has_selection {
-                    if key == "left" {
-                        selected.start
-                    } else {
-                        selected.end
-                    }
-                } else {
-                    self.field_edits
-                        .get(&field)
-                        .map(|e| {
-                            if key == "left" {
-                                e.previous_boundary(e.cursor_offset())
-                            } else {
-                                e.next_boundary(e.cursor_offset())
-                            }
-                        })
-                        .unwrap_or(cursor)
-                };
-                self.move_field_caret(field, target, extend, window, cx);
-                return true;
-            }
             "enter" | "escape" | "tab" | "up" | "down" => return false,
             _ => {}
         }
@@ -1447,53 +1719,99 @@ impl AppView {
         id: TextFieldId,
         position: Point<Pixels>,
         extend_selection: bool,
+        click_count: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.focus_field_impl(id, Some((position, extend_selection)), window, cx);
+        self.focus_field_impl(
+            id,
+            Some((position, extend_selection, click_count)),
+            window,
+            cx,
+        );
     }
 
     fn focus_field_impl(
         &mut self,
         id: TextFieldId,
-        caret_from_point: Option<(Point<Pixels>, bool)>,
+        caret_from_point: Option<(Point<Pixels>, bool, usize)>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let field = FieldRef::Text(id);
+        self.end_drag();
+        self.host_select_all_inline = false;
         let previous = self.active_field_ref();
         if let Some(prev) = previous {
             self.cancel_field_composition(prev, Some(window));
         }
         let was_active = previous == Some(field);
-        let caret_offset = caret_from_point.and_then(|(position, _)| {
-            self.index_for_field_point(field, position, window)
-        });
         let extend_selection = caret_from_point
-            .map(|(_, extend)| extend)
+            .map(|(_, extend, _)| extend)
             .unwrap_or(false);
+        let click_count = caret_from_point.map(|(_, _, count)| count).unwrap_or(0);
+        let double_click = caret_from_point.is_some() && click_count == 2;
         self.frp_address_focused = None;
         self.focused_field = Some(id);
         let value = self.model.borrow().field_text(id);
-        if let Some(offset) = caret_offset {
+        let mut drag_start: Option<(DragMode, usize)> = None;
+        let mut host_cursor: Option<usize> = None;
+
+        if let Some((position, _, _)) = caret_from_point {
+            let double_target = if double_click && !value.is_empty() {
+                let char_start = self
+                    .char_start_for_field_point(field, &value, position, window)
+                    .unwrap_or_else(|| {
+                        let boundary = self
+                            .index_for_field_point(field, position, window)
+                            .unwrap_or(value.len());
+                        if boundary >= value.len() {
+                            text_edit::prev_boundary(&value, value.len())
+                        } else {
+                            boundary
+                        }
+                    });
+                text_edit::segment_for_char_start(&value, char_start)
+                    .map(|segment| (segment, char_start))
+            } else {
+                None
+            };
+            let normal_offset = (!double_click).then(|| {
+                self.index_for_field_point(field, position, window)
+                    .unwrap_or(value.len())
+            });
             let edit = self
                 .field_edits
                 .entry(field)
                 .or_insert_with(|| FieldEdit::new(&value));
             edit.sync(&value);
             edit.clear_composition();
-            if extend_selection && was_active {
-                edit.select_to(offset);
+            if double_click && !value.is_empty() {
+                if let Some((segment, char_start)) = double_target {
+                    edit.selected_range = segment.clone();
+                    edit.reversed = false;
+                    drag_start = Some((
+                        DragMode::Segment {
+                            anchor_start: segment.start,
+                        },
+                        char_start,
+                    ));
+                } else {
+                    edit.set_caret(0);
+                }
             } else {
-                edit.set_caret(offset);
+                let offset = normal_offset.unwrap_or(value.len());
+                if extend_selection && was_active {
+                    edit.select_to(offset);
+                } else {
+                    edit.set_caret(offset);
+                }
+                if !double_click {
+                    drag_start = Some((DragMode::Char, edit.cursor_offset()));
+                }
             }
             if id == TextFieldId::SettingsHost {
-                let cursor = edit.cursor_offset();
-                self.model
-                    .borrow_mut()
-                    .settings
-                    .form
-                    .set_listen_host_cursor(cursor);
+                host_cursor = Some(edit.cursor_offset());
             }
         } else if id == TextFieldId::SettingsHost {
             let (select_all, cursor) = {
@@ -1511,12 +1829,339 @@ impl AppView {
             // Programmatic focus starts editing at the end of existing text.
             self.field_edits.insert(field, FieldEdit::new(&value));
         }
+        if let Some(cursor) = host_cursor {
+            self.model
+                .borrow_mut()
+                .settings
+                .form
+                .set_listen_host_cursor(cursor);
+        }
         let handle = self.field_focus(id);
         window.focus(&handle, cx);
+        if let Some((mode, progress)) = drag_start {
+            self.drag = Some(TextDragState {
+                field,
+                mode,
+                progress,
+                edge: DragEdge::Inside,
+                auto_scroll_epoch: 0,
+                auto_scroll_task: None,
+            });
+        }
+        self.reset_caret_blink(window, cx);
         self.notify_field_selection_changed(field, window);
         self.model.borrow_mut().on_field_focused(id);
         self.flush_model_requests(cx);
         cx.notify();
+    }
+
+    fn end_drag(&mut self) {
+        self.drag = None;
+    }
+
+    pub(crate) fn is_dragging_field(&self, field: FieldRef) -> bool {
+        self.drag.as_ref().is_some_and(|drag| drag.field == field)
+    }
+
+    fn cancel_drag_auto_scroll(drag: &mut TextDragState) {
+        drag.auto_scroll_epoch = drag.auto_scroll_epoch.wrapping_add(1);
+        drag.auto_scroll_task = None;
+    }
+
+    /// Last visible character boundary on the left/right edge of the text
+    /// viewport, used as the initial active end when a drag exits the input.
+    fn drag_visible_edge_boundary(
+        &self,
+        field: FieldRef,
+        value: &str,
+        forward: bool,
+        window: &Window,
+    ) -> Option<usize> {
+        let geometry = self.field_geometries.get(&field)?;
+        if value.is_empty() {
+            return Some(0);
+        }
+        let scroll_x = geometry.scroll_x.as_f32();
+        let visible_width =
+            (geometry.bounds.size.width.as_f32() - TEXT_CARET_PAINT_WIDTH).max(0.0);
+        let compute = |line: &ShapedLine| -> usize {
+            let boundaries = value
+                .char_indices()
+                .map(|(index, _)| index)
+                .chain(std::iter::once(value.len()));
+            if forward {
+                let limit = scroll_x + visible_width;
+                let mut chosen = 0;
+                for boundary in boundaries {
+                    let x = line.x_for_index(boundary).as_f32();
+                    if x <= limit + 0.01 {
+                        chosen = boundary;
+                    } else {
+                        break;
+                    }
+                }
+                chosen
+            } else {
+                for boundary in boundaries {
+                    let x = line.x_for_index(boundary).as_f32();
+                    if x >= scroll_x - 0.01 {
+                        return boundary;
+                    }
+                }
+                value.len()
+            }
+        };
+        if geometry.value == value {
+            Some(compute(&geometry.line))
+        } else {
+            let mut run = geometry.run.clone();
+            run.len = value.len();
+            let line = window.text_system().shape_line(
+                value.to_string().into(),
+                geometry.font_size,
+                &[run],
+                None,
+            );
+            Some(compute(&line))
+        }
+    }
+
+    fn apply_drag_selection(
+        &mut self,
+        field: FieldRef,
+        mode: DragMode,
+        progress: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.sync_field_edit(field);
+        let value = self.field_ref_value(field);
+        let Some(before) = self
+            .field_edits
+            .get(&field)
+            .map(|edit| (edit.selected_range.clone(), edit.reversed, edit.cursor_offset()))
+        else {
+            return;
+        };
+        match mode {
+            DragMode::Char => {
+                if let Some(edit) = self.field_edits.get_mut(&field) {
+                    edit.select_to(progress);
+                }
+            }
+            DragMode::Segment { anchor_start } => {
+                if let Some((range, reversed)) =
+                    text_edit::segment_drag_selection(&value, anchor_start, progress)
+                {
+                    if let Some(edit) = self.field_edits.get_mut(&field) {
+                        edit.selected_range = range;
+                        edit.reversed = reversed;
+                    }
+                }
+            }
+        }
+        let Some(after) = self
+            .field_edits
+            .get(&field)
+            .map(|edit| (edit.selected_range.clone(), edit.reversed, edit.cursor_offset()))
+        else {
+            return;
+        };
+        if before == after {
+            return;
+        }
+        if field == FieldRef::Text(TextFieldId::SettingsHost) {
+            let cursor = after.2;
+            self.model
+                .borrow_mut()
+                .settings
+                .form
+                .set_listen_host_cursor(cursor);
+        }
+        self.reset_caret_blink(window, cx);
+        self.notify_field_selection_changed(field, window);
+        cx.notify();
+    }
+
+    fn on_drag_auto_scroll_timer(
+        &mut self,
+        field: FieldRef,
+        edge: DragEdge,
+        epoch: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(drag) = self.drag.as_mut() else {
+            return false;
+        };
+        if drag.field != field || drag.auto_scroll_epoch != epoch || drag.edge != edge {
+            return false;
+        }
+        let mode = drag.mode;
+        let progress = drag.progress;
+        self.sync_field_edit(field);
+        let value = self.field_ref_value(field);
+        let next = if edge == DragEdge::Right {
+            text_edit::next_boundary(&value, progress)
+        } else {
+            text_edit::prev_boundary(&value, progress)
+        };
+        if next == progress {
+            return false;
+        }
+        if let Some(drag) = self.drag.as_mut() {
+            drag.progress = next;
+        }
+        self.apply_drag_selection(field, mode, next, window, cx);
+        if edge == DragEdge::Left {
+            next > 0
+        } else {
+            next < value.len()
+        }
+    }
+
+    fn start_drag_auto_scroll(
+        &mut self,
+        field: FieldRef,
+        edge: DragEdge,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(drag) = self.drag.as_mut() else {
+            return;
+        };
+        drag.auto_scroll_epoch = drag.auto_scroll_epoch.wrapping_add(1);
+        let epoch = drag.auto_scroll_epoch;
+        drag.auto_scroll_task = None;
+        let task = cx.spawn(async move |this, cx| {
+            loop {
+                let timer = cx
+                    .background_executor()
+                    .timer(Duration::from_millis(50));
+                timer.await;
+                let keep = this.update_in(cx, |view, window, cx| {
+                    view.on_drag_auto_scroll_timer(field, edge, epoch, window, cx)
+                });
+                if !matches!(keep, Ok(true)) {
+                    break;
+                }
+            }
+        });
+        if let Some(drag) = self.drag.as_mut() {
+            if drag.field == field && drag.auto_scroll_epoch == epoch {
+                drag.auto_scroll_task = Some(task);
+            }
+        }
+    }
+
+    fn update_drag_for_pointer(
+        &mut self,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((field, mode)) = self.drag.as_ref().map(|drag| (drag.field, drag.mode)) else {
+            return;
+        };
+        let Some(bounds) = self
+            .field_geometries
+            .get(&field)
+            .map(|geometry| geometry.bounds)
+        else {
+            return;
+        };
+        let edge = if position.x < bounds.left() {
+            DragEdge::Left
+        } else if position.x > bounds.right() {
+            DragEdge::Right
+        } else {
+            DragEdge::Inside
+        };
+        if edge == DragEdge::Inside {
+            let progress = match mode {
+                DragMode::Char => self.index_for_field_point(field, position, window),
+                DragMode::Segment { .. } => {
+                    let value = self.field_ref_value(field);
+                    self.char_start_for_field_point(field, &value, position, window)
+                }
+            };
+            let Some(progress) = progress else {
+                return;
+            };
+            if let Some(drag) = self.drag.as_mut() {
+                if drag.edge != DragEdge::Inside {
+                    Self::cancel_drag_auto_scroll(drag);
+                    drag.edge = DragEdge::Inside;
+                }
+                drag.progress = progress;
+            }
+            self.apply_drag_selection(field, mode, progress, window, cx);
+            return;
+        }
+        // Outside the input horizontally: wait for the auto-scroll timer.
+        if self
+            .drag
+            .as_ref()
+            .is_some_and(|drag| drag.edge == edge)
+        {
+            return;
+        }
+        let value = self.field_ref_value(field);
+        if value.is_empty() {
+            if let Some(drag) = self.drag.as_mut() {
+                Self::cancel_drag_auto_scroll(drag);
+                drag.edge = edge;
+            }
+            return;
+        }
+        let Some(boundary) =
+            self.drag_visible_edge_boundary(field, &value, edge == DragEdge::Right, window)
+        else {
+            return;
+        };
+        let progress = match mode {
+            DragMode::Char => boundary,
+            DragMode::Segment { .. } => {
+                text_edit::segment_edge_target(&value, boundary, edge == DragEdge::Right)
+            }
+        };
+        if let Some(drag) = self.drag.as_mut() {
+            Self::cancel_drag_auto_scroll(drag);
+            drag.edge = edge;
+            drag.progress = progress;
+        }
+        self.apply_drag_selection(field, mode, progress, window, cx);
+        self.start_drag_auto_scroll(field, edge, cx);
+    }
+
+    /// Capture-phase window mouse-move handler registered while dragging.
+    pub(crate) fn on_drag_window_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.drag.is_none() {
+            return;
+        }
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.end_drag();
+            cx.notify();
+            return;
+        }
+        self.update_drag_for_pointer(event.position, window, cx);
+    }
+
+    /// Capture-phase window mouse-up handler registered while dragging.
+    pub(crate) fn on_drag_window_mouse_up(
+        &mut self,
+        event: &MouseUpEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.button == MouseButton::Left && self.drag.is_some() {
+            self.end_drag();
+            cx.notify();
+        }
     }
 
     pub(crate) fn on_field_key(
@@ -1649,6 +2294,8 @@ impl AppView {
     }
 
     fn focus_profile_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.end_drag();
+        self.stop_caret_blink();
         if self.profile_dialog_return_focus.is_none() {
             self.profile_dialog_return_focus = self.focused_field.take();
         }
@@ -1777,11 +2424,13 @@ impl AppView {
         };
         if changed {
             self.reset_workspace_scroll();
+            self.end_drag();
             if let Some(field) = self.active_field_ref() {
                 self.cancel_field_composition(field, None);
             }
             self.frp_address_focused = None;
             self.focused_field = None;
+            self.stop_caret_blink();
         }
         self.send_auto_refresh_specs(cx, specs);
         cx.notify();
@@ -2368,13 +3017,14 @@ pub(crate) fn frp_history_key(
         field: FrpAddressField,
         position: Point<Pixels>,
         extend_selection: bool,
+        click_count: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.focus_frp_address_impl(
             index,
             field,
-            Some((position, extend_selection)),
+            Some((position, extend_selection, click_count)),
             window,
             cx,
         );
@@ -2384,36 +3034,78 @@ pub(crate) fn frp_history_key(
         &mut self,
         index: usize,
         field: FrpAddressField,
-        caret_from_point: Option<(Point<Pixels>, bool)>,
+        caret_from_point: Option<(Point<Pixels>, bool, usize)>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let field_ref = FieldRef::FrpAddress { index, field };
+        self.end_drag();
         let previous = self.active_field_ref();
         if let Some(prev) = previous {
             self.cancel_field_composition(prev, Some(window));
         }
         let was_active = previous == Some(field_ref);
-        let caret_offset = caret_from_point.and_then(|(position, _)| {
-            self.index_for_field_point(field_ref, position, window)
-        });
         let extend_selection = caret_from_point
-            .map(|(_, extend)| extend)
+            .map(|(_, extend, _)| extend)
             .unwrap_or(false);
+        let click_count = caret_from_point.map(|(_, _, count)| count).unwrap_or(0);
+        let double_click = caret_from_point.is_some() && click_count == 2;
         self.focused_field = None;
         self.frp_address_focused = Some((index, field));
         let value = self.model.borrow().frp.address_text(index, field);
-        if let Some(offset) = caret_offset {
+        let mut drag_start: Option<(DragMode, usize)> = None;
+        if let Some((position, _, _)) = caret_from_point {
+            let double_target = if double_click && !value.is_empty() {
+                let char_start = self
+                    .char_start_for_field_point(field_ref, &value, position, window)
+                    .unwrap_or_else(|| {
+                        let boundary = self
+                            .index_for_field_point(field_ref, position, window)
+                            .unwrap_or(value.len());
+                        if boundary >= value.len() {
+                            text_edit::prev_boundary(&value, value.len())
+                        } else {
+                            boundary
+                        }
+                    });
+                text_edit::segment_for_char_start(&value, char_start)
+                    .map(|segment| (segment, char_start))
+            } else {
+                None
+            };
+            let normal_offset = (!double_click).then(|| {
+                self.index_for_field_point(field_ref, position, window)
+                    .unwrap_or(value.len())
+            });
             let edit = self
                 .field_edits
                 .entry(field_ref)
                 .or_insert_with(|| FieldEdit::new(&value));
             edit.sync(&value);
             edit.clear_composition();
-            if extend_selection && was_active {
-                edit.select_to(offset);
+            if double_click && !value.is_empty() {
+                if let Some((segment, char_start)) = double_target {
+                    edit.selected_range = segment.clone();
+                    edit.reversed = false;
+                    drag_start = Some((
+                        DragMode::Segment {
+                            anchor_start: segment.start,
+                        },
+                        char_start,
+                    ));
+                } else {
+                    edit.set_caret(0);
+                }
             } else {
-                edit.set_caret(offset);
+                let offset = normal_offset.unwrap_or(value.len());
+                if extend_selection && was_active {
+                    edit.select_to(offset);
+                } else {
+                    edit.set_caret(offset);
+                }
+                if !double_click {
+                    drag_start = Some((DragMode::Char, edit.cursor_offset()));
+                }
             }
         } else {
             self.field_edits.insert(field_ref, FieldEdit::new(&value));
@@ -2421,6 +3113,17 @@ pub(crate) fn frp_history_key(
         if let Some(handle) = self.frp_address_focus_handles.get(&field).cloned() {
             window.focus(&handle, cx);
         }
+        if let Some((mode, progress)) = drag_start {
+            self.drag = Some(TextDragState {
+                field: field_ref,
+                mode,
+                progress,
+                edge: DragEdge::Inside,
+                auto_scroll_epoch: 0,
+                auto_scroll_task: None,
+            });
+        }
+        self.reset_caret_blink(window, cx);
         self.notify_field_selection_changed(field_ref, window);
         cx.notify();
     }
@@ -3086,6 +3789,7 @@ pub(crate) fn frp_history_key(
                 "value": value,
                 "selected_range": null,
                 "marked_range": null,
+                "caret_visible": self.caret_visible,
             });
         };
         let selected_utf16 = text_edit::byte_range_to_utf16_range(&value, edit.selected_range.clone());
@@ -3138,6 +3842,7 @@ pub(crate) fn frp_history_key(
             "cursor_offset": edit.cursor_offset(),
             "marked_range": edit.marked_range.as_ref().map(|r| vec![r.start, r.end]),
             "marked_utf16": marked_utf16.map(|r| vec![r.start, r.end]),
+            "caret_visible": self.caret_visible,
             "geometry": geometry,
         })
     }
@@ -3233,6 +3938,7 @@ impl EntityInputHandler for AppView {
         // click outside the input) without delivering a committed candidate.
         // Cancel the pre-edit so raw composing text never becomes model text.
         if self.cancel_field_composition(field, Some(window)) {
+            self.reset_caret_blink(window, cx);
             cx.notify();
         }
     }
@@ -3261,6 +3967,7 @@ impl EntityInputHandler for AppView {
         }
         self.host_select_all_before_composition = None;
         self.notify_field_text_changed(field, window);
+        self.reset_caret_blink(window, cx);
         cx.notify();
     }
 
@@ -3280,6 +3987,7 @@ impl EntityInputHandler for AppView {
         if sanitized.is_empty() {
             // IME cleared the composition without committing a candidate.
             if self.cancel_field_composition(field, Some(window)) {
+                self.reset_caret_blink(window, cx);
                 cx.notify();
             }
             return;
@@ -3315,6 +4023,7 @@ impl EntityInputHandler for AppView {
             edit.reversed = false;
         }
         self.notify_field_text_changed(field, window);
+        self.reset_caret_blink(window, cx);
         cx.notify();
     }
 
@@ -3381,9 +4090,29 @@ impl EntityInputHandler for AppView {
             &value,
             text_edit::utf16_range_to_byte_range(&value, range_utf16),
         );
+        let before = self
+            .field_edits
+            .get(&field)
+            .map(|edit| (edit.selected_range.clone(), edit.reversed));
         if let Some(edit) = self.field_edits.get_mut(&field) {
             edit.selected_range = range;
             edit.reversed = false;
+        }
+        let after = self
+            .field_edits
+            .get(&field)
+            .map(|edit| (edit.selected_range.clone(), edit.reversed, edit.cursor_offset()));
+        if let (Some(before), Some(after)) = (before, after) {
+            if (before.0, before.1) != (after.0.clone(), after.1) {
+                if field == FieldRef::Text(TextFieldId::SettingsHost) {
+                    self.model
+                        .borrow_mut()
+                        .settings
+                        .form
+                        .set_listen_host_cursor(after.2);
+                }
+                self.reset_caret_blink(window, cx);
+            }
         }
         self.notify_field_selection_changed(field, window);
         cx.notify();
@@ -3413,8 +4142,9 @@ impl Render for AppView {
             // longer rendered (closed menus/panels, navigated-away screens).
             self.control_bounds.borrow_mut().clear();
         }
+        self.caret_visible = false;
         self.ensure_appearance_observer(window, cx);
-        self.sync_actual_focus(window);
+        self.sync_actual_focus(window, cx);
         self.sync_active_field_edit();
         self.persist_notifications_if_needed();
         let reveal_more = self.apply_pending_row_reveal();

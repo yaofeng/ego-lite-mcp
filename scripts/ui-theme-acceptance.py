@@ -177,6 +177,21 @@ class Driver:
     def click(self, x, y):
         return self.cmd("click %.1f %.1f" % (x, y))
 
+    def mousedown(self, x, y, click_count=1, modifiers=()):
+        parts = ["mousedown", "%.2f" % x, "%.2f" % y, str(click_count)] + list(modifiers)
+        return self.cmd(" ".join(parts))
+
+    def dragmove(self, x, y, modifiers=()):
+        parts = ["dragmove", "%.2f" % x, "%.2f" % y] + list(modifiers)
+        return self.cmd(" ".join(parts))
+
+    def mouseup(self, x, y, modifiers=()):
+        parts = ["mouseup", "%.2f" % x, "%.2f" % y] + list(modifiers)
+        return self.cmd(" ".join(parts))
+
+    def simulate_window_active(self, active):
+        return self.cmd("simulate-window-active " + ("active" if active else "inactive"))
+
     def scroll(self, x, y, dy):
         return self.cmd("scroll %.1f %.1f %.1f" % (x, y, dy))
 
@@ -3074,6 +3089,854 @@ class Runner:
                        and "shu" not in json.dumps(params, ensure_ascii=False),
                        {"requests": reqs, "allowed_domains": params.get("allowed_domains"),
                         "wizard_domains": wizard.get("allowed_domains")})
+        finally:
+            d.quit()
+
+    PPY51_PATHS = ("settings-port", "history-filter", "frp-external", "custom-host")
+    PPY51_FOCUS = {
+        "settings-port": "focus settings-port",
+        "history-filter": "focus audit-tool",
+        "frp-external": "focus-frp 0 host",
+        "custom-host": "focus settings-host",
+    }
+    PPY51_FIELD = {
+        "settings-port": "settings-port",
+        "history-filter": "audit-tool",
+        "frp-external": "frp-address-host-0",
+        "custom-host": "settings-host",
+    }
+    PPY51_LONG_TEXT = "abcdefghijklmnopqrstuvwxyz0123456789" * 2
+    PPY51_SEGMENT_TEXT = "https://example.com:8080/x-y_z"
+    PPY51_DOUBLE_CLICK_TEXT = "ab-1.cd"
+
+    @staticmethod
+    def _ppy51_text_input(d):
+        return ((d.state().get("theme") or {}).get("text_input") or {})
+
+    @staticmethod
+    def _ppy51_bounds(d, start_utf16, end_utf16):
+        return (d.cmd("ime bounds %d %d" % (start_utf16, end_utf16)).get("bounds") or {})
+
+    def _ppy51_start_path(self, fixture, kind, tag):
+        screen = {
+            "settings-port": "settings",
+            "history-filter": "history",
+            "frp-external": "overview",
+            "custom-host": "settings",
+        }[kind]
+        d, _ = self.start_fixture(fixture, screen, "ppy51-%s-%s" % (tag, kind))
+        if kind == "frp-external":
+            d.nav("tunnel")
+            d.cmd("frp-tab config")
+        elif kind == "custom-host":
+            host = self.scroll_workspace_to_control(d, "field-settings-host")
+            if host:
+                d.click((host["x0"] + host["x1"]) / 2.0,
+                        (host["y0"] + host["y1"]) / 2.0)
+            self.click_recorded(d, "settings-host-custom")
+        return d
+
+    def _ppy51_focus(self, d, kind):
+        d.cmd(self.PPY51_FOCUS[kind])
+
+    def _ppy51_reveal_geometry(self, d, width=1280, height=800):
+        for _ in range(12):
+            ti = self._ppy51_text_input(d)
+            g = ti.get("geometry") or {}
+            if not g:
+                return {}
+            sc = d.layout().get("scroll") or {}
+            top = sc.get("top", 66.0)
+            bottom = sc.get("bottom", float(height))
+            if g.get("top", 0.0) >= top + 2.0 and g.get("bottom", 0.0) <= bottom - 2.0:
+                return g
+            if g.get("bottom", 0.0) > bottom - 2.0:
+                d.scroll(width - 100.0, (top + bottom) / 2.0,
+                         -(g["bottom"] - (bottom - 8.0)))
+            else:
+                d.scroll(width - 100.0, (top + bottom) / 2.0,
+                         (top + 8.0) - g["top"])
+        return (self._ppy51_text_input(d).get("geometry") or {})
+
+    def _ppy51_boundary_x(self, d, index):
+        return float(self._ppy51_bounds(d, index, index)["left"])
+
+    def _ppy51_glyph_x(self, d, byte_index, frac=0.25):
+        left = self._ppy51_boundary_x(d, byte_index)
+        right = self._ppy51_boundary_x(d, byte_index + 1)
+        return left + (right - left) * frac
+
+    @staticmethod
+    def _ppy51_pixel_at(image, width, height, x, y):
+        pixel = image.get("pixel")
+        if pixel is None:
+            return None
+        sx = image["width"] / float(width)
+        sy = image["height"] / float(height)
+        px = int(x * sx)
+        py = int(y * sy)
+        if px < 0 or py < 0 or px >= image["width"] or py >= image["height"]:
+            return None
+        return pixel(px, py)
+
+    @staticmethod
+    def _ppy51_count_color(image, width, height, target, x0, y0, x1, y1, tol=6):
+        pixel = image.get("pixel")
+        if pixel is None:
+            return None, 0
+        sx = image["width"] / float(width)
+        sy = image["height"] / float(height)
+        px0 = max(0, int(x0 * sx))
+        px1 = min(image["width"], int(x1 * sx + 0.999))
+        py0 = max(0, int(y0 * sy))
+        py1 = min(image["height"], int(y1 * sy + 0.999))
+        hits = total = 0
+        for py in range(py0, py1):
+            for px in range(px0, px1):
+                total += 1
+                c = pixel(px, py)
+                if c is not None and close_rgb(c, target, tol):
+                    hits += 1
+        return hits, total
+
+    @staticmethod
+    def _ppy51_palette(state):
+        theme = state.get("theme") or {}
+        palette = theme.get("palette") or {}
+        return {
+            "surface": palette.get("surface", THEME["light"]["surface"]),
+            "accent": palette.get("accent", THEME["light"]["accent"]),
+            "accent_soft": palette.get("accent_soft", THEME["light"]["accent_soft"]),
+        }
+
+    def _ppy51_screenshot(self, self_out, d, name):
+        shots_dir = self_out / "screenshots" / "ppy51"
+        shots_dir.mkdir(parents=True, exist_ok=True)
+        path = shots_dir / name
+        d.shot(str(path))
+        self.artifacts.setdefault("ppy51_screenshots", []).append(path.name)
+        return path, load_image(path)
+
+    def run_ppy51_blink(self, fixture):
+        """PPY-51 5.1: 530ms bright/dark blink on all four input paths, focus/
+        edit/activation resets, hidden caret while inactive, no timers/repaints
+        after blur."""
+        for kind in self.PPY51_PATHS:
+            d = self._ppy51_start_path(fixture, kind, "blink")
+            try:
+                if kind == "custom-host":
+                    d.type_text("127")
+                self._ppy51_focus(d, kind)
+                expected_field = self.PPY51_FIELD[kind]
+
+                def snapshot():
+                    st = d.state()
+                    th = st.get("theme") or {}
+                    return th, (th.get("text_input") or {})
+
+                th, ti = snapshot()
+                self.check("ppy51.blink.%s.focus_visible" % kind,
+                           ti.get("field") == expected_field
+                           and ti.get("caret_visible") is True,
+                           {"field": ti.get("field"),
+                            "caret_visible": ti.get("caret_visible")})
+                d.tick(400)
+                th, ti = snapshot()
+                self.check("ppy51.blink.%s.visible_at_400ms" % kind,
+                           ti.get("caret_visible") is True,
+                           {"caret_visible": ti.get("caret_visible")})
+                d.tick(130)
+                th, ti = snapshot()
+                geometry = ti.get("geometry") or {}
+                hidden_ok = (ti.get("caret_visible") is False
+                             and geometry.get("caret_bounds") is not None)
+                if kind == "custom-host":
+                    hi = d.layout().get("host_input") or {}
+                    hidden_ok = (hidden_ok
+                                 and hi.get("caret_visible") is False
+                                 and hi.get("caret_bounds") is not None)
+                self.check("ppy51.blink.%s.hidden_after_530ms" % kind,
+                           hidden_ok,
+                           {"caret_visible": ti.get("caret_visible"),
+                            "caret_bounds": geometry.get("caret_bounds"),
+                            "host_input": (d.layout().get("host_input")
+                                           if kind == "custom-host" else None)})
+                d.tick(530)
+                th, ti = snapshot()
+                visible_ok = ti.get("caret_visible") is True
+                if kind == "custom-host":
+                    hi = d.layout().get("host_input") or {}
+                    visible_ok = visible_ok and hi.get("caret_visible") is True
+                self.check("ppy51.blink.%s.visible_again_after_1060ms" % kind,
+                           visible_ok,
+                           {"caret_visible": ti.get("caret_visible")})
+                d.tick(530)
+                th, ti = snapshot()
+                self.check("ppy51.blink.%s.dark_again_after_1590ms" % kind,
+                           ti.get("caret_visible") is False,
+                           {"caret_visible": ti.get("caret_visible")})
+                before_value = ti.get("value", "")
+                d.type_text("x")
+                th, ti = snapshot()
+                self.check("ppy51.blink.%s.typing_in_dark_immediately_visible" % kind,
+                           ti.get("caret_visible") is True
+                           and ti.get("value") == before_value + "x",
+                           {"caret_visible": ti.get("caret_visible"),
+                            "value": ti.get("value")})
+                d.simulate_window_active(False)
+                # Read layout before snapshotting render_count: the layout
+                # command refreshes the window and therefore increments it.
+                host_inactive = (d.layout().get("host_input") or {}
+                                 if kind == "custom-host" else {})
+                th, ti = snapshot()
+                inactive_ok = ti.get("caret_visible") is False
+                if kind == "custom-host":
+                    inactive_ok = (inactive_ok
+                                   and host_inactive.get("caret_visible") is False
+                                   and host_inactive.get("caret_bounds") is not None)
+                self.check("ppy51.blink.%s.window_inactive_hides" % kind,
+                           inactive_ok,
+                           {"caret_visible": ti.get("caret_visible")})
+                render_before = th.get("render_count")
+                d.tick(400)
+                th2, ti2 = snapshot()
+                self.check("ppy51.blink.%s.inactive_tick_stays_hidden_no_repaint" % kind,
+                           ti2.get("caret_visible") is False
+                           and th2.get("render_count") == render_before,
+                           {"caret_visible": ti2.get("caret_visible"),
+                            "render_before": render_before,
+                            "render_after": th2.get("render_count")})
+                d.simulate_window_active(True)
+                th, ti = snapshot()
+                self.check("ppy51.blink.%s.window_reactivated_resets_visible" % kind,
+                           ti.get("caret_visible") is True,
+                           {"caret_visible": ti.get("caret_visible")})
+                blur_ws = {
+                    "settings-port": "history",
+                    "history-filter": "settings",
+                    "frp-external": "settings",
+                    "custom-host": "history",
+                }[kind]
+                d.nav(blur_ws)
+                th, ti = snapshot()
+                render_blur = th.get("render_count")
+                d.tick(400)
+                d.tick(400)
+                d.tick(400)
+                th2, ti2 = snapshot()
+                self.check("ppy51.blink.%s.blur_ticks_no_caret_no_repaint" % kind,
+                           th.get("text_input") is None
+                           and th2.get("text_input") is None
+                           and th2.get("render_count") == render_blur,
+                           {"text_input_before": th.get("text_input"),
+                            "render_before": render_blur,
+                            "render_after": th2.get("render_count")})
+            finally:
+                d.quit()
+
+    def run_ppy51_drag_selection(self, fixture):
+        """PPY-51 5.2: mouse drag selection (incl. reverse, Shift+drag and
+        edge auto-scroll) on all four input paths."""
+        long = self.PPY51_LONG_TEXT
+        for kind in self.PPY51_PATHS:
+            d = self._ppy51_start_path(fixture, kind, "drag")
+            try:
+                self._ppy51_focus(d, kind)
+                d.cmd("key cmd-a")
+                d.type_text("abcdef")
+                g = self._ppy51_reveal_geometry(d)
+                self.check("ppy51.drag.%s.fixture_value_ready" % kind,
+                           self._ppy51_text_input(d).get("value") == "abcdef"
+                           and abs(g.get("scroll_x", 1.0)) <= 0.01,
+                           {"geometry": g,
+                            "value": self._ppy51_text_input(d).get("value")})
+                xs = [self._ppy51_boundary_x(d, i) for i in range(7)]
+                y = (g["top"] + g["bottom"]) / 2.0
+
+                d.mousedown(xs[1] + 0.2, y, 1)
+                ti = self._ppy51_text_input(d)
+                self.check("ppy51.drag.%s.mousedown_anchors_caret" % kind,
+                           ti.get("selected_range") == [1, 1]
+                           and ti.get("cursor_offset") == 1
+                           and ti.get("value") == "abcdef",
+                           {"selected_range": ti.get("selected_range"),
+                            "cursor_offset": ti.get("cursor_offset")})
+                d.dragmove(xs[4] + 0.2, y)
+                ti = self._ppy51_text_input(d)
+                geom = ti.get("geometry") or {}
+                self.check("ppy51.drag.%s.drag_selects_forward" % kind,
+                           ti.get("selected_range") == [1, 4]
+                           and ti.get("cursor_offset") == 4
+                           and ti.get("reversed") is False
+                           and ti.get("caret_visible") is False
+                           and geom.get("caret_bounds") is not None,
+                           {"selected_range": ti.get("selected_range"),
+                            "cursor_offset": ti.get("cursor_offset"),
+                            "reversed": ti.get("reversed"),
+                            "caret_visible": ti.get("caret_visible")})
+                d.mouseup(xs[4] + 0.2, y)
+                ti = self._ppy51_text_input(d)
+                self.check("ppy51.drag.%s.release_keeps_selection" % kind,
+                           ti.get("selected_range") == [1, 4]
+                           and ti.get("cursor_offset") == 4
+                           and ti.get("reversed") is False
+                           and ti.get("caret_visible") is False,
+                           {"selected_range": ti.get("selected_range"),
+                            "cursor_offset": ti.get("cursor_offset"),
+                            "caret_visible": ti.get("caret_visible")})
+
+                d.mousedown(xs[5] - 0.25, y, 1, ("shift",))
+                ti = self._ppy51_text_input(d)
+                self.check("ppy51.drag.%s.shift_drag_keeps_anchor" % kind,
+                           ti.get("selected_range") == [1, 5]
+                           and ti.get("cursor_offset") == 5
+                           and ti.get("reversed") is False,
+                           {"selected_range": ti.get("selected_range"),
+                            "cursor_offset": ti.get("cursor_offset"),
+                            "reversed": ti.get("reversed")})
+                d.dragmove(xs[3] + 0.2, y)
+                ti = self._ppy51_text_input(d)
+                self.check("ppy51.drag.%s.shift_drag_extends_from_anchor" % kind,
+                           ti.get("selected_range") == [1, 3]
+                           and ti.get("cursor_offset") == 3
+                           and ti.get("reversed") is False,
+                           {"selected_range": ti.get("selected_range"),
+                            "cursor_offset": ti.get("cursor_offset"),
+                            "reversed": ti.get("reversed")})
+                d.mouseup(xs[3] + 0.2, y)
+
+                d.mousedown(xs[4] + 0.2, y, 1)
+                d.dragmove(xs[1] + 0.2, y)
+                ti = self._ppy51_text_input(d)
+                self.check("ppy51.drag.%s.crossing_anchor_reverses" % kind,
+                           ti.get("selected_range") == [1, 4]
+                           and ti.get("cursor_offset") == 1
+                           and ti.get("reversed") is True
+                           and ti.get("caret_visible") is False,
+                           {"selected_range": ti.get("selected_range"),
+                            "cursor_offset": ti.get("cursor_offset"),
+                            "reversed": ti.get("reversed"),
+                            "caret_visible": ti.get("caret_visible")})
+                d.mouseup(xs[1] + 0.2, y)
+                ti = self._ppy51_text_input(d)
+                self.check("ppy51.drag.%s.release_after_reverse_keeps_selection" % kind,
+                           ti.get("selected_range") == [1, 4]
+                           and ti.get("cursor_offset") == 1
+                           and ti.get("reversed") is True,
+                           {"selected_range": ti.get("selected_range"),
+                            "cursor_offset": ti.get("cursor_offset"),
+                            "reversed": ti.get("reversed")})
+
+                self._ppy51_focus(d, kind)
+                d.cmd("key cmd-a")
+                d.type_text(long)
+                d.cmd("key home")
+                g0 = self._ppy51_reveal_geometry(d)
+                visible_width = g0.get("viewport_width", 0.0) - 1.0
+                last_visible = len(long)
+                for idx in range(len(long) + 1):
+                    r = d.cmd("ime select %d %d" % (idx, idx))
+                    gg = (r.get("text_input") or {}).get("geometry") or {}
+                    x = (gg.get("cursor_x_raw", 0.0) - gg.get("left", 0.0)
+                         + gg.get("scroll_x", 0.0))
+                    if x > visible_width + 0.01:
+                        last_visible = idx - 1
+                        break
+                d.cmd("ime select 0 0")
+                g = self._ppy51_reveal_geometry(d)
+                ti = self._ppy51_text_input(d)
+                y = (g["top"] + g["bottom"]) / 2.0
+                scroll_before = (ti.get("geometry") or {}).get("scroll_x", 0.0)
+                self.check("ppy51.drag.%s.long_text_ready_for_edge_scroll" % kind,
+                           ti.get("value") == long
+                           and ti.get("selected_range") == [0, 0]
+                           and ti.get("cursor_offset") == 0
+                           and abs(scroll_before) <= 0.01
+                           and 0 < last_visible < len(long),
+                           {"last_visible": last_visible,
+                            "scroll_before": scroll_before,
+                            "geometry": g})
+                outside_x = g["right"] + 30.0
+                d.mousedown(g["left"] + 0.2, y, 1)
+                d.dragmove(outside_x, y)
+                ti = self._ppy51_text_input(d)
+                self.check("ppy51.drag.%s.outside_right_stops_at_visible_edge" % kind,
+                           ti.get("selected_range") == [0, last_visible]
+                           and ti.get("cursor_offset") == last_visible
+                           and ti.get("reversed") is False
+                           and ti.get("caret_visible") is False,
+                           {"selected_range": ti.get("selected_range"),
+                            "cursor_offset": ti.get("cursor_offset"),
+                            "last_visible": last_visible})
+                d.tick(50)
+                ti = self._ppy51_text_input(d)
+                step_cursor = ti.get("cursor_offset")
+                step_scroll = (ti.get("geometry") or {}).get("scroll_x", 0.0)
+                self.check("ppy51.drag.%s.edge_auto_scroll_advances" % kind,
+                           isinstance(step_cursor, int)
+                           and step_cursor > last_visible
+                           and ti.get("selected_range") == [0, step_cursor]
+                           and step_scroll > scroll_before + 0.001,
+                           {"cursor_offset": step_cursor,
+                            "scroll_before": scroll_before,
+                            "scroll_after": step_scroll,
+                            "selected_range": ti.get("selected_range")})
+                cursor_now = step_cursor if isinstance(step_cursor, int) else last_visible
+                for _ in range(len(long) + 5):
+                    if cursor_now >= len(long):
+                        break
+                    d.tick(50)
+                    ti = self._ppy51_text_input(d)
+                    cursor_now = ti.get("cursor_offset", cursor_now)
+                ti = self._ppy51_text_input(d)
+                end_range = ti.get("selected_range")
+                end_cursor = ti.get("cursor_offset")
+                end_scroll = (ti.get("geometry") or {}).get("scroll_x", 0.0)
+                self.check("ppy51.drag.%s.auto_scroll_reaches_text_end" % kind,
+                           end_cursor == len(long)
+                           and end_range == [0, len(long)]
+                           and end_scroll > step_scroll,
+                           {"cursor_offset": end_cursor,
+                            "selected_range": end_range,
+                            "scroll": end_scroll,
+                            "expected_len": len(long)})
+                d.tick(50)
+                d.tick(50)
+                ti = self._ppy51_text_input(d)
+                self.check("ppy51.drag.%s.auto_scroll_stops_at_end" % kind,
+                           ti.get("cursor_offset") == end_cursor
+                           and ti.get("selected_range") == end_range
+                           and abs((ti.get("geometry") or {}).get("scroll_x", 0.0)
+                                   - end_scroll) <= 0.001,
+                           {"cursor_offset": ti.get("cursor_offset"),
+                            "selected_range": ti.get("selected_range"),
+                            "scroll": (ti.get("geometry") or {}).get("scroll_x")})
+                d.mouseup(outside_x, y)
+                ti = self._ppy51_text_input(d)
+                self.check("ppy51.drag.%s.release_outside_keeps_selection" % kind,
+                           ti.get("cursor_offset") == end_cursor
+                           and ti.get("selected_range") == end_range
+                           and abs((ti.get("geometry") or {}).get("scroll_x", 0.0)
+                                   - end_scroll) <= 0.001
+                           and ti.get("value") == long,
+                           {"cursor_offset": ti.get("cursor_offset"),
+                            "selected_range": ti.get("selected_range"),
+                            "scroll": (ti.get("geometry") or {}).get("scroll_x")})
+            finally:
+                d.quit()
+
+    def run_ppy51_double_click(self, fixture):
+        """PPY-51 5.3: double-click selects a segment, drag expands by whole
+        segments, third click is a single click, Shift+double-click is normal."""
+        text = self.PPY51_DOUBLE_CLICK_TEXT
+        for kind in self.PPY51_PATHS:
+            d = self._ppy51_start_path(fixture, kind, "dblclick")
+            try:
+                self._ppy51_focus(d, kind)
+                d.cmd("key cmd-a")
+                d.type_text(text)
+                g = self._ppy51_reveal_geometry(d)
+                xs = [self._ppy51_boundary_x(d, i) for i in range(len(text) + 1)]
+                y = (g["top"] + g["bottom"]) / 2.0
+
+                d.mousedown(self._ppy51_glyph_x(d, 1), y, 2)
+                ti = self._ppy51_text_input(d)
+                geom = ti.get("geometry") or {}
+                self.check("ppy51.double_click.%s.selects_word_segment" % kind,
+                           ti.get("value") == text
+                           and ti.get("selected_range") == [0, 2]
+                           and ti.get("cursor_offset") == 2
+                           and ti.get("reversed") is False
+                           and ti.get("caret_visible") is False
+                           and geom.get("caret_bounds") is not None,
+                           {"selected_range": ti.get("selected_range"),
+                            "cursor_offset": ti.get("cursor_offset"),
+                            "reversed": ti.get("reversed"),
+                            "caret_visible": ti.get("caret_visible")})
+                d.mouseup(self._ppy51_glyph_x(d, 1), y)
+                ti = self._ppy51_text_input(d)
+                self.check("ppy51.double_click.%s.release_keeps_word_selection" % kind,
+                           ti.get("selected_range") == [0, 2]
+                           and ti.get("cursor_offset") == 2,
+                           {"selected_range": ti.get("selected_range"),
+                            "cursor_offset": ti.get("cursor_offset")})
+
+                x_d = self._ppy51_glyph_x(d, 6)
+                x_b = self._ppy51_glyph_x(d, 1)
+                d.mousedown(x_d, y, 2)
+                ti = self._ppy51_text_input(d)
+                self.check("ppy51.double_click.%s.second_double_click_selects_other_word" % kind,
+                           ti.get("selected_range") == [5, 7]
+                           and ti.get("cursor_offset") == 7
+                           and ti.get("reversed") is False,
+                           {"selected_range": ti.get("selected_range"),
+                            "cursor_offset": ti.get("cursor_offset")})
+                d.dragmove(x_b, y)
+                ti = self._ppy51_text_input(d)
+                self.check("ppy51.double_click.%s.drag_expands_by_whole_segments" % kind,
+                           ti.get("selected_range") == [0, len(text)]
+                           and ti.get("cursor_offset") == 0
+                           and ti.get("reversed") is True,
+                           {"selected_range": ti.get("selected_range"),
+                            "cursor_offset": ti.get("cursor_offset"),
+                            "reversed": ti.get("reversed")})
+                d.mouseup(x_b, y)
+                ti = self._ppy51_text_input(d)
+                self.check("ppy51.double_click.%s.word_drag_release_keeps_selection" % kind,
+                           ti.get("selected_range") == [0, len(text)]
+                           and ti.get("cursor_offset") == 0
+                           and ti.get("reversed") is True,
+                           {"selected_range": ti.get("selected_range"),
+                            "cursor_offset": ti.get("cursor_offset")})
+
+                x_a = self._ppy51_glyph_x(d, 0)
+                d.mousedown(x_a, y, 3)
+                ti = self._ppy51_text_input(d)
+                self.check("ppy51.double_click.%s.third_click_is_single_click" % kind,
+                           ti.get("selected_range") == [0, 0]
+                           and ti.get("cursor_offset") == 0
+                           and ti.get("reversed") is False,
+                           {"selected_range": ti.get("selected_range"),
+                            "cursor_offset": ti.get("cursor_offset")})
+                d.mouseup(x_a, y)
+
+                d.mousedown(self._ppy51_glyph_x(d, 1), y, 2, ("shift",))
+                ti = self._ppy51_text_input(d)
+                self.check("ppy51.double_click.%s.shift_double_click_is_normal" % kind,
+                           ti.get("selected_range") == [0, 2]
+                           and ti.get("cursor_offset") == 2,
+                           {"selected_range": ti.get("selected_range"),
+                            "cursor_offset": ti.get("cursor_offset")})
+                d.mouseup(self._ppy51_glyph_x(d, 1), y)
+
+                if kind == "settings-port":
+                    d.cmd("key cmd-a")
+                    d.cmd("key backspace")
+                    ti_empty = self._ppy51_text_input(d)
+                    ge = ti_empty.get("geometry") or {}
+                    ey = (ge.get("top", 0.0) + ge.get("bottom", 0.0)) / 2.0
+                    d.mousedown(ge.get("left", 0.0) + 0.3, ey, 2)
+                    d.mouseup(ge.get("left", 0.0) + 0.3, ey)
+                    ti_after = self._ppy51_text_input(d)
+                    self.check("ppy51.double_click.empty_field_does_nothing",
+                               ti_after.get("value") == ""
+                               and ti_after.get("selected_range") == [0, 0]
+                               and ti_after.get("cursor_offset") == 0,
+                               {"selected_range": ti_after.get("selected_range"),
+                                "cursor_offset": ti_after.get("cursor_offset")})
+            finally:
+                d.quit()
+
+    def run_ppy51_segment_keys(self, fixture):
+        """PPY-51 5.4: Option+Arrow/Backspace/Delete segment movement and
+        deletion (plus Cmd+Arrow line edges) on all four input paths."""
+        value = self.PPY51_SEGMENT_TEXT
+        trimmed_back = "https://example.com:8080/x-z"
+        trimmed_delete = "https://example.com:8080/x-"
+        for kind in self.PPY51_PATHS:
+            d = self._ppy51_start_path(fixture, kind, "segment-keys")
+            try:
+                self._ppy51_focus(d, kind)
+                d.cmd("key cmd-a")
+                d.type_text(value)
+
+                def key(k):
+                    d.cmd("key " + k)
+                    return self._ppy51_text_input(d)
+
+                def expect(tag, ti, sel, cursor, expected_value=value, reversed_=False):
+                    self.check("ppy51.segment.%s.%s" % (kind, tag),
+                               ti.get("value") == expected_value
+                               and ti.get("selected_range") == sel
+                               and ti.get("cursor_offset") == cursor
+                               and ti.get("reversed") is reversed_,
+                               {"value": ti.get("value"),
+                                "selected_range": ti.get("selected_range"),
+                                "cursor_offset": ti.get("cursor_offset"),
+                                "reversed": ti.get("reversed")})
+
+                expect("option_left_from_end", key("alt-left"), [27, 27], 27)
+                expect("option_left_adjacent_segment", key("alt-left"), [26, 26], 26)
+                expect("option_right_to_segment_end", key("alt-right"), [27, 27], 27)
+                expect("option_right_next_segment_end", key("alt-right"), [30, 30], 30)
+                expect("option_left_again", key("alt-left"), [27, 27], 27)
+                ti = key("shift-alt-right")
+                self.check("ppy51.segment.%s.shift_option_right_extends" % kind,
+                           ti.get("value") == value
+                           and ti.get("selected_range") == [27, 30]
+                           and ti.get("cursor_offset") == 30
+                           and ti.get("reversed") is False,
+                           {"selected_range": ti.get("selected_range"),
+                            "cursor_offset": ti.get("cursor_offset")})
+                expect("option_left_with_selection_collapses",
+                       key("alt-left"), [27, 27], 27)
+                expect("cmd_left_line_start", key("cmd-left"), [0, 0], 0)
+                expect("cmd_right_line_end", key("cmd-right"), [30, 30], 30)
+
+                d.cmd("key cmd-a")
+                d.type_text(value)
+                expect("delete_setup_option_left", key("alt-left"), [27, 27], 27)
+                expect("delete_setup_right_one", key("right"), [28, 28], 28)
+                expect("delete_setup_right_two", key("right"), [29, 29], 29)
+                expect("option_backspace_mid_segment_deletes_to_boundary",
+                       key("alt-backspace"), [27, 27], 27, trimmed_back)
+                expect("option_delete_deletes_adjacent_segment",
+                       key("alt-delete"), [27, 27], 27, trimmed_delete)
+
+                d.cmd("key cmd-a")
+                d.type_text(value)
+                d.cmd("key cmd-a")
+                expect("option_backspace_with_selection_only_deletes_selection",
+                       key("alt-backspace"), [0, 0], 0, "")
+                d.cmd("key cmd-a")
+                d.type_text(value)
+                d.cmd("key cmd-a")
+                expect("option_delete_with_selection_only_deletes_selection",
+                       key("alt-delete"), [0, 0], 0, "")
+                if kind == "custom-host":
+                    form = d.state()["settings"]["form"]
+                    self.check("ppy51.segment.custom.host_mirror_in_sync",
+                               form.get("host_cursor") == 0
+                               and form.get("host_select_all") is False
+                               and form.get("listen_host") == "",
+                               {"host_cursor": form.get("host_cursor"),
+                                "host_select_all": form.get("host_select_all"),
+                                "listen_host": form.get("listen_host")})
+            finally:
+                d.quit()
+
+    def run_ppy51_custom_host(self, fixture):
+        """PPY-51 5.5: custom listen-host joins the shared overlay: box
+        accent only on untouched first fill, inline selection/IME underline
+        pixels, Cmd+A inline highlight keeping the model flag, and new mouse
+        operations clearing select-all."""
+        seed = "127.0.0.1"
+
+        d = self._ppy51_start_path(fixture, "custom-host", "custom-first")
+        try:
+            d.theme("light")
+            st = d.state()
+            th = st.get("theme") or {}
+            ti = th.get("text_input") or {}
+            form = st["settings"]["form"]
+            g = self._ppy51_reveal_geometry(d)
+            y = (g["top"] + g["bottom"]) / 2.0
+            self.check("ppy51.custom.first_fill_state",
+                       form.get("listen_host_mode") == "custom"
+                       and form.get("host_select_all") is True
+                       and form.get("listen_host") == seed
+                       and th.get("focused_field") == "settings-host"
+                       and ti.get("selected_range") == [0, len(seed)]
+                       and ti.get("caret_visible") is False,
+                       {"form": form, "focused_field": th.get("focused_field"),
+                        "selected_range": ti.get("selected_range")})
+            pal = self._ppy51_palette(st)
+            sel_rgb = blend(rgb_tuple(pal["surface"]), pal["accent"], 0.22)
+            soft_rgb = rgb_tuple(pal["accent_soft"])
+            surface_rgb = rgb_tuple(pal["surface"])
+            accent_rgb = rgb_tuple(pal["accent"])
+            sel_bounds = self._ppy51_bounds(d, 0, len(seed))
+            path, image = self._ppy51_screenshot(self.out, d, "ppy51-custom-first-fill.png")
+            if image["pixel"] is None:
+                self.skip("ppy51.custom.first_fill_pixels",
+                          "sips/PIL image decoder unavailable")
+            else:
+                soft_hits, total = self._ppy51_count_color(
+                    image, 1280, 800, soft_rgb,
+                    sel_bounds["left"], sel_bounds["top"],
+                    sel_bounds["right"], sel_bounds["bottom"])
+                blend_hits, _ = self._ppy51_count_color(
+                    image, 1280, 800, sel_rgb,
+                    sel_bounds["left"], sel_bounds["top"],
+                    sel_bounds["right"], sel_bounds["bottom"])
+                pad = self._ppy51_pixel_at(image, 1280, 800, g["left"] - 5.0, y)
+                self.check("ppy51.custom.first_fill_box_accent_no_inline_highlight",
+                           pad is not None and close_rgb(pad, soft_rgb, 4)
+                           and soft_hits > 100 and blend_hits <= 8,
+                           {"pad": pad, "soft_rgb": soft_rgb,
+                            "soft_hits": soft_hits, "blend_hits": blend_hits,
+                            "total": total, "path": path.name})
+
+            d.cmd("key cmd-a")
+            st = d.state()
+            th = st.get("theme") or {}
+            ti = th.get("text_input") or {}
+            form = st["settings"]["form"]
+            self.check("ppy51.custom.cmd_a_keeps_model_select_all",
+                       form.get("host_select_all") is True
+                       and ti.get("selected_range") == [0, len(seed)]
+                       and ti.get("caret_visible") is False,
+                       {"host_select_all": form.get("host_select_all"),
+                        "selected_range": ti.get("selected_range")})
+            sel_bounds = self._ppy51_bounds(d, 0, len(seed))
+            path2, image2 = self._ppy51_screenshot(self.out, d, "ppy51-custom-cmd-a-inline.png")
+            if image2["pixel"] is None:
+                self.skip("ppy51.custom.cmd_a_pixels",
+                          "sips/PIL image decoder unavailable")
+            else:
+                pad = self._ppy51_pixel_at(image2, 1280, 800, g["left"] - 5.0, y)
+                blend_hits, total = self._ppy51_count_color(
+                    image2, 1280, 800, sel_rgb,
+                    sel_bounds["left"], sel_bounds["top"],
+                    sel_bounds["right"], sel_bounds["bottom"])
+                self.check("ppy51.custom.cmd_a_inline_highlight_without_box_accent",
+                           pad is not None and close_rgb(pad, surface_rgb, 4)
+                           and blend_hits > 200,
+                           {"pad": pad, "surface_rgb": surface_rgb,
+                            "blend_hits": blend_hits, "total": total,
+                            "path": path2.name})
+
+            xs = [self._ppy51_boundary_x(d, i) for i in range(len(seed) + 1)]
+            d.mousedown(xs[4] + 0.2, y, 1, ("shift",))
+            d.mouseup(xs[4] + 0.2, y)
+            st = d.state()
+            ti = st["theme"]["text_input"]
+            form = st["settings"]["form"]
+            self.check("ppy51.custom.shift_click_from_select_all_extends_and_clears",
+                       form.get("host_select_all") is False
+                       and ti.get("selected_range") == [0, 4]
+                       and ti.get("cursor_offset") == 4
+                       and ti.get("reversed") is False,
+                       {"host_select_all": form.get("host_select_all"),
+                        "selected_range": ti.get("selected_range"),
+                        "cursor_offset": ti.get("cursor_offset")})
+            d.mousedown(xs[2] + 0.2, y, 1)
+            d.mouseup(xs[2] + 0.2, y)
+            d.mousedown(xs[6] + 0.2, y, 1, ("shift",))
+            st = d.state()
+            ti = st["theme"]["text_input"]
+            form = st["settings"]["form"]
+            self.check("ppy51.custom.shift_click_extends_from_existing_anchor",
+                       form.get("host_select_all") is False
+                       and ti.get("selected_range") == [2, 6]
+                       and ti.get("cursor_offset") == 6
+                       and ti.get("reversed") is False,
+                       {"host_select_all": form.get("host_select_all"),
+                        "selected_range": ti.get("selected_range"),
+                        "cursor_offset": ti.get("cursor_offset"),
+                        "reversed": ti.get("reversed")})
+            d.mouseup(xs[6] + 0.2, y)
+
+            d.cmd("key cmd-a")
+            d.type_text("hello")
+            mark = d.cmd("ime mark pinyin").get("text_input") or {}
+            self.check("ppy51.custom.ime_mark_state",
+                       mark.get("value") == "hellopinyin"
+                       and mark.get("marked_utf16") == [5, 11]
+                       and mark.get("field") == "settings-host",
+                       {"value": mark.get("value"),
+                        "marked_utf16": mark.get("marked_utf16"),
+                        "field": mark.get("field")})
+            mb = self._ppy51_bounds(d, 5, 11)
+            path3, image3 = self._ppy51_screenshot(self.out, d, "ppy51-custom-ime-underline.png")
+            if image3["pixel"] is None:
+                self.skip("ppy51.custom.ime_underline_pixels",
+                          "sips/PIL image decoder unavailable")
+            else:
+                bottom_hits, bottom_total = self._ppy51_count_color(
+                    image3, 1280, 800, accent_rgb,
+                    mb["left"] + 2.0, mb["bottom"] - 2.0,
+                    mb["right"] - 3.0, mb["bottom"] - 0.1, tol=8)
+                above_hits, above_total = self._ppy51_count_color(
+                    image3, 1280, 800, accent_rgb,
+                    mb["left"] + 2.0, mb["bottom"] - 5.0,
+                    mb["right"] - 3.0, mb["bottom"] - 3.0, tol=8)
+                self.check("ppy51.custom.ime_underline_pixels",
+                           bottom_hits >= 40 and above_hits <= 2,
+                           {"bottom_hits": bottom_hits, "bottom_total": bottom_total,
+                            "above_hits": above_hits, "above_total": above_total,
+                            "accent_rgb": accent_rgb, "path": path3.name})
+        finally:
+            d.quit()
+
+        d = self._ppy51_start_path(fixture, "custom-host", "custom-drag")
+        try:
+            d.theme("light")
+            g = self._ppy51_reveal_geometry(d)
+            y = (g["top"] + g["bottom"]) / 2.0
+            xs = [self._ppy51_boundary_x(d, i) for i in range(len(seed) + 1)]
+            d.mousedown(xs[1] + 0.2, y, 1)
+            st = d.state()
+            ti = st["theme"]["text_input"]
+            form = st["settings"]["form"]
+            self.check("ppy51.custom.drag_press_clears_select_all",
+                       form.get("host_select_all") is False
+                       and form.get("host_cursor") == 1
+                       and ti.get("selected_range") == [1, 1],
+                       {"host_select_all": form.get("host_select_all"),
+                        "host_cursor": form.get("host_cursor"),
+                        "selected_range": ti.get("selected_range")})
+            d.dragmove(xs[4] + 0.2, y)
+            st = d.state()
+            ti = st["theme"]["text_input"]
+            form = st["settings"]["form"]
+            hi = d.layout().get("host_input") or {}
+            self.check("ppy51.custom.drag_selects_and_mirrors_host_input",
+                       form.get("host_select_all") is False
+                       and form.get("host_cursor") == 4
+                       and ti.get("selected_range") == [1, 4]
+                       and ti.get("cursor_offset") == 4
+                       and ti.get("caret_visible") is False
+                       and hi.get("cursor") == 4
+                       and hi.get("caret_visible") is False
+                       and hi.get("caret_bounds") is not None,
+                       {"form_host_cursor": form.get("host_cursor"),
+                        "selected_range": ti.get("selected_range"),
+                        "host_input": hi})
+            d.mouseup(xs[4] + 0.2, y)
+            st = d.state()
+            ti = st["theme"]["text_input"]
+            pal = self._ppy51_palette(st)
+            sel_rgb = blend(rgb_tuple(pal["surface"]), pal["accent"], 0.22)
+            surface_rgb = rgb_tuple(pal["surface"])
+            sel_bounds = self._ppy51_bounds(d, 1, 4)
+            path, image = self._ppy51_screenshot(self.out, d, "ppy51-custom-drag-selection.png")
+            if image["pixel"] is None:
+                self.skip("ppy51.custom.local_selection_pixels",
+                          "sips/PIL image decoder unavailable")
+            else:
+                blend_hits, total = self._ppy51_count_color(
+                    image, 1280, 800, sel_rgb,
+                    sel_bounds["left"], sel_bounds["top"],
+                    sel_bounds["right"], sel_bounds["bottom"])
+                pad = self._ppy51_pixel_at(image, 1280, 800, g["left"] - 5.0, y)
+                self.check("ppy51.custom.local_selection_highlight_pixels",
+                           pad is not None and close_rgb(pad, surface_rgb, 4)
+                           and blend_hits > 50,
+                           {"pad": pad, "surface_rgb": surface_rgb,
+                            "blend_hits": blend_hits, "total": total,
+                            "path": path.name})
+        finally:
+            d.quit()
+
+        d = self._ppy51_start_path(fixture, "custom-host", "custom-doubleclick")
+        try:
+            d.theme("light")
+            g = self._ppy51_reveal_geometry(d)
+            y = (g["top"] + g["bottom"]) / 2.0
+            x = self._ppy51_glyph_x(d, 1)
+            d.mousedown(x, y, 2)
+            st = d.state()
+            ti = st["theme"]["text_input"]
+            form = st["settings"]["form"]
+            self.check("ppy51.custom.double_click_selects_segment_and_clears_select_all",
+                       form.get("host_select_all") is False
+                       and form.get("host_cursor") == len(seed)
+                       and ti.get("selected_range") == [0, len(seed)]
+                       and ti.get("cursor_offset") == len(seed)
+                       and ti.get("reversed") is False
+                       and ti.get("caret_visible") is False,
+                       {"host_select_all": form.get("host_select_all"),
+                        "host_cursor": form.get("host_cursor"),
+                        "selected_range": ti.get("selected_range"),
+                        "cursor_offset": ti.get("cursor_offset")})
+            d.mouseup(x, y)
+            ti = self._ppy51_text_input(d)
+            self.check("ppy51.custom.double_click_release_keeps_selection",
+                       ti.get("selected_range") == [0, len(seed)]
+                       and ti.get("cursor_offset") == len(seed),
+                       {"selected_range": ti.get("selected_range"),
+                        "cursor_offset": ti.get("cursor_offset")})
         finally:
             d.quit()
 
@@ -8728,6 +9591,11 @@ def main():
             runner.run_ime_long_text_regressions(fixture)
             runner.run_ime_blur_refocus_regressions(fixture)
             runner.run_ime_composition_cancel_regressions(fixture)
+            runner.run_ppy51_blink(fixture)
+            runner.run_ppy51_drag_selection(fixture)
+            runner.run_ppy51_double_click(fixture)
+            runner.run_ppy51_segment_keys(fixture)
+            runner.run_ppy51_custom_host(fixture)
             if not args.skip_stress:
                 stress = Path(args.stress_fixture).resolve()
                 if stress.is_file():

@@ -504,6 +504,20 @@ fn err(id: u64, message: impl Into<String>) -> Value {
     json!({"ok": false, "id": id, "error": message.into()})
 }
 
+fn parse_mouse_modifiers(tokens: &[&str]) -> Modifiers {
+    let mut modifiers = Modifiers::default();
+    for token in tokens {
+        match *token {
+            "shift" => modifiers.shift = true,
+            "ctrl" | "control" => modifiers.control = true,
+            "alt" | "option" => modifiers.alt = true,
+            "cmd" | "platform" | "win" => modifiers.platform = true,
+            _ => {}
+        }
+    }
+    modifiers
+}
+
 fn parse_pref(s: &str) -> Option<ThemePreference> {
     match s.trim() {
         "system" => Some(ThemePreference::System),
@@ -795,6 +809,108 @@ pub fn run_cli() {
                     ok(id, json!({"draghit": [nums[0], nums[1]], "click_count": click_count, "drag_events": drag_events}))
                 }
             }
+            "mousedown" => {
+                let tokens: Vec<&str> = arg.split_whitespace().collect();
+                if tokens.len() < 2 {
+                    err(id, "usage: mousedown x y [click_count] [modifiers...]")
+                } else {
+                    let x: f32 = tokens[0].parse().unwrap_or(0.0);
+                    let y: f32 = tokens[1].parse().unwrap_or(0.0);
+                    let mut index = 2;
+                    let click_count = tokens
+                        .get(index)
+                        .and_then(|value| value.parse::<usize>().ok())
+                        .map(|count| {
+                            index += 1;
+                            count.max(1)
+                        })
+                        .unwrap_or(1);
+                    let modifiers = parse_mouse_modifiers(&tokens[index..]);
+                    let pos: Point<gpui::Pixels> = point(px(x), px(y));
+                    cx.simulate_mouse_move(window.into(), pos, None, modifiers);
+                    cx.simulate_event(
+                        window.into(),
+                        MouseDownEvent {
+                            button: MouseButton::Left,
+                            position: pos,
+                            modifiers,
+                            click_count,
+                            first_mouse: false,
+                        },
+                    );
+                    cx.run_until_parked();
+                    ok(id, json!({
+                        "mousedown": [x, y],
+                        "click_count": click_count,
+                        "modifiers": format!("{modifiers:?}"),
+                    }))
+                }
+            }
+            "dragmove" => {
+                let tokens: Vec<&str> = arg.split_whitespace().collect();
+                if tokens.len() < 2 {
+                    err(id, "usage: dragmove x y [modifiers...]")
+                } else {
+                    let x: f32 = tokens[0].parse().unwrap_or(0.0);
+                    let y: f32 = tokens[1].parse().unwrap_or(0.0);
+                    let modifiers = parse_mouse_modifiers(&tokens[2..]);
+                    cx.simulate_mouse_move(
+                        window.into(),
+                        point(px(x), px(y)),
+                        Some(MouseButton::Left),
+                        modifiers,
+                    );
+                    cx.run_until_parked();
+                    ok(id, json!({
+                        "dragmove": [x, y],
+                        "modifiers": format!("{modifiers:?}"),
+                    }))
+                }
+            }
+            "mouseup" => {
+                let tokens: Vec<&str> = arg.split_whitespace().collect();
+                if tokens.len() < 2 {
+                    err(id, "usage: mouseup x y [modifiers...]")
+                } else {
+                    let x: f32 = tokens[0].parse().unwrap_or(0.0);
+                    let y: f32 = tokens[1].parse().unwrap_or(0.0);
+                    let modifiers = parse_mouse_modifiers(&tokens[2..]);
+                    let pos: Point<gpui::Pixels> = point(px(x), px(y));
+                    cx.simulate_event(
+                        window.into(),
+                        MouseUpEvent {
+                            button: MouseButton::Left,
+                            position: pos,
+                            modifiers,
+                            click_count: 1,
+                        },
+                    );
+                    cx.run_until_parked();
+                    ok(id, json!({
+                        "mouseup": [x, y],
+                        "modifiers": format!("{modifiers:?}"),
+                    }))
+                }
+            }
+            "simulate-window-active" => match arg.trim() {
+                "active" => {
+                    let _ = window.update(&mut cx, |view, window, cx| {
+                        view.simulate_window_active(true, window, cx);
+                    });
+                    cx.run_until_parked();
+                    let theme_json = window_theme_json(&window, &mut cx);
+                    ok(id, json!({"window_active": true, "theme": theme_json}))
+                }
+                "inactive" => {
+                    let _ = window.update(&mut cx, |view, window, cx| {
+                        view.simulate_window_active(false, window, cx);
+                    });
+                    cx.run_until_parked();
+                    let theme_json = window_theme_json(&window, &mut cx);
+                    ok(id, json!({"window_active": false, "theme": theme_json}))
+                }
+                _ => err(id, "usage: simulate-window-active active|inactive"),
+            },
             "move" => {
                 let nums: Vec<f32> = arg.split_whitespace().filter_map(|s| s.parse().ok()).collect();
                 if nums.len() != 2 {
@@ -845,7 +961,6 @@ pub fn run_cli() {
                         m.clock_unix_override = Some(now);
                         m.sessions.tick_approval(now);
                     }
-                    let _ = window.update(&mut cx, |_view, _window, cx| cx.notify());
                 }
                 cx.run_until_parked();
                 let dialog = model.borrow().sessions.dialog.clone();
@@ -1390,6 +1505,7 @@ fn window_layout_json(window: &WindowHandle<AppView>, cx: &mut VisualTestAppCont
                         "content_w": geometry.bounds.size.width.as_f32(),
                         "content_h": geometry.bounds.size.height.as_f32(),
                         "line_height": geometry.line_height.as_f32(),
+                        "caret_visible": focused && view.caret_visible,
                         "caret_bounds": caret_bounds.map(|b| json!({
                             "left": b.left().as_f32(),
                             "top": b.top().as_f32(),

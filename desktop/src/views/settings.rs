@@ -199,7 +199,7 @@ fn host_custom_input(
     let value = form.listen_host.clone();
     let field_ref = FieldRef::Text(TextFieldId::SettingsHost);
     let focused = view.active_field_ref() == Some(field_ref);
-    let selected_all = focused && form.host_select_all;
+    let selected_all = focused && form.host_select_all && !view.host_select_all_inline;
     let focus = view.field_focus(TextFieldId::SettingsHost);
     let empty = value.is_empty();
     let text_color = if empty {
@@ -225,6 +225,7 @@ fn host_custom_input(
                     TextFieldId::SettingsHost,
                     event.position,
                     event.modifiers.shift,
+                    event.click_count,
                     window,
                     cx,
                 );

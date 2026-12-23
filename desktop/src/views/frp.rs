@@ -164,6 +164,7 @@ fn address_input(
                     field,
                     event.position,
                     event.modifiers.shift,
+                    event.click_count,
                     window,
                     cx,
                 );

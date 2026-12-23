@@ -392,13 +392,21 @@ pub(crate) fn text_input_overlay(
             }
         },
         move |bounds, prepaint, window, cx| {
-            let (is_active, suppress_selection) = {
+            let now = cx.background_executor().now();
+            let (is_active, suppress_selection, caret_drawable, drag_on_field) = {
                 let view = entity.read(cx);
                 let active = view.active_field_ref() == Some(field);
                 let suppress = field == FieldRef::Text(TextFieldId::SettingsHost)
-                    && view.model.borrow().settings.form.host_select_all;
-                (active, suppress)
+                    && view.model.borrow().settings.form.host_select_all
+                    && !view.host_select_all_inline;
+                let drawable = active
+                    && focus.is_focused(window)
+                    && view.caret_should_paint_at(window, now);
+                let dragging = view.is_dragging_field(field);
+                (active, suppress, drawable, dragging)
             };
+            let has_selection = prepaint.selection.is_some();
+            let caret_visible = caret_drawable && !has_selection;
             entity.update(cx, |view, _cx| {
                 view.field_geometries.insert(
                     field,
@@ -412,6 +420,9 @@ pub(crate) fn text_input_overlay(
                         run: prepaint.run.clone(),
                     },
                 );
+                if is_active {
+                    view.caret_visible = caret_visible;
+                }
             });
 
             if is_active {
@@ -461,7 +472,7 @@ pub(crate) fn text_input_overlay(
                     }
                 }
 
-                if focus.is_focused(window) {
+                if caret_visible {
                     let caret_bounds = caret_paint_bounds(
                         bounds,
                         prepaint.line_height,
@@ -469,6 +480,45 @@ pub(crate) fn text_input_overlay(
                     );
                     window.paint_quad(fill(caret_bounds, caret_color));
                 }
+            }
+
+            if drag_on_field {
+                let move_entity = entity.clone();
+                window.on_mouse_event(
+                    move |event: &gpui::MouseMoveEvent, phase, window, cx| {
+                        if phase != gpui::DispatchPhase::Capture {
+                            return;
+                        }
+                        let mut was_dragging = false;
+                        let _ = move_entity.update(cx, |view, cx| {
+                            was_dragging = view.is_dragging_field(field);
+                            if was_dragging {
+                                view.on_drag_window_mouse_move(event, window, cx);
+                            }
+                        });
+                        if was_dragging {
+                            cx.stop_propagation();
+                        }
+                    },
+                );
+                let up_entity = entity.clone();
+                window.on_mouse_event(
+                    move |event: &gpui::MouseUpEvent, phase, window, cx| {
+                        if phase != gpui::DispatchPhase::Capture {
+                            return;
+                        }
+                        let mut was_dragging = false;
+                        let _ = up_entity.update(cx, |view, cx| {
+                            was_dragging = view.is_dragging_field(field);
+                            if was_dragging {
+                                view.on_drag_window_mouse_up(event, window, cx);
+                            }
+                        });
+                        if was_dragging {
+                            cx.stop_propagation();
+                        }
+                    },
+                );
             }
         },
     )
@@ -510,6 +560,7 @@ pub(crate) fn text_field(
                     id,
                     event.position,
                     event.modifiers.shift,
+                    event.click_count,
                     window,
                     cx,
                 );
