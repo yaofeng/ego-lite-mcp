@@ -3936,7 +3936,7 @@ mod root_click_tests {
     use gpui::{Modifiers, MouseButton, MouseDownEvent, TestAppContext};
 
     fn dummy_slot() -> Arc<SidecarSlot> {
-        #[cfg(target_os = "macos")]
+        #[cfg(unix)]
         let config = SidecarConfig::new("/usr/bin/true");
         #[cfg(target_os = "windows")]
         let config = SidecarConfig::new("cmd.exe").arg("/C").arg("exit");
