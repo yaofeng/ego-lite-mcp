@@ -1,0 +1,217 @@
+name: Manual Tests
+
+# Manually triggered cross-platform test run.
+#   - test-ubuntu mirrors the `test` job from release.yml (workflow/shell
+#     validation, Go tests, version-injected Rust tests) for pre-release checks.
+#   - test-windows runs the Windows-only Go and desktop tests that release.yml
+#     never executes (it only builds and smokes the Windows package).
+# Pick any branch, tag or commit via the `ref` input (default: main). On failure
+# each job uploads its full step log as `test-logs-ubuntu` / `test-logs-windows`.
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Branch, tag or commit to test (default: main)'
+        required: false
+        default: main
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  test-ubuntu:
+    name: Ubuntu tests
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Resolve test version
+        shell: bash
+        env:
+          REF: ${{ inputs.ref || github.ref }}
+        run: |
+          set -euo pipefail
+          mkdir -p logs
+          log="logs/ubuntu.log"
+          {
+            echo "=== resolve test version ==="
+            echo "ref=$REF"
+            echo "checked_out_commit=$(git rev-parse HEAD)"
+          } | tee -a "$log"
+          ref_name="${REF#refs/tags/}"
+          if version="$(scripts/release-version.sh "$ref_name" 2>/dev/null)"; then
+            echo "release tag $ref_name -> version=$version" | tee -a "$log"
+          else
+            version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' desktop/Cargo.toml | head -n 1)"
+            echo "not a release tag -> package version=$version" | tee -a "$log"
+          fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+      - name: Record environment
+        shell: bash
+        run: |
+          set -euo pipefail
+          log="logs/ubuntu.log"
+          {
+            echo "=== environment ==="
+            uname -a
+            go version
+            rustc --version
+            cargo --version
+            git rev-parse HEAD
+            echo "VERSION=$VERSION"
+          } 2>&1 | tee -a "$log"
+      - name: Validate release workflow structure (if PyYAML available)
+        shell: bash
+        run: |
+          set -euo pipefail
+          log="logs/ubuntu.log"
+          {
+            echo "=== validate workflow structure ==="
+            if python3 -c 'import yaml' 2>/dev/null; then
+              python3 scripts/test-release-workflow.py
+            else
+              echo "PyYAML unavailable; skipping local workflow structure test"
+            fi
+          } 2>&1 | tee -a "$log"
+      - name: Validate release helper and shell scripts
+        shell: bash
+        run: |
+          set -euo pipefail
+          log="logs/ubuntu.log"
+          {
+            echo "=== validate release helper and shell scripts ==="
+            bash -n scripts/build-macos.sh scripts/package-internal.sh scripts/smoke-sidecar.sh scripts/release-version.sh scripts/test-package-scripts.sh
+            test "$(scripts/release-version.sh v0.1.0)" = "0.1.0"
+            test "$(scripts/release-version.sh v1.2.3)" = "1.2.3"
+            for bad in v0.1 1.0.0 v1.0.0-rc1 v1.2.3.4 vfoo v; do
+              if scripts/release-version.sh "$bad" >/dev/null 2>&1; then
+                echo "release-version.sh accepted invalid tag: $bad" >&2
+                exit 1
+              fi
+            done
+          } 2>&1 | tee -a "$log"
+      - name: Go tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          log="logs/ubuntu.log"
+          {
+            echo "=== CGO_ENABLED=0 go test ./... ==="
+            CGO_ENABLED=0 go test ./...
+          } 2>&1 | tee -a "$log"
+      - name: Build test sidecar binaries with test version
+        shell: bash
+        run: |
+          set -euo pipefail
+          log="logs/ubuntu.log"
+          {
+            echo "=== build sidecar binaries ==="
+            mkdir -p bin
+            commit="$(git rev-parse --short=12 HEAD)"
+            build_time="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            ldflags="-X github.com/yaofeng/ego-lite-mcp/internal/buildinfo.Version=${VERSION} -X github.com/yaofeng/ego-lite-mcp/internal/buildinfo.Commit=${commit} -X github.com/yaofeng/ego-lite-mcp/internal/buildinfo.BuildTime=${build_time}"
+            CGO_ENABLED=0 go build -trimpath -ldflags "$ldflags" -o bin/egomcp ./cmd/egomcp
+            CGO_ENABLED=0 go build -trimpath -o bin/fakeego ./testdata/fakeego
+            out="$(bin/egomcp --version)"
+            echo "$out"
+            test "${out#egomcp $VERSION }" != "$out"
+          } 2>&1 | tee -a "$log"
+      - name: Rust tests with test version injection
+        shell: bash
+        run: |
+          set -euo pipefail
+          log="logs/ubuntu.log"
+          {
+            echo "=== cargo test ==="
+            export EGOMCP_VERSION="$VERSION"
+            export EGOMCP_COMMIT="$(git rev-parse --short=12 HEAD)"
+            export EGOMCP_BUILD_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            export EGOMCP_EXPECT_BUILD_VERSION="$VERSION"
+            export EGOMCP_EXPECT_SIDECAR_VERSION="$VERSION"
+            cargo test --manifest-path desktop/Cargo.toml --locked
+            out="$(cargo run --quiet --locked --manifest-path desktop/Cargo.toml --bin ego-lite-mcp-desktop -- --version)"
+            echo "$out"
+            test "${out#EgoLiteMCP $VERSION }" != "$out"
+          } 2>&1 | tee -a "$log"
+      - name: Upload failure logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-logs-ubuntu
+          path: logs/
+          if-no-files-found: ignore
+          retention-days: 14
+
+  test-windows:
+    name: Windows tests
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Record environment
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p logs
+          log="logs/windows.log"
+          {
+            echo "=== environment ==="
+            uname -a
+            go version
+            rustc --version
+            cargo --version
+            git rev-parse HEAD
+          } 2>&1 | tee -a "$log"
+      - name: Go tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          log="logs/windows.log"
+          {
+            echo "=== CGO_ENABLED=0 go test ./... ==="
+            CGO_ENABLED=0 go test ./...
+            echo "=== go test ./testdata/fakeego ==="
+            CGO_ENABLED=0 go test ./testdata/fakeego
+          } 2>&1 | tee -a "$log"
+      - name: Build test sidecar binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          log="logs/windows.log"
+          {
+            echo "=== build sidecar binaries ==="
+            mkdir -p bin
+            CGO_ENABLED=0 go build -trimpath -o bin/egomcp ./cmd/egomcp
+            CGO_ENABLED=0 go build -trimpath -o bin/fakeego ./testdata/fakeego
+            ls -l bin
+          } 2>&1 | tee -a "$log"
+      - name: Rust tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          log="logs/windows.log"
+          {
+            echo "=== cargo test ==="
+            cargo test --manifest-path desktop/Cargo.toml --locked
+          } 2>&1 | tee -a "$log"
+      - name: Upload failure logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-logs-windows
+          path: logs/
+          if-no-files-found: ignore
+          retention-days: 14
