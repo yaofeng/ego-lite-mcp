@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
-"""Local structural validation for the tag-triggered release workflow.
+"""Local structural validation for the GitHub workflows.
 
-Checks the workflow YAML structure (tag trigger, guard, tests, macOS/Windows
-builds, checksums, GitHub Release, artifact uploads), GitHub tag filter
-semantics for vX.Y.Z, scripts/release-version.sh behavior, and the version
-injection hooks in the build/smoke scripts.
+Checks the release workflow YAML structure (tag trigger, guard, tests,
+macOS/Windows builds, checksums, GitHub Release, artifact uploads), GitHub tag
+filter semantics for vX.Y.Z, scripts/release-version.sh behavior, and the
+version injection hooks in the build/smoke scripts. Also validates the manual
+test workflow (`.github/workflows/test.yml`): workflow_dispatch trigger with a
+`ref` input defaulting to `main`, Ubuntu test parity with `release.yml`, the
+Windows-only test job, and failure-log artifact uploads.
 
 Requires PyYAML (`python3 -c "import yaml"`).
 """
@@ -15,6 +18,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 WORKFLOW = ROOT / ".github/workflows/release.yml"
+MANUAL_WORKFLOW = ROOT / ".github/workflows/test.yml"
 
 try:
     import yaml
@@ -66,6 +70,149 @@ def github_tag_pattern_to_regex(pattern):
 
 def commands_text(steps):
     return "\n".join(str(s.get("run", "")) for s in steps if isinstance(s, dict))
+
+
+def step_dicts(job):
+    return [s for s in job.get("steps", []) if isinstance(s, dict)]
+
+
+def steps_using(job, prefix):
+    return [s for s in step_dicts(job) if str(s.get("uses", "")).startswith(prefix)]
+
+
+def check_manual_workflow():
+    if not MANUAL_WORKFLOW.is_file():
+        check("manual_workflow_exists", False, str(MANUAL_WORKFLOW))
+        return
+    check("manual_workflow_exists", True)
+
+    raw = MANUAL_WORKFLOW.read_text(encoding="utf-8")
+    doc = yaml.safe_load(raw)
+    # PyYAML 1.1 parses bare `on` as boolean True; normalize it.
+    on = doc.get("on", doc.get(True))
+    check("manual.trigger_is_workflow_dispatch_only",
+          isinstance(on, dict) and set(on.keys()) == {"workflow_dispatch"},
+          repr(list(on.keys()) if isinstance(on, dict) else on))
+    dispatch = (on or {}).get("workflow_dispatch") if isinstance(on, dict) else None
+    inputs = dispatch.get("inputs", {}) if isinstance(dispatch, dict) else {}
+    ref_input = inputs.get("ref", {}) if isinstance(inputs, dict) else {}
+    check("manual.ref_input_defaults_to_main",
+          isinstance(ref_input, dict) and ref_input.get("default") == "main",
+          repr(ref_input))
+
+    jobs = doc.get("jobs", {})
+    check("manual.has_ubuntu_and_windows_jobs",
+          {"test-ubuntu", "test-windows"} <= set(jobs.keys()),
+          repr(sorted(jobs.keys())))
+    ubuntu = jobs.get("test-ubuntu", {})
+    windows = jobs.get("test-windows", {})
+    check("manual.ubuntu_runner_is_24_04",
+          ubuntu.get("runs-on") == "ubuntu-24.04", repr(ubuntu.get("runs-on")))
+    check("manual.windows_runner_is_2025",
+          windows.get("runs-on") == "windows-2025", repr(windows.get("runs-on")))
+
+    for label, job in (("ubuntu", ubuntu), ("windows", windows)):
+        checkouts = steps_using(job, "actions/checkout@")
+        checkout_ref = str((checkouts[0].get("with") or {}).get("ref", "")) if checkouts else ""
+        check("manual.%s_checks_out_requested_ref" % label,
+              "inputs.ref" in checkout_ref, repr(checkouts[:1]))
+        go_steps = steps_using(job, "actions/setup-go@")
+        go_with = (go_steps[0].get("with") or {}) if go_steps else {}
+        check("manual.%s_go_toolchain_matches_release" % label,
+              go_with.get("go-version-file") == "go.mod" and bool(go_with.get("cache")),
+              repr(go_steps[:1]))
+        check("manual.%s_rust_toolchain_is_stable" % label,
+              any(s.get("uses") == "dtolnay/rust-toolchain@stable" for s in step_dicts(job)),
+              repr([s.get("uses") for s in step_dicts(job)]))
+        uploads = steps_using(job, "actions/upload-artifact@")
+        failure_uploads = [
+            s for s in uploads
+            if "failure()" in str(s.get("if", ""))
+            and "logs" in str((s.get("with") or {}).get("path", ""))
+        ]
+        check("manual.%s_uploads_full_logs_on_failure" % label,
+              bool(failure_uploads), repr(uploads[-2:]))
+        cmds = commands_text(step_dicts(job))
+        check("manual.%s_tees_step_output_into_logs" % label,
+              "tee" in cmds and "logs/" in cmds, cmds[-300:])
+
+    ubuntu_cmds = commands_text(step_dicts(ubuntu))
+    check("manual.ubuntu_matches_release_test_validation",
+          all(s in ubuntu_cmds for s in [
+              "scripts/test-release-workflow.py",
+              "bash -n scripts/build-macos.sh scripts/package-internal.sh "
+              "scripts/smoke-sidecar.sh scripts/release-version.sh scripts/test-package-scripts.sh",
+              "for bad in v0.1 1.0.0 v1.0.0-rc1 v1.2.3.4 vfoo v; do",
+          ]), ubuntu_cmds[-1500:])
+    check("manual.ubuntu_runs_go_and_rust_tests_like_release",
+          "CGO_ENABLED=0 go test ./..." in ubuntu_cmds
+          and "cargo test --manifest-path desktop/Cargo.toml --locked" in ubuntu_cmds
+          and "cargo run --quiet --locked --manifest-path desktop/Cargo.toml "
+              "--bin ego-lite-mcp-desktop -- --version" in ubuntu_cmds,
+          ubuntu_cmds[-1500:])
+    check("manual.ubuntu_injects_resolved_version_like_release",
+          all(s in ubuntu_cmds for s in [
+              "scripts/release-version.sh",
+              "Cargo.toml",
+              "EGOMCP_VERSION", "EGOMCP_EXPECT_BUILD_VERSION",
+              "EGOMCP_EXPECT_SIDECAR_VERSION",
+              "buildinfo.Version=${VERSION}", "bin/egomcp --version",
+              "egomcp $VERSION", "EgoLiteMCP $VERSION",
+          ]), ubuntu_cmds[-1500:])
+
+    windows_cmds = commands_text(step_dicts(windows))
+    check("manual.windows_runs_go_and_fakeego_tests",
+          "CGO_ENABLED=0 go test ./..." in windows_cmds
+          and "CGO_ENABLED=0 go test ./testdata/fakeego" in windows_cmds,
+          windows_cmds[-1500:])
+    check("manual.windows_builds_sidecars_before_cargo_test",
+          all(s in windows_cmds for s in [
+              "-o bin/egomcp.exe ./cmd/egomcp",
+              "-o bin/fakeego.exe ./testdata/fakeego",
+              "cargo test --manifest-path desktop/Cargo.toml --locked",
+          ]), windows_cmds[-1500:])
+    if all(s in windows_cmds for s in [
+            "-o bin/fakeego.exe ./testdata/fakeego",
+            "cargo test --manifest-path desktop/Cargo.toml --locked"]):
+        check("manual.windows_cargo_test_after_sidecar_build",
+              windows_cmds.index("cargo test --manifest-path desktop/Cargo.toml --locked")
+              > windows_cmds.index("-o bin/fakeego.exe ./testdata/fakeego"))
+
+    windows_steps = step_dicts(windows)
+    windows_by_id = {s.get("id"): s for s in windows_steps if s.get("id")}
+    resumable_ids = ["go_tests", "fakeego_tests", "build_sidecars", "rust_tests"]
+    check("manual.windows_keeps_running_after_failures",
+          all(windows_by_id.get(i, {}).get("continue-on-error") is True
+              for i in resumable_ids),
+          repr({i: windows_by_id.get(i, {}).get("continue-on-error")
+                for i in resumable_ids}))
+    summary = windows_by_id.get("result_summary", {})
+    summary_env = summary.get("env") or {}
+    summary_run = str(summary.get("run", ""))
+    check("manual.windows_final_summary_gate",
+          str(summary.get("if", "")) == "always()"
+          and all(any("steps.%s.outcome" % i in str(v)
+                      for v in summary_env.values())
+                  for i in resumable_ids)
+          and "exit 1" in summary_run
+          and "tee" in summary_run,
+          repr((summary.get("if"), summary_env, summary_run[-500:])))
+    if summary in windows_steps:
+        upload_idx = next((i for i, s in enumerate(windows_steps)
+                           if "actions/upload-artifact@" in str(s.get("uses", ""))
+                           and "failure()" in str(s.get("if", ""))), -1)
+        check("manual.windows_failure_upload_after_summary",
+              upload_idx > windows_steps.index(summary),
+              repr((windows_steps.index(summary), upload_idx)))
+
+    docs = (ROOT / "docs/release-automation.md").read_text(encoding="utf-8")
+    check("manual.docs_describe_trigger_and_logs",
+          all(s in docs for s in [
+              ".github/workflows/test.yml", "workflow_dispatch",
+              "test-logs-ubuntu", "test-logs-windows",
+              "bin/egomcp.exe", "bin/fakeego.exe",
+              "continue-on-error", "Check test results",
+          ]), "docs/release-automation.md")
 
 
 def main():
@@ -207,6 +354,8 @@ def main():
           "README.txt" in build_win and "0\\.1\\.0-internal\\.2" in build_win)
     check("smoke_sh_checks_desktop_version", "desktop.version matches build-info" in smoke_sh)
     check("smoke_ps_checks_desktop_version", "desktop.version matches build-info" in smoke_ps)
+
+    check_manual_workflow()
 
     if failures:
         print("FAILED %d checks: %s" % (len(failures), ", ".join(failures)))

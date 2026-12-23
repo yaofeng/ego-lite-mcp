@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 )
@@ -22,19 +23,24 @@ func openTemp(t *testing.T) (*Store, string) {
 
 func TestMigrationsIdempotent(t *testing.T) {
 	s, path := openTemp(t)
-	info, err := os.Stat(path)
-	if err != nil {
-		t.Fatalf("stat db: %v", err)
-	}
-	if perm := info.Mode().Perm(); perm != 0o600 {
-		t.Errorf("db mode = %o, want 600", perm)
-	}
-	dirInfo, err := os.Stat(filepath.Dir(path))
-	if err != nil {
-		t.Fatalf("stat dir: %v", err)
-	}
-	if perm := dirInfo.Mode().Perm(); perm != 0o700 {
-		t.Errorf("dir mode = %o, want 700", perm)
+	// Windows file modes only carry the read-only bit (Chmod cannot express
+	// 0600/0700), so the POSIX permission assertions are skipped there. Open
+	// still calls Chmod on every platform; only the observable mode differs.
+	if runtime.GOOS != "windows" {
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatalf("stat db: %v", err)
+		}
+		if perm := info.Mode().Perm(); perm != 0o600 {
+			t.Errorf("db mode = %o, want 600", perm)
+		}
+		dirInfo, err := os.Stat(filepath.Dir(path))
+		if err != nil {
+			t.Fatalf("stat dir: %v", err)
+		}
+		if perm := dirInfo.Mode().Perm(); perm != 0o700 {
+			t.Errorf("dir mode = %o, want 700", perm)
+		}
 	}
 	if err := s.Close(); err != nil {
 		t.Fatalf("close: %v", err)

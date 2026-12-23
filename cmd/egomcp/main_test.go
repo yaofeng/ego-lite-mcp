@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -15,7 +14,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"testing"
 	"time"
 
@@ -61,8 +59,8 @@ func TestMain(m *testing.M) {
 		}
 		return nil
 	}
-	egomcpBin = filepath.Join(dir, "egomcp")
-	fakeegoBin = filepath.Join(dir, "fakeego")
+	egomcpBin = filepath.Join(dir, testBinaryName("egomcp"))
+	fakeegoBin = filepath.Join(dir, testBinaryName("fakeego"))
 	if err := build(egomcpBin, "."); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
@@ -334,32 +332,6 @@ func waitActiveChildCount(t *testing.T, p *sidecarProc, want int, timeout time.D
 	}
 	t.Fatalf("active children = %v, want %d; stderr=%s", last, want, p.stderr.String())
 	return nil
-}
-
-func processExists(pid int) bool {
-	err := syscall.Kill(pid, 0)
-	if err != nil && !errors.Is(err, syscall.EPERM) {
-		return false
-	}
-	out, err := exec.Command("ps", "-o", "stat=", "-p", strconv.Itoa(pid)).Output()
-	if err != nil {
-		return false
-	}
-	stat := strings.TrimSpace(string(out))
-	return stat != "" && !strings.HasPrefix(stat, "Z")
-}
-
-func waitProcessGone(t *testing.T, pid int, timeout time.Duration) {
-	t.Helper()
-	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
-		if !processExists(pid) {
-			return
-		}
-		time.Sleep(15 * time.Millisecond)
-	}
-	_ = syscall.Kill(pid, syscall.SIGKILL)
-	t.Errorf("process %d still exists after %s", pid, timeout)
 }
 
 type probeResultView struct {

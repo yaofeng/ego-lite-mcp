@@ -143,7 +143,16 @@ func (r *ExecRunner) Run(ctx context.Context, script string, opts RunOptions) (R
 			res.TimedOut = true
 		}
 	}
-	// Reap any grandchildren still alive in the process tree.
+	// A surviving descendant may inherit stdout/stderr and keep the pipes
+	// open after the CLI exits. cmd.Wait then reports ErrWaitDelay even though
+	// the CLI itself exited successfully; treat that as success so captured
+	// output is still parsed instead of misreporting upstream_unavailable.
+	if errors.Is(waitErr, exec.ErrWaitDelay) && cmd.ProcessState != nil && cmd.ProcessState.Success() {
+		waitErr = nil
+	}
+	// Release the process-tree handle. Descendants that outlive the CLI are
+	// intentionally left running on normal completion; timeout, cancellation
+	// and KillAll already terminate the tree through Kill/KillExternal.
 	proc.Close()
 
 	res.DurationMs = time.Since(start).Milliseconds()
@@ -157,7 +166,15 @@ func (r *ExecRunner) Run(ctx context.Context, script string, opts RunOptions) (R
 	}
 	var exitErr *exec.ExitError
 	if errors.As(waitErr, &exitErr) {
-		res.ExitCode = exitErr.ExitCode()
+		// A run terminated by us (cancel, timeout, KillAll/shutdown) has no
+		// meaningful child exit code: Unix reports -1 for SIGKILL while
+		// Windows reports the code passed to TerminateJobObject. Normalize
+		// those to -1 so callers observe the same value on every platform.
+		if res.Canceled || res.TimedOut {
+			res.ExitCode = -1
+		} else {
+			res.ExitCode = exitErr.ExitCode()
+		}
 		return res, nil
 	}
 	return res, waitErr

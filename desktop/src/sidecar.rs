@@ -22,6 +22,12 @@ use std::time::{Duration, Instant};
 /// How long a single request waits for its response by default.
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// How long `profiles.create` waits for its response. The Go side runs the
+/// runtime `createProfile` call with a 15s deadline, so the desktop must wait
+/// longer than that (plus IPC/startup headroom) instead of timing out at the
+/// 5s default and losing the late response.
+pub const PROFILE_CREATE_REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+
 #[derive(Debug, Clone)]
 pub struct SidecarConfig {
     pub program: PathBuf,
@@ -350,7 +356,11 @@ fn response_into_result(response: Response) -> Result<Value, SidecarError> {
     }
 }
 
-#[cfg(test)]
+// The test doubles below are POSIX shell scripts driven through /bin/sh, so
+// they only run on Unix. On Windows the sidecar request/response, exit and
+// shutdown paths are exercised against the real Go backend by
+// tests/real_sidecar_workspaces.rs, and app.rs has cmd.exe-based root tests.
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use serde_json::json;

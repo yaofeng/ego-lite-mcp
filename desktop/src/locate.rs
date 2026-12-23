@@ -285,12 +285,12 @@ mod tests {
     fn macos_app_bundle_and_path_ego_browser_resolution() {
         let base = tmp_dir("bundle");
         let app = base.join("Installed").join("EgoLiteMCP.app");
-        let exe = app.join("Contents/MacOS/EgoLiteMCP");
-        let embedded = app.join("Contents/Resources/egomcp");
+        let exe = app.join("Contents/MacOS").join(exe_file_name("EgoLiteMCP"));
+        let embedded = app.join("Contents/Resources").join(exe_file_name("egomcp"));
         touch(&exe);
         touch(&embedded);
         let bindir = base.join("usr-local-bin");
-        let ego = bindir.join("ego-browser");
+        let ego = bindir.join(exe_file_name("ego-browser"));
         touch(&ego);
 
         let res = resolve_for_exe(

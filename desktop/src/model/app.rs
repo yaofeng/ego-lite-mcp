@@ -5,10 +5,13 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::time::Duration;
 
 use crate::ipc::Event;
 use crate::notifications::{NotificationCenter, NotificationLevel};
-use crate::sidecar::{SidecarError, SidecarState};
+use crate::sidecar::{
+    DEFAULT_REQUEST_TIMEOUT, PROFILE_CREATE_REQUEST_TIMEOUT, SidecarError, SidecarState,
+};
 
 use super::audit::{AuditRecord, AuditStats, AuditState, PageApplyMode};
 use super::keys::{
@@ -286,6 +289,16 @@ impl RequestSpec {
     pub fn user(mut self) -> Self {
         self.origin = RequestOrigin::User;
         self
+    }
+
+    /// Per-request timeout used when dispatching to the sidecar. Profile
+    /// creation runs a slow runtime call on the Go side (15s deadline), so
+    /// it waits longer than the default; everything else keeps the default.
+    pub fn request_timeout(&self) -> Duration {
+        match self.kind {
+            RequestKind::ProfileCreate { .. } => PROFILE_CREATE_REQUEST_TIMEOUT,
+            _ => DEFAULT_REQUEST_TIMEOUT,
+        }
     }
 }
 
@@ -4670,6 +4683,23 @@ mod tests {
         assert_eq!(dlg.input, "Brand New");
         assert_eq!(dlg.action, KeySubmitAction::CreateKey);
         assert_eq!(dlg.confirm_message(), "Profile “Brand New” 不存在，是否新建？");
+    }
+
+    #[test]
+    fn test_profile_create_request_timeout_matches_go_side() {
+        let create = AppModel::profile_create_request("Fresh");
+        assert_eq!(
+            create.request_timeout(),
+            crate::sidecar::PROFILE_CREATE_REQUEST_TIMEOUT
+        );
+        assert!(
+            create.request_timeout() >= std::time::Duration::from_secs(20),
+            "profiles.create must outlast the Go side's 15s runtime deadline"
+        );
+        assert_eq!(
+            AppModel::profiles_request().request_timeout(),
+            crate::sidecar::DEFAULT_REQUEST_TIMEOUT
+        );
     }
 
     #[test]
