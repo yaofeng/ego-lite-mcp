@@ -299,6 +299,8 @@ pub(crate) fn text_input_overlay(
     let value = value.to_string();
     let display: SharedString = if value.is_empty() {
         placeholder.to_string().into()
+    } else if field == FieldRef::Text(TextFieldId::SettingsHost) {
+        text_edit::single_line_display_text(&value).into()
     } else {
         value.clone().into()
     };
@@ -341,7 +343,12 @@ pub(crate) fn text_input_overlay(
             let visible_width = (bounds.size.width - px(TEXT_CARET_PAINT_WIDTH)).max(px(0.0));
             let max_scroll = (line.width() - visible_width).max(px(0.0));
             let mut scroll_x = px(0.0);
-            if is_active && !value.is_empty() {
+            if field == FieldRef::Text(TextFieldId::SettingsHost) && !is_active && !value.is_empty()
+            {
+                // Preserve the custom listen-host scroll offset across blur
+                // (PPY-53 echo/layout diagnostics keep the tail in view).
+                scroll_x = previous_scroll.clamp(px(0.0), max_scroll);
+            } else if is_active && !value.is_empty() {
                 scroll_x = previous_scroll.clamp(px(0.0), max_scroll);
                 let cursor_line_x = line.x_for_index(cursor_byte);
                 if cursor_line_x < scroll_x {
@@ -385,7 +392,21 @@ pub(crate) fn text_input_overlay(
             }
         },
         move |bounds, prepaint, window, cx| {
-            let is_active = entity.read(cx).active_field_ref() == Some(field);
+            let now = cx.background_executor().now();
+            let (is_active, suppress_selection, caret_drawable, drag_on_field) = {
+                let view = entity.read(cx);
+                let active = view.active_field_ref() == Some(field);
+                let suppress = field == FieldRef::Text(TextFieldId::SettingsHost)
+                    && view.model.borrow().settings.form.host_select_all
+                    && !view.host_select_all_inline;
+                let drawable = active
+                    && focus.is_focused(window)
+                    && view.caret_should_paint_at(window, now);
+                let dragging = view.is_dragging_field(field);
+                (active, suppress, drawable, dragging)
+            };
+            let has_selection = prepaint.selection.is_some();
+            let caret_visible = caret_drawable && !has_selection;
             entity.update(cx, |view, _cx| {
                 view.field_geometries.insert(
                     field,
@@ -399,6 +420,9 @@ pub(crate) fn text_input_overlay(
                         run: prepaint.run.clone(),
                     },
                 );
+                if is_active {
+                    view.caret_visible = caret_visible;
+                }
             });
 
             if is_active {
@@ -410,7 +434,7 @@ pub(crate) fn text_input_overlay(
 
                 let clip_left = bounds.left();
                 let clip_right = bounds.right();
-                if let Some((x0, x1)) = prepaint.selection {
+                if let Some((x0, x1)) = prepaint.selection.filter(|_| !suppress_selection) {
                     let left = (bounds.left() + x0).clamp(clip_left, clip_right);
                     let right = (bounds.left() + x1).clamp(clip_left, clip_right);
                     if right > left {
@@ -448,7 +472,7 @@ pub(crate) fn text_input_overlay(
                     }
                 }
 
-                if focus.is_focused(window) {
+                if caret_visible {
                     let caret_bounds = caret_paint_bounds(
                         bounds,
                         prepaint.line_height,
@@ -456,6 +480,45 @@ pub(crate) fn text_input_overlay(
                     );
                     window.paint_quad(fill(caret_bounds, caret_color));
                 }
+            }
+
+            if drag_on_field {
+                let move_entity = entity.clone();
+                window.on_mouse_event(
+                    move |event: &gpui::MouseMoveEvent, phase, window, cx| {
+                        if phase != gpui::DispatchPhase::Capture {
+                            return;
+                        }
+                        let mut was_dragging = false;
+                        let _ = move_entity.update(cx, |view, cx| {
+                            was_dragging = view.is_dragging_field(field);
+                            if was_dragging {
+                                view.on_drag_window_mouse_move(event, window, cx);
+                            }
+                        });
+                        if was_dragging {
+                            cx.stop_propagation();
+                        }
+                    },
+                );
+                let up_entity = entity.clone();
+                window.on_mouse_event(
+                    move |event: &gpui::MouseUpEvent, phase, window, cx| {
+                        if phase != gpui::DispatchPhase::Capture {
+                            return;
+                        }
+                        let mut was_dragging = false;
+                        let _ = up_entity.update(cx, |view, cx| {
+                            was_dragging = view.is_dragging_field(field);
+                            if was_dragging {
+                                view.on_drag_window_mouse_up(event, window, cx);
+                            }
+                        });
+                        if was_dragging {
+                            cx.stop_propagation();
+                        }
+                    },
+                );
             }
         },
     )
@@ -497,6 +560,7 @@ pub(crate) fn text_field(
                     id,
                     event.position,
                     event.modifiers.shift,
+                    event.click_count,
                     window,
                     cx,
                 );

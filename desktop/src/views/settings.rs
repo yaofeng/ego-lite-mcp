@@ -3,15 +3,15 @@
 //! whitelists), plus data policy and persisted summary.
 
 use gpui::{
-    AnyElement, Bounds, Context, ElementId, FontWeight, IntoElement, KeyDownEvent, MouseButton,
-    Pixels, ShapedLine, SharedString, TextAlign, canvas, div, fill, point, prelude::*, px, rgb,
+    AnyElement, Context, ElementId, FontWeight, IntoElement, KeyDownEvent, MouseButton,
+    SharedString, div, prelude::*, px, rgb,
 };
 
 use super::{
     card_bg, checkbox_row, error_box, faint, icon_button, info_box, risk_badge,
-    secondary_button, selectable_chip, subheading,
+    secondary_button, selectable_chip, subheading, text_input_overlay,
 };
-use crate::app::{AppView, SettingsHostInputMetrics, caret_paint_bounds};
+use crate::app::{AppView, FieldRef};
 use crate::model::{
     AppModel, LISTEN_HOST_CUSTOM_LABEL, NETWORK_MODES, RiskLevel, TextFieldId,
     network_mode_risk, network_mode_summary,
@@ -30,13 +30,6 @@ const HOST_CUSTOM_PLACEHOLDER: &str = "输入自定义 IP";
 /// Port column width sized for seven 12px digits (~47.4px) plus the shared
 /// text field's 10px horizontal padding and 1px border on each side.
 const SETTINGS_PORT_COL_WIDTH: f32 = 80.0;
-
-struct HostInputPaint {
-    line: ShapedLine,
-    line_height: Pixels,
-    scroll_x: f32,
-    caret_bounds: Option<Bounds<Pixels>>,
-}
 
 /// Options panel rendered in the root overlay for the listen-address select:
 /// the three existing presets in order followed by the editable custom entry.
@@ -204,8 +197,9 @@ fn host_custom_input(
 ) -> impl IntoElement {
     let form = &model.settings.form;
     let value = form.listen_host.clone();
-    let focused = view.focused_field == Some(TextFieldId::SettingsHost);
-    let selected_all = focused && form.host_select_all;
+    let field_ref = FieldRef::Text(TextFieldId::SettingsHost);
+    let focused = view.active_field_ref() == Some(field_ref);
+    let selected_all = focused && form.host_select_all && !view.host_select_all_inline;
     let focus = view.field_focus(TextFieldId::SettingsHost);
     let empty = value.is_empty();
     let text_color = if empty {
@@ -213,110 +207,12 @@ fn host_custom_input(
     } else {
         rgb(theme.text)
     };
-    let caret_color = theme.accent;
-    let metrics_slot = view.settings_host_input_metrics.clone();
-    let value_for_paint = value.clone();
-    let cursor_for_paint = form.host_cursor;
-    let focused_for_paint = focused;
-    let input_canvas = canvas(
-        move |bounds, window, _cx| {
-            let style = window.text_style();
-            let font_size = style.font_size.to_pixels(window.rem_size());
-            let line_height = window.pixel_snap(
-                style
-                    .line_height
-                    .to_pixels(font_size.into(), window.rem_size()),
-            );
-            let display_text: SharedString = if value_for_paint.is_empty() {
-                HOST_CUSTOM_PLACEHOLDER.into()
-            } else if value_for_paint.contains('\n') || value_for_paint.contains('\r') {
-                // Keep malformed loaded values on one line; ASCII newline bytes
-                // map 1:1 to spaces so byte cursor offsets stay valid.
-                value_for_paint
-                    .chars()
-                    .map(|ch| if matches!(ch, '\n' | '\r') { ' ' } else { ch })
-                    .collect::<String>()
-                    .into()
-            } else {
-                value_for_paint.clone().into()
-            };
-            let cursor_byte = if value_for_paint.is_empty() {
-                0
-            } else {
-                let mut cursor = cursor_for_paint.min(value_for_paint.len());
-                while cursor > 0 && !value_for_paint.is_char_boundary(cursor) {
-                    cursor -= 1;
-                }
-                cursor
-            };
-            let run = style.to_run(display_text.len());
-            let line = window
-                .text_system()
-                .shape_line(display_text, font_size, &[run.clone()], None);
-            let text_width = line.width().as_f32();
-            let view_width = bounds.size.width.as_f32();
-            let caret_x = if value_for_paint.is_empty() {
-                0.0
-            } else {
-                line.x_for_index(cursor_byte).as_f32()
-            };
-            let previous_scroll = metrics_slot
-                .borrow()
-                .as_ref()
-                .map(|metrics| metrics.scroll_x)
-                .unwrap_or(0.0);
-            let margin = 4.0_f32.min(view_width / 4.0);
-            let max_scroll = (text_width + margin - view_width).max(0.0);
-            let mut scroll_x = previous_scroll.clamp(0.0, max_scroll);
-            if focused_for_paint {
-                if caret_x < scroll_x + margin {
-                    scroll_x = (caret_x - margin).clamp(0.0, max_scroll);
-                } else if caret_x > scroll_x + view_width - margin {
-                    scroll_x = (caret_x + margin - view_width).clamp(0.0, max_scroll);
-                }
-            }
-            let scroll_x = scroll_x.clamp(0.0, max_scroll);
-            let caret_visible_x = caret_x - scroll_x;
-            let caret_bounds = focused_for_paint.then(|| {
-                caret_paint_bounds(bounds, line_height, bounds.origin.x + px(caret_visible_x))
-            });
-            *metrics_slot.borrow_mut() = Some(SettingsHostInputMetrics {
-                content_bounds: bounds,
-                text: value_for_paint.clone(),
-                line: line.clone(),
-                cursor: cursor_byte,
-                caret_x,
-                caret_visible_x,
-                scroll_x,
-                text_width,
-                view_width,
-                line_height,
-                caret_bounds,
-                font_size,
-                run,
-            });
-            HostInputPaint {
-                line,
-                line_height,
-                scroll_x,
-                caret_bounds,
-            }
-        },
-        move |bounds, state, window, cx| {
-            let origin = point(bounds.origin.x - px(state.scroll_x), bounds.origin.y);
-            let _ = state.line.paint(
-                origin,
-                state.line_height,
-                TextAlign::Left,
-                None,
-                window,
-                cx,
-            );
-            if let Some(caret_bounds) = state.caret_bounds {
-                window.paint_quad(fill(caret_bounds, rgb(caret_color)));
-            }
-        },
-    );
+    let display: SharedString = if empty {
+        HOST_CUSTOM_PLACEHOLDER.to_string().into()
+    } else {
+        crate::text_edit::single_line_display_text(&value).into()
+    };
+    let display_opacity = if focused { 0.0 } else { 1.0 };
     div()
         .id(ElementId::Name(SharedString::from(
             "settings-host-custom-input",
@@ -325,14 +221,14 @@ fn host_custom_input(
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(|view, event: &gpui::MouseDownEvent, window, cx| {
-                view.focus_field(TextFieldId::SettingsHost, window, cx);
-                if let Some(cursor) = view.settings_host_cursor_at(event.position, window) {
-                    let mut model = view.model.borrow_mut();
-                    model.settings.form.set_listen_host_cursor(cursor);
-                    drop(model);
-                    view.sync_settings_host_field_edit(window);
-                    cx.notify();
-                }
+                view.focus_field_at(
+                    TextFieldId::SettingsHost,
+                    event.position,
+                    event.modifiers.shift,
+                    event.click_count,
+                    window,
+                    cx,
+                );
             }),
         )
         .on_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
@@ -363,22 +259,23 @@ fn host_custom_input(
                 .relative()
                 .w_full()
                 .min_w(px(0.0))
-                .overflow_hidden()
+                .truncate()
                 .child(
                     div()
                         .w_full()
                         .min_w(px(0.0))
-                        .whitespace_nowrap()
-                        .opacity(0.0)
-                        .child(SharedString::from("0")),
+                        .truncate()
+                        .opacity(display_opacity)
+                        .child(display),
                 )
-                .child(
-                    input_canvas
-                        .absolute()
-                        .top(px(0.0))
-                        .left(px(0.0))
-                        .size_full(),
-                ),
+                .child(text_input_overlay(
+                    view,
+                    cx,
+                    field_ref,
+                    theme,
+                    HOST_CUSTOM_PLACEHOLDER,
+                    &value,
+                )),
         )
 }
 

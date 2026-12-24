@@ -1708,6 +1708,50 @@ mod tests {
     }
 
     #[test]
+    fn test_host_select_all_cleared_by_pointer_cursor_updates_kept_by_select_all() {
+        // A fresh custom-first-fill arms whole-box select-all.
+        let mut pointer = SettingsState::new();
+        assert!(pointer.choose_custom_listen_host());
+        assert!(pointer.form.host_select_all);
+        let end = pointer.form.host_cursor;
+        assert_eq!(end, "127.0.0.1".len());
+
+        // Cmd+A is a shared-overlay selection action: the view updates its
+        // FieldEdit selection and never calls this model setter, so the
+        // first-fill flag stays set (covered end-to-end in UI acceptance).
+        assert!(pointer.form.host_select_all);
+
+        // New pointer operations (drag press, Shift+click, double-click)
+        // route through set_listen_host_cursor. Even a same-position update
+        // at the end must clear select-all and report a change.
+        assert!(pointer.form.set_listen_host_cursor(end));
+        assert!(!pointer.form.host_select_all);
+        assert_eq!(pointer.form.host_cursor, end);
+        assert_eq!(pointer.form.listen_host, "127.0.0.1");
+
+        // Drag press inside the value clears select-all and anchors there;
+        // subsequent drag moves keep it cleared at the new cursor.
+        let mut drag = SettingsState::new();
+        assert!(drag.choose_custom_listen_host());
+        assert!(drag.form.set_listen_host_cursor(1));
+        assert!(!drag.form.host_select_all);
+        assert_eq!(drag.form.host_cursor, 1);
+        assert!(drag.form.set_listen_host_cursor(4));
+        assert!(!drag.form.host_select_all);
+        assert_eq!(drag.form.host_cursor, 4);
+
+        // Shift+click and double-click expansions also clear select-all.
+        let mut shift_click = SettingsState::new();
+        assert!(shift_click.choose_custom_listen_host());
+        assert!(shift_click.form.set_listen_host_cursor(4));
+        assert!(!shift_click.form.host_select_all);
+        let mut double_click = SettingsState::new();
+        assert!(double_click.choose_custom_listen_host());
+        assert!(double_click.form.set_listen_host_cursor(end));
+        assert!(!double_click.form.host_select_all);
+    }
+
+    #[test]
     fn test_custom_host_full_ipv6_cursor_navigation_and_edit_position() {
         const FULL: &str = "2001:0db8:85a3:0000:0000:8a2e:0370:7334";
         let mut state = SettingsState::new();

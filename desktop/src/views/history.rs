@@ -87,7 +87,14 @@ fn compact_filter_text_field(
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |view, event: &gpui::MouseDownEvent, window, cx| {
-                view.focus_field_at(id, event.position, event.modifiers.shift, window, cx);
+                view.focus_field_at(
+                    id,
+                    event.position,
+                    event.modifiers.shift,
+                    event.click_count,
+                    window,
+                    cx,
+                );
             }),
         )
         .on_key_down(cx.listener(move |view, event: &KeyDownEvent, window, cx| {

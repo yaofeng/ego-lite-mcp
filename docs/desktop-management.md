@@ -308,7 +308,7 @@ EGOMCP_EGO_BROWSER_PATH="$PWD/bin/fakeego" \
 ### PPY-53 修复：自定义 IPv6 单行输入、光标可见与 900px 验收（2026-12-21）
 
 - **问题**：900px 窗宽下在自定义监听地址输入完整 IPv6（39 字符）时，普通文本节点在 142px 输入框内自动折成 3 行，输入框/监听行被撑高，导致监听端口与外部接入 URL 不再等高、左右两半列底部错位，且没有可见光标与横向滚动。
-- **单行输入与光标**：`SettingsForm` 新增 `host_cursor`（UTF-8 字节边界内的光标位置），`apply_listen_host_key` 支持 Left/Right/Home/End/Delete/Backspace 与在光标处插入，保留首次进入自定义的全选覆盖语义与自定义草稿；`set_listen_host_cursor` 支持点击输入框按字形位置放置光标。自定义输入框改为固定单行高度：用不可见的单行文本撑出与其它输入框一致的行高，`canvas` 按真实字体 shaping 结果在裁剪区域绘制文本与主题色光标；光标超出可视宽度时按字符宽度横向滚动并保留 4px 边距，移动光标/点击/保存回显均保持完整 IP 值不变（换行等畸形加载值在显示时 1:1 映射为空格，字节光标仍有效）。`host_custom_input` 布局高度与端口/外部 URL 输入框同为 35.5px，26×26 下拉按钮保持垂直居中。
+- **单行输入与光标**：`SettingsForm` 新增 `host_cursor`（UTF-8 字节边界内的光标位置），`apply_listen_host_key` 支持 Left/Right/Home/End/Delete/Backspace 与在光标处插入，保留首次进入自定义的全选覆盖语义与自定义草稿；`set_listen_host_cursor` 支持点击输入框按字形位置放置光标。自定义输入框改为固定单行高度：用不可见的单行文本撑出与其它输入框一致的行高，`canvas` 按真实字体 shaping 结果在裁剪区域绘制文本与主题色光标；光标超出可视宽度时按字符宽度横向滚动并保留 4px 边距（PPY-51 起自定义监听地址并入共享叠加层，横向滚动改为共享规则“光标始终可见、右侧至少 1px”，不再保留 4px 边距，见 PPY-51 一节），移动光标/点击/保存回显均保持完整 IP 值不变（换行等畸形加载值在显示时 1:1 映射为空格，字节光标仍有效）。`host_custom_input` 布局高度与端口/外部 URL 输入框同为 35.5px，26×26 下拉按钮保持垂直居中。
 - **验收**：`scripts/ui-theme-acceptance.py` 新增 `run_ppy53_ipv6_900_acceptance`（900×800、VPN 模式切自定义并输入 `2001:0db8:85a3:0000:0000:8a2e:0370:7334`）：断言自定义输入/端口/外部 URL/监听地址控件等高（35.5px）且监听行保持 61.5px、下拉按钮垂直居中并位于输入框右侧、左右两半与白名单行左右边缘对齐；断言单行文本宽度超出可视宽度、`scroll_x > 0` 且光标位于可视范围内；断言 Left/Home/鼠标点击/End 移动光标时完整 IP 保持且控件高度/列对齐不变；断言保存请求 `listen_host` 为完整 IPv6、保存成功回显为可编辑自定义态、回显后布局仍等高对齐；新增截图 `900x800-custom-ipv6-single-line.png`。`acceptance.rs` 模型 JSON 暴露 `host_cursor`，布局 JSON 暴露 `host_input`（文本/光标/可见光标 x/滚动偏移/文本与视口宽度/内容区高度）。
 - **验证**：`cargo check --offline --all-targets` 与 `--features acceptance --all-targets`；`cargo test --offline`（139 lib + appearance + real-sidecar）；`ui-theme-acceptance.py` 定向 `run_ppy53_settings_controls` + `run_ppy53_ipv6_900_acceptance` + `run_settings_layout`（244/244 通过）与全量回归（1970/1971 通过、0 失败、1 跳过：未传 `--egomcp/--ego-browser` 的真实 sidecar 主题切换用例）。
 
@@ -344,3 +344,29 @@ EGOMCP_EGO_BROWSER_PATH="$PWD/bin/fakeego" \
 - [ ] 窄窗口（<1000px）两张卡片上下堆叠；进入/返回概览立即刷新，停留在概览约每 6s 自动更新，约每分钟更新浏览器检测时间。
 - [ ] 各页继续自动刷新且不显示常规刷新提示文案；数据过期、请求失败连续提示等异常提示仍正常出现。
 - [ ] 活动历史标题右侧无常驻「实时」标签；首次加载显示「加载中…」，成功更新后显示「最近更新 HH:MM:SS · 最近 500 条」，失败时提示与最近更新时间同时保留；亮/暗主题下均清晰可读。
+
+## PPY-51 输入框原生习惯补齐（2026-12-24）
+
+按设计稿补齐单行输入框的原生编辑习惯：光标闪烁、鼠标拖选与越界自动滚动、双击选词、按段移动/删除；自定义监听地址先并入共享叠加层，再接入这些行为。不含设计稿明确排除的项（撤销/重做、右键菜单、Tab 切换、Enter/Esc 行为调整、emoji grapheme cluster、Windows 旧式剪贴板快捷键、三击全选、拖动移动文本、失焦灰色选区、macOS Cmd+Backspace 整行删除、Emacs 风格快捷键）。
+
+- **自定义监听地址并入共享叠加层**：`settings-host` 继续由 `views::text_field`/共享叠加层绘制文本、光标、选区高亮和 IME 下划线，并在共享叠加层注册输入法；元素 id `settings-host-custom-input`、验收控件 id `field-settings-host`/`settings-host-custom-input`、aria 标签「监听地址（自定义 IP）」保持不变。布局 JSON 的 `host_input` 键名与含义不变，数值改由共享几何计算；横向滚动改为共享规则（光标始终可见、右边至少留 1px），PPY-53 原 4px 边距调整见上节说明。PPY-53 的预置/自定义切换、首次全选草稿、草稿保留、等值仍自定义、保存回显、模式同步和长 IPv6 单行布局全部保持。
+- **首次进自定义与 `host_select_all`**：整框底色只在 PPY-53 首次切入且尚未改动的 `host_select_all=true` 且聚焦时显示；模型标志和 `host_cursor` 镜像保留。`Cmd+A`（macOS）或 `Ctrl+A`（Windows）只改共享编辑选区，不改变 `host_select_all`，但视图用只读标志 `host_select_all_inline` 抑制整框底色并改画行内选区高亮。点击、Shift+点击、拖动按下/移动、双击都会经 `set_listen_host_cursor` 清掉 `host_select_all`（即使光标位置不变也清除）；取消未确认 IME 组词恢复组词前的文本、选区和整框底色状态；IME 组词/提交仍由共享编辑器处理。
+- **光标闪烁**：`text_edit::caret_blink_bright(reset_at_ms, now_ms)` 以 530ms 半周期在亮/暗之间切换。仅在输入框真正聚焦且窗口激活时运行单个定时器并重绘；聚焦、文本编辑、选区/活动端变化、IME 组词/提交/选择、窗口重新激活都会重置为亮节拍；失焦、切换工作区或窗口失活时停止定时器并隐藏光标，失活期间推进时间不重绘。有选区时不画光标，但 `caret_bounds` 仍上报。
+- **鼠标拖选与自动滚动**：共享叠加层在按下后记录字符锚点和拖动状态，活动端越过锚点会翻转方向（`reversed`），Shift+拖动从原锚点扩展；按下时锚定光标，`mousemove` 持续更新选区。拖出左/右边缘时选区先停在当前可见范围最后一个字符边界，随后每 50ms 自动推进一个字符边界并横向滚动，直到文本首/尾停止。松开左键（即使在输入框/窗口外）或收到不带左键的移动事件都会结束拖动并保持选区；失去焦点、切换工作区、窗口失活也结束拖动并保持当时选区。
+- **双击与分段**：`text_edit` 直接依赖 `unicode-segmentation 1.14.0`（原已在依赖树），用 `split_word_bounds` 划分词与标点/空白间隔段，并把相邻词段中的连续汉字合并为一段；覆盖 `https://example.com:8080/x-y_z`、`192.168.1.100`、`fe80::1%en0`、`key-v2.json`、`/Users/me/a b/`、`输入法预编辑test测试`、`中文，标点。` 及 emoji/空串/纯标点。双击（`click_count == 2`）选中指针所在段、活动端在段尾；双击后按住拖动按整段扩展并支持方向翻转；`click_count >= 3` 按单击处理；Shift+双击按普通双击处理；空输入框双击无效果。
+- **按段移动与删除**：`text_edit::map_edit_key(platform, key, EditModifiers)` 是纯函数，平台只在此处分叉。macOS 用 Option+←/→/⌫/Del，Cmd+←/→ 到行首/尾，Cmd+A/C/X/V 全选/复制/剪切/粘贴；Windows 用 Ctrl+←/→/⌫/Del 按段移动/删除（Ctrl+←/→ 不再到行首/尾），Home/End 到行首/尾，Ctrl+A/C/X/V，忽略 Ctrl+Alt 组合。有选区时移动类按键不按 Shift 落到选区对应端，删除类按键只删选区；在段中间按段删除只删到段边界；Shift+移动扩展选区。输入法组词期间按键仍全部交给输入法，Enter/Esc/Tab/上下键不处理。
+- **验收驱动补充（仅验收构建）**：窗口激活状态模拟 `simulate-window-active active|inactive`（默认激活，做法同 `simulate_system_appearance`）；鼠标命令 `mousedown x y [click_count] [modifiers...]`、`dragmove x y [modifiers...]`、`mouseup x y [modifiers...]`（`click`/`move`/`draghit` 语义不变）；`text_input` 与 `host_input` 增加 `caret_visible`，`caret_bounds` 继续上报位置而不管亮暗。
+- **验收用例**：`scripts/ui-theme-acceptance.py` 新增 `run_ppy51_blink`、`run_ppy51_drag_selection`、`run_ppy51_double_click`、`run_ppy51_segment_keys`（均在设置页端口、History 筛选、FRP 外网地址、自定义监听地址 4 条路径上执行）及 `run_ppy51_custom_host`。自定义框像素检查断言首次切入整框底色且无行内高亮、`Cmd+A` 保留模型 `host_select_all` 且画行内高亮、局部拖选高亮、IME 组词下划线像素、Shift+点击扩展、拖动/双击清除 `host_select_all`；导出 `ppy51-custom-*.png` 截图。PPY-53 的 3 组用例继续运行。
+- **单元测试**：`text_edit` 覆盖分段示例/emoji/中英混排/空串/纯标点、按段移动与删除目标/区间（含有选区）、拖动按段扩展与翻转、可见边界目标、两平台按键映射、530ms 闪烁节拍；`model/settings.rs` 覆盖首次全选、草稿恢复、点击/指针更新清除 `host_select_all` 及 `Cmd+A` 不改模型标志的约定（视图级由离屏验收覆盖）。
+- **验证**：`cargo check --offline --all-targets` 与 `--features acceptance --all-targets`；`cargo test --offline`（172 lib + `appearance_observer` + `real_sidecar_workspaces`）；`cargo build --offline --bin acceptance --features acceptance`；`python3 -m py_compile scripts/ui-theme-acceptance.py`；`ui-theme-acceptance.py` 全量 2867/2868 通过、0 失败、1 跳过（未传 `--egomcp/--ego-browser` 的真实 sidecar 主题切换），其中 PPY-51 新增 203 项全部通过、PPY-53 3 组 272 项全部通过。见交付评论与下方真机核对清单。
+
+### 真机核对清单（PPY-51，设计稿第 10 节）
+
+两个平台各做一遍，全程保持中文输入法开启，约 5 分钟；离屏验收不能验证真实输入法处理器注册与真实系统鼠标/按键分发。
+
+1. 点进任意输入框：光标大约半秒闪一次；打字时光标立刻出现；切到别的应用，光标消失，切回来重新开始闪。
+2. 按住鼠标拖过几个字符：出现选区；向左拖过起点，选区翻转；拖出输入框，文本滚动，松开后选区停住。
+3. 双击一个词：整个词选中；双击后按住拖动，选区按整词扩展。
+4. macOS：Option+←、Option+→、Option+⌫。Windows：Ctrl+←、Ctrl+→、Ctrl+⌫、Ctrl+Del。
+5. 设置页把监听地址切到“自定义”：整框带底色，直接打字会整体替换；打拼音时出现候选词；选中一段有底色。
+6. 中文输入法组词时，方向键、退格、点击的行为和上一轮一致。

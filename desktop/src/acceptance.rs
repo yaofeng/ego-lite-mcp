@@ -30,9 +30,10 @@ use crate::app::{AppView, FieldRef, FrpFocusTarget, SharedAppModel, build_tray, 
 use crate::instance::SingleInstance;
 use crate::ipc::IpcError;
 use crate::model::fixture::{FixtureScreen, UiFixture, parse_text_field};
-use crate::model::{AppModel, FrpAddressField, FrpTabs, RequestKind, RequestOrigin, RequestSpec};
+use crate::model::{AppModel, FrpAddressField, FrpTabs, RequestKind, RequestOrigin, RequestSpec, TextFieldId};
 use crate::sidecar::{Sidecar, SidecarConfig, SidecarError};
 use crate::sidecar_slot::SidecarSlot;
+use crate::text_edit;
 use crate::theme::{SystemAppearance, ThemePreference};
 use crate::tray_protocol::TrayCommand;
 
@@ -503,6 +504,20 @@ fn err(id: u64, message: impl Into<String>) -> Value {
     json!({"ok": false, "id": id, "error": message.into()})
 }
 
+fn parse_mouse_modifiers(tokens: &[&str]) -> Modifiers {
+    let mut modifiers = Modifiers::default();
+    for token in tokens {
+        match *token {
+            "shift" => modifiers.shift = true,
+            "ctrl" | "control" => modifiers.control = true,
+            "alt" | "option" => modifiers.alt = true,
+            "cmd" | "platform" | "win" => modifiers.platform = true,
+            _ => {}
+        }
+    }
+    modifiers
+}
+
 fn parse_pref(s: &str) -> Option<ThemePreference> {
     match s.trim() {
         "system" => Some(ThemePreference::System),
@@ -794,6 +809,108 @@ pub fn run_cli() {
                     ok(id, json!({"draghit": [nums[0], nums[1]], "click_count": click_count, "drag_events": drag_events}))
                 }
             }
+            "mousedown" => {
+                let tokens: Vec<&str> = arg.split_whitespace().collect();
+                if tokens.len() < 2 {
+                    err(id, "usage: mousedown x y [click_count] [modifiers...]")
+                } else {
+                    let x: f32 = tokens[0].parse().unwrap_or(0.0);
+                    let y: f32 = tokens[1].parse().unwrap_or(0.0);
+                    let mut index = 2;
+                    let click_count = tokens
+                        .get(index)
+                        .and_then(|value| value.parse::<usize>().ok())
+                        .map(|count| {
+                            index += 1;
+                            count.max(1)
+                        })
+                        .unwrap_or(1);
+                    let modifiers = parse_mouse_modifiers(&tokens[index..]);
+                    let pos: Point<gpui::Pixels> = point(px(x), px(y));
+                    cx.simulate_mouse_move(window.into(), pos, None, modifiers);
+                    cx.simulate_event(
+                        window.into(),
+                        MouseDownEvent {
+                            button: MouseButton::Left,
+                            position: pos,
+                            modifiers,
+                            click_count,
+                            first_mouse: false,
+                        },
+                    );
+                    cx.run_until_parked();
+                    ok(id, json!({
+                        "mousedown": [x, y],
+                        "click_count": click_count,
+                        "modifiers": format!("{modifiers:?}"),
+                    }))
+                }
+            }
+            "dragmove" => {
+                let tokens: Vec<&str> = arg.split_whitespace().collect();
+                if tokens.len() < 2 {
+                    err(id, "usage: dragmove x y [modifiers...]")
+                } else {
+                    let x: f32 = tokens[0].parse().unwrap_or(0.0);
+                    let y: f32 = tokens[1].parse().unwrap_or(0.0);
+                    let modifiers = parse_mouse_modifiers(&tokens[2..]);
+                    cx.simulate_mouse_move(
+                        window.into(),
+                        point(px(x), px(y)),
+                        Some(MouseButton::Left),
+                        modifiers,
+                    );
+                    cx.run_until_parked();
+                    ok(id, json!({
+                        "dragmove": [x, y],
+                        "modifiers": format!("{modifiers:?}"),
+                    }))
+                }
+            }
+            "mouseup" => {
+                let tokens: Vec<&str> = arg.split_whitespace().collect();
+                if tokens.len() < 2 {
+                    err(id, "usage: mouseup x y [modifiers...]")
+                } else {
+                    let x: f32 = tokens[0].parse().unwrap_or(0.0);
+                    let y: f32 = tokens[1].parse().unwrap_or(0.0);
+                    let modifiers = parse_mouse_modifiers(&tokens[2..]);
+                    let pos: Point<gpui::Pixels> = point(px(x), px(y));
+                    cx.simulate_event(
+                        window.into(),
+                        MouseUpEvent {
+                            button: MouseButton::Left,
+                            position: pos,
+                            modifiers,
+                            click_count: 1,
+                        },
+                    );
+                    cx.run_until_parked();
+                    ok(id, json!({
+                        "mouseup": [x, y],
+                        "modifiers": format!("{modifiers:?}"),
+                    }))
+                }
+            }
+            "simulate-window-active" => match arg.trim() {
+                "active" => {
+                    let _ = window.update(&mut cx, |view, window, cx| {
+                        view.simulate_window_active(true, window, cx);
+                    });
+                    cx.run_until_parked();
+                    let theme_json = window_theme_json(&window, &mut cx);
+                    ok(id, json!({"window_active": true, "theme": theme_json}))
+                }
+                "inactive" => {
+                    let _ = window.update(&mut cx, |view, window, cx| {
+                        view.simulate_window_active(false, window, cx);
+                    });
+                    cx.run_until_parked();
+                    let theme_json = window_theme_json(&window, &mut cx);
+                    ok(id, json!({"window_active": false, "theme": theme_json}))
+                }
+                _ => err(id, "usage: simulate-window-active active|inactive"),
+            },
             "move" => {
                 let nums: Vec<f32> = arg.split_whitespace().filter_map(|s| s.parse().ok()).collect();
                 if nums.len() != 2 {
@@ -844,7 +961,6 @@ pub fn run_cli() {
                         m.clock_unix_override = Some(now);
                         m.sessions.tick_approval(now);
                     }
-                    let _ = window.update(&mut cx, |_view, _window, cx| cx.notify());
                 }
                 cx.run_until_parked();
                 let dialog = model.borrow().sessions.dialog.clone();
@@ -1357,32 +1473,49 @@ fn window_layout_json(window: &WindowHandle<AppView>, cx: &mut VisualTestAppCont
                     "w": bounds.size.width.as_f32(), "h": bounds.size.height.as_f32(),
                 }))
             }).collect();
+            let host_field = FieldRef::Text(TextFieldId::SettingsHost);
             let host_input = view
-                .settings_host_input_metrics
-                .borrow()
-                .as_ref()
-                .map(|metrics| json!({
-                    "text": metrics.text,
-                    "cursor": metrics.cursor,
-                    "caret_x": metrics.caret_x,
-                    "caret_visible_x": metrics.caret_visible_x,
-                    "scroll_x": metrics.scroll_x,
-                    "text_width": metrics.text_width,
-                    "view_width": metrics.view_width,
-                    "content_x0": metrics.content_bounds.left().as_f32(),
-                    "content_y0": metrics.content_bounds.top().as_f32(),
-                    "content_w": metrics.content_bounds.size.width.as_f32(),
-                    "content_h": metrics.content_bounds.size.height.as_f32(),
-                    "line_height": metrics.line_height.as_f32(),
-                    "caret_bounds": metrics.caret_bounds.as_ref().map(|b| json!({
-                        "left": b.left().as_f32(),
-                        "top": b.top().as_f32(),
-                        "right": b.right().as_f32(),
-                        "bottom": b.bottom().as_f32(),
-                        "width": b.size.width.as_f32(),
-                        "height": b.size.height.as_f32(),
-                    })),
-                }));
+                .field_geometries
+                .get(&host_field)
+                .map(|geometry| {
+                    let text = geometry.value.clone();
+                    let cursor = text_edit::clamp_boundary(
+                        &text,
+                        view.model.borrow().settings.form.host_cursor,
+                    );
+                    let caret_x = if text.is_empty() {
+                        0.0
+                    } else {
+                        geometry.line.x_for_index(cursor).as_f32()
+                    };
+                    let caret_visible_x = caret_x - geometry.scroll_x.as_f32();
+                    let focused = view.focused_field == Some(TextFieldId::SettingsHost);
+                    let caret_bounds = focused
+                        .then(|| geometry.caret_paint_bounds(cursor, geometry.bounds));
+                    json!({
+                        "text": text,
+                        "cursor": cursor,
+                        "caret_x": caret_x,
+                        "caret_visible_x": caret_visible_x,
+                        "scroll_x": geometry.scroll_x.as_f32(),
+                        "text_width": geometry.line.width().as_f32(),
+                        "view_width": geometry.bounds.size.width.as_f32(),
+                        "content_x0": geometry.bounds.left().as_f32(),
+                        "content_y0": geometry.bounds.top().as_f32(),
+                        "content_w": geometry.bounds.size.width.as_f32(),
+                        "content_h": geometry.bounds.size.height.as_f32(),
+                        "line_height": geometry.line_height.as_f32(),
+                        "caret_visible": focused && view.caret_visible,
+                        "caret_bounds": caret_bounds.map(|b| json!({
+                            "left": b.left().as_f32(),
+                            "top": b.top().as_f32(),
+                            "right": b.right().as_f32(),
+                            "bottom": b.bottom().as_f32(),
+                            "width": b.size.width.as_f32(),
+                            "height": b.size.height.as_f32(),
+                        })),
+                    })
+                });
             json!({
                 "scroll": {
                     "x": offset.x.as_f32(), "y": offset.y.as_f32(),
