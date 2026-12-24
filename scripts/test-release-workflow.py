@@ -430,7 +430,7 @@ def main():
     verify_macos = ROOT / "scripts/verify-macos-package.sh"
     verify_text = verify_macos.read_text(encoding="utf-8") if verify_macos.is_file() else ""
     check("verify_macos_helper_exists_and_executable",
-          verify_macos.is_file() and bool(verify_macos.stat().st_mode & 0o111))
+          verify_macos.is_file() and (os.name == "nt" or bool(verify_macos.stat().st_mode & 0o111)))
     check("macos_verifies_build_info_plist_sidecar_and_desktop_version",
           all(s in verify_text for s in [
               "build-info.txt", "CFBundleShortVersionString",
