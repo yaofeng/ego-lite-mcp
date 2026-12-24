@@ -97,6 +97,19 @@ def blend(src, overlay_rgb, alpha):
     return tuple(round(src[i] * (1.0 - alpha) + ov[i] * alpha) for i in range(3))
 
 
+def is_overview_scroll_child(k):
+    """Overview panel rows/cards live inside internal scroll areas, so they
+    may sit vertically outside the viewport while remaining horizontally
+    inside the panel."""
+    return k.startswith((
+        "overview-session-row-",
+        "overview-recent-row-",
+        "overview-recent-title-",
+        "overview-approval-card-",
+        "overview-client-row-",
+    ))
+
+
 class Driver:
     def __init__(self, binary, fixture=None, screen=None, env_extra=None, log_path=None, width=1280, height=800):
         env = os.environ.copy()
@@ -4333,8 +4346,13 @@ class Runner:
                                and v["y0"] >= c["y0"] - 0.5
                                and v["y1"] <= c["y1"] + 0.5,
                                {"bounds": v, "cell": c})
-                out = {k: b for k, b in controls.items()
-                       if b["x1"] > W + 0.5 or b["y1"] > H + 0.5 or b["x0"] < -0.5 or b["y0"] < -0.5}
+                out = {}
+                for k, b in controls.items():
+                    scroll_child = is_overview_scroll_child(k)
+                    x_bad = b["x1"] > W + 0.5 or b["x0"] < -0.5
+                    y_bad = (not scroll_child) and (b["y1"] > H + 0.5 or b["y0"] < -0.5)
+                    if x_bad or y_bad:
+                        out[k] = b
                 self.check(prefix + ".no_cropped_recorded_controls", not out,
                            {"out_of_window": out})
             finally:
@@ -6226,6 +6244,33 @@ class Runner:
                 return None, None
             return max(mcp["y1"], frp["y1"]) + 15.0, H - 18.0
 
+        def first_box(cb, prefix):
+            boxes = [b for k, b in cb.items() if k.startswith(prefix)]
+            return min(boxes, key=lambda b: b["y0"]) if boxes else None
+
+        def inset_from_panel(box, panel):
+            dx0 = box["x0"] - panel["x0"]
+            dx1 = panel["x1"] - box["x1"]
+            return (15.5 <= dx0 <= 18.5 and 15.5 <= dx1 <= 18.5
+                    and abs(dx0 - dx1) <= 0.5)
+
+        def check_fade_geometry(prefix, name, side, fade, panel, first_child):
+            dx0 = fade["x0"] - panel["x0"]
+            dx1 = panel["x1"] - fade["x1"]
+            x_ok = (15.5 <= dx0 <= 18.5 and 15.5 <= dx1 <= 18.5
+                    and abs(dx0 - dx1) <= 0.5)
+            if side == "bottom":
+                edge_ok = abs(fade["y1"] - (panel["y1"] - dx0)) <= 1.0
+            else:
+                edge_ok = (bool(first_child)
+                           and abs(fade["y0"] - first_child["y0"]) <= 1.0)
+            self.check(
+                prefix + ".%s_%s_fade_geometry" % (name, side),
+                x_ok and abs(fade["h"] - 24.0) <= 0.5 and edge_ok
+                and fade["y0"] >= panel["y0"] - 0.5
+                and fade["y1"] <= panel["y1"] + 0.5,
+                {"fade": fade, "panel": panel, "first_child": first_child})
+
         def check_panels(prefix, cb, W, H, expect_capped):
             top, bottom = panel_area(cb, H)
             panels = {name: cb.get("overview-panel-" + name)
@@ -6263,9 +6308,13 @@ class Runner:
                            abs(s["h"] - half) <= 0.5 and abs(a["h"] - half) <= 0.5,
                            {"half": half, "sessions_h": s["h"],
                             "approvals_h": a["h"]})
-            out = {k: b for k, b in cb.items()
-                   if b["x1"] > W + 0.5 or b["y1"] > H + 0.5
-                   or b["x0"] < -0.5 or b["y0"] < -0.5}
+            out = {}
+            for k, b in cb.items():
+                scroll_child = is_overview_scroll_child(k)
+                x_bad = b["x1"] > W + 0.5 or b["x0"] < -0.5
+                y_bad = (not scroll_child) and (b["y1"] > H + 0.5 or b["y0"] < -0.5)
+                if x_bad or y_bad:
+                    out[k] = b
             self.check(prefix + ".no_cropped_recorded_controls", not out,
                        {"out_of_window": out})
             return panels, top, bottom
@@ -6286,6 +6335,109 @@ class Runner:
                            and abs(scroll.get("height", 0) - (H - 66.0)) <= 0.5,
                            {"scroll": scroll})
                 panels, top, bottom = check_panels(prefix, cb, W, H, False)
+                if all(panels.values()):
+                    # PPY-63 fix 1: the sessions card keeps its 16px inner
+                    # padding so title, action link, rows and dividers never
+                    # touch the rounded card edge.
+                    sp = panels["sessions"]
+                    hdr = cb.get("overview-sessions-header")
+                    srow = first_box(cb, "overview-session-row-")
+                    self.check(prefix + ".sessions_header_inset",
+                               bool(hdr) and inset_from_panel(hdr, sp)
+                               and hdr["y0"] >= sp["y0"] + 15.5
+                               and hdr["y1"] <= sp["y1"] - 15.5,
+                               {"header": hdr, "panel": sp})
+                    self.check(prefix + ".sessions_rows_inset",
+                               bool(srow) and inset_from_panel(srow, sp),
+                               {"row": srow, "panel": sp})
+                    # PPY-63 fix 4: recent activity titles keep a readable
+                    # width instead of collapsing to a single glyph.
+                    titles = {k: b for k, b in cb.items()
+                              if k.startswith("overview-recent-title-")}
+                    rp = panels["recent"]
+                    self.check(prefix + ".recent_titles_readable",
+                               len(titles) == 5
+                               and all(b["w"] >= 120.0 for b in titles.values())
+                               and all(b["x0"] >= rp["x0"] + 15.5
+                                       and b["x1"] <= rp["x1"] - 15.5
+                                       for b in titles.values()),
+                               {"titles": titles, "recent_panel": rp})
+                    # PPY-63 fix 2: fades appear only where the panel body
+                    # actually overflows and hug the padded inner edge.
+                    expected_bottom = {
+                        (1280, 800): {"approvals"},
+                        (1100, 720): {"sessions", "approvals", "recent"},
+                        (1000, 800): {"approvals", "recent"},
+                        (925, 720): {"sessions", "approvals", "recent"},
+                    }[(W, H)]
+                    tops = [n for n in ("sessions", "approvals", "recent",
+                                        "clients")
+                            if "overview-%s-fade-top" % n in cb]
+                    bottoms = {n for n in ("sessions", "approvals", "recent",
+                                           "clients")
+                               if "overview-%s-fade-bottom" % n in cb}
+                    self.check(prefix + ".scroll_fades_only_on_overflow",
+                               not tops and bottoms == expected_bottom,
+                               {"top": tops, "bottom": sorted(bottoms),
+                                "expected": sorted(expected_bottom)})
+                    first_children = {
+                        "sessions": first_box(cb, "overview-session-row-"),
+                        "approvals": cb.get("overview-approval-card-0"),
+                        "recent": first_box(cb, "overview-recent-row-"),
+                        "clients": cb.get("overview-client-row-0"),
+                    }
+                    for n in sorted(bottoms):
+                        check_fade_geometry(
+                            prefix, n, "bottom",
+                            cb["overview-%s-fade-bottom" % n], panels[n],
+                            first_children[n])
+                    if (W, H) == (925, 720):
+                        # PPY-63 fix 3: in short windows the service cards
+                        # stay side by side so the four panels keep a usable
+                        # height and show real content.
+                        mcp = cb.get("overview-service-card-mcp")
+                        frp = cb.get("overview-service-card-frp")
+                        area_h = bottom - top
+                        self.check(
+                            prefix + ".short_window_service_cards_side_by_side",
+                            bool(mcp) and bool(frp)
+                            and mcp["x1"] <= frp["x0"] - 8.0
+                            and abs(mcp["y0"] - frp["y0"]) <= 0.5
+                            and abs(mcp["h"] - frp["h"]) <= 0.5,
+                            {"mcp": mcp, "frp": frp})
+                        self.check(
+                            prefix + ".short_window_panels_keep_usable_height",
+                            area_h >= 330.0
+                            and panels["sessions"]["h"] >= 160.0
+                            and panels["approvals"]["h"] >= 160.0
+                            and panels["recent"]["h"] >= 145.0
+                            and panels["clients"]["h"] >= 145.0,
+                            {"area_h": area_h, "panels": panels})
+                        approval0 = cb.get("overview-approval-card-0")
+                        recent0 = first_box(cb, "overview-recent-row-")
+                        self.check(
+                            prefix + ".short_window_panels_show_content",
+                            bool(srow) and bool(recent0) and bool(approval0)
+                            and srow["y0"] <= panels["sessions"]["y1"] - 40.0
+                            and recent0["y0"] <= panels["recent"]["y1"] - 40.0
+                            and approval0["y0"] <= panels["approvals"]["y1"] - 80.0,
+                            {"session_row": srow, "recent_row": recent0,
+                             "approval_card": approval0, "panels": panels})
+                    if W == 1280:
+                        # PPY-63 fix 2: at 1280x800 all five recent rows fit
+                        # inside the padded card with no clipped divider/fade.
+                        recent_rows = [b for k, b in cb.items()
+                                       if k.startswith("overview-recent-row-")]
+                        self.check(
+                            prefix + ".recent_rows_fit_without_clipping",
+                            len(recent_rows) == 5
+                            and all(inset_from_panel(b, rp)
+                                    and b["y0"] >= rp["y0"] + 15.5
+                                    and b["y1"] <= rp["y1"] - 15.5
+                                    for b in recent_rows)
+                            and "overview-recent-fade-top" not in cb
+                            and "overview-recent-fade-bottom" not in cb,
+                            {"rows": recent_rows, "panel": rp})
                 if top is not None and all(panels.values()) and W == 1280:
                     half = (bottom - top) / 2.0
                     self.check(prefix + ".sessions_size_to_content",
@@ -6298,6 +6450,26 @@ class Runner:
                     self.check(prefix + ".screenshot_dims",
                                r.get("dims") == [W * 2, H * 2], r)
                     self.artifacts.setdefault("overview_screenshots", []).append(p.name)
+                    # Scrolling the capped approvals panel to its end swaps
+                    # the bottom fade for the top fade over the clipped card.
+                    ap = panels["approvals"]
+                    d.scroll((ap["x0"] + ap["x1"]) / 2.0,
+                             (ap["y0"] + ap["y1"]) / 2.0, -200.0)
+                    d.tick(60)
+                    scb = d.layout().get("control_bounds") or {}
+                    self.check(
+                        prefix + ".approvals_scroll_swaps_fades",
+                        "overview-approvals-fade-top" in scb
+                        and "overview-approvals-fade-bottom" not in scb
+                        and abs((d.layout().get("scroll") or {}).get("max_y", 0)) < 0.5,
+                        {"top": scb.get("overview-approvals-fade-top"),
+                         "bottom": scb.get("overview-approvals-fade-bottom"),
+                         "page_scroll": d.layout().get("scroll")})
+                    if "overview-approvals-fade-top" in scb:
+                        check_fade_geometry(
+                            prefix, "approvals", "top",
+                            scb["overview-approvals-fade-top"], ap,
+                            cb.get("overview-approval-card-0"))
             finally:
                 d.quit()
 
@@ -6309,15 +6481,33 @@ class Runner:
                 width=W, height=H)
             try:
                 d.theme("light")
-                panels, _, _ = check_panels(
-                    prefix, d.layout().get("control_bounds") or {}, W, H, True)
+                cb0 = d.layout().get("control_bounds") or {}
+                panels, _, _ = check_panels(prefix, cb0, W, H, True)
                 if all(panels.values()):
+                    layer_first = {
+                        "sessions": first_box(cb0, "overview-session-row-"),
+                        "approvals": cb0.get("overview-approval-card-0"),
+                        "recent": first_box(cb0, "overview-recent-row-"),
+                        "clients": cb0.get("overview-client-row-0"),
+                    }
+                    self.check(
+                        prefix + ".overflowing_panels_have_bottom_fade",
+                        all("overview-%s-fade-bottom" % n in cb0 for n in panels)
+                        and not any("overview-%s-fade-top" % n in cb0 for n in panels),
+                        {"fades": sorted(k for k in cb0 if "-fade-" in k)})
+                    for n in panels:
+                        f = cb0.get("overview-%s-fade-bottom" % n)
+                        if f:
+                            check_fade_geometry(prefix, n, "bottom", f,
+                                                panels[n], layer_first[n])
                     before = d.shot(str(shots_dir / (
                         "overview-panels-many-%dx%d-before.png" % (W, H))))
-                    for name in ("sessions", "approvals", "clients"):
+                    for name in ("sessions", "approvals", "recent", "clients"):
                         box = panels[name]
                         d.scroll((box["x0"] + box["x1"]) / 2.0,
-                                 (box["y0"] + box["y1"]) / 2.0, -260.0)
+                                 (box["y0"] + box["y1"]) / 2.0 + 10.0,
+                                 -4000.0)
+                        d.tick(40)
                     d.tick(60)
                     after = d.shot(str(shots_dir / (
                         "overview-panels-many-%dx%d-after.png" % (W, H))))
@@ -6327,6 +6517,18 @@ class Runner:
                                and abs((d.layout().get("scroll") or {}).get("max_y", 0)) < 0.5,
                                {"before": before.get("path"), "after": after.get("path"),
                                 "page_scroll": d.layout().get("scroll")})
+                    cb1 = d.layout().get("control_bounds") or {}
+                    self.check(
+                        prefix + ".scrolling_to_end_swaps_fades",
+                        all("overview-%s-fade-top" % n in cb1
+                            and "overview-%s-fade-bottom" % n not in cb1
+                            for n in panels),
+                        {"fades": sorted(k for k in cb1 if "-fade-" in k)})
+                    for n in panels:
+                        f = cb1.get("overview-%s-fade-top" % n)
+                        if f:
+                            check_fade_geometry(prefix, n, "top", f,
+                                                panels[n], layer_first[n])
             finally:
                 d.quit()
 
@@ -6386,9 +6588,14 @@ class Runner:
                 if W >= 925:
                     check_panels(prefix, cb, W, H, False)
                 else:
-                    out = {k: b for k, b in cb.items()
-                           if b["x1"] > W + 0.5 or b["y1"] > H + 0.5
-                           or b["x0"] < -0.5 or b["y0"] < -0.5}
+                    out = {}
+                    for k, b in cb.items():
+                        scroll_child = is_overview_scroll_child(k)
+                        x_bad = b["x1"] > W + 0.5 or b["x0"] < -0.5
+                        y_bad = (not scroll_child) and (
+                            b["y1"] > H + 0.5 or b["y0"] < -0.5)
+                        if x_bad or y_bad:
+                            out[k] = b
                     self.check(prefix + ".no_cropped_recorded_controls", not out,
                                {"out_of_window": out})
             finally:
@@ -6408,6 +6615,15 @@ class Runner:
                            bool(scroll) and abs(scroll.get("max_y", 0)) < 0.5
                            and abs(scroll.get("height", 0) - (H - 66.0)) <= 0.5,
                            {"scroll": scroll})
+                cb = layout.get("control_bounds") or {}
+                titles = {k: b for k, b in cb.items()
+                          if k.startswith("overview-recent-title-")}
+                self.check(prefix + ".recent_titles_readable",
+                           len(titles) == 5
+                           and all(b["w"] >= 120.0
+                                   and b["x1"] <= W - 24.0
+                                   for b in titles.values()),
+                           {"titles": titles})
                 before = d.shot(str(shots_dir / (
                     "overview-panels-narrow-%dx%d-before.png" % (W, H))))
                 d.scroll(W - 80.0, H - 60.0, -300.0)
