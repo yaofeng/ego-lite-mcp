@@ -1,3 +1,11 @@
+// Keep debug builds attached to the console for diagnostics, but ship the
+// release desktop app as a Windows GUI-subsystem executable so double-clicking
+// it does not open an extra console window.
+#![cfg_attr(
+    all(not(debug_assertions), target_os = "windows"),
+    windows_subsystem = "windows"
+)]
+
 //! Desktop entry point. The GPUI shell only builds on macOS and Windows; on
 //! other hosts `cargo test` still exercises the IPC and sidecar modules.
 

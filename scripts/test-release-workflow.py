@@ -12,6 +12,8 @@ Windows-only test job, and failure-log artifact uploads.
 Requires PyYAML (`python3 -c "import yaml"`).
 """
 import re
+import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -517,14 +519,37 @@ def main():
     # scripts/release-version.sh semantics.
     helper = ROOT / "scripts/release-version.sh"
     check("release_version_helper_exists_and_executable",
-          helper.is_file() and bool(helper.stat().st_mode & 0o111))
+          helper.is_file() and (os.name == "nt" or bool(helper.stat().st_mode & 0o111)))
+
+    def run_release_helper(tag):
+        """Run the POSIX helper, using Git Bash on Windows when available."""
+        if os.name == "nt":
+            bash = shutil.which("bash")
+            if not bash:
+                for candidate in (r"C:\Program Files\Git\bin\bash.exe",
+                                  r"C:\Program Files\Git\usr\bin\bash.exe"):
+                    if Path(candidate).is_file():
+                        bash = candidate
+                        break
+            if not bash:
+                return None
+            return subprocess.run([bash, str(helper).replace("\\", "/"), tag],
+                                  capture_output=True, text=True)
+        return subprocess.run([str(helper), tag], capture_output=True, text=True)
+
     for tag, expected in [("v0.1.0", "0.1.0"), ("v1.0.0", "1.0.0"),
                           ("v12.34.56", "12.34.56")]:
-        r = subprocess.run([str(helper), tag], capture_output=True, text=True)
+        r = run_release_helper(tag)
+        if r is None:
+            check("helper_accepts_%s" % tag, False, "bash not available on Windows")
+            continue
         check("helper_accepts_%s" % tag, r.returncode == 0 and r.stdout.strip() == expected,
               "%r %r" % (r.returncode, r.stdout))
     for tag in ["v0.1", "1.0.0", "v1.0.0-rc1", "v1.2.3.4", "vfoo", "v", ""]:
-        r = subprocess.run([str(helper), tag], capture_output=True, text=True)
+        r = run_release_helper(tag)
+        if r is None:
+            check("helper_rejects_%s" % (tag or "<empty>"), False, "bash not available on Windows")
+            continue
         check("helper_rejects_%s" % (tag or "<empty>"), r.returncode != 0,
               "%r %r" % (r.returncode, r.stdout))
 

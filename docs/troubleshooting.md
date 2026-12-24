@@ -68,7 +68,7 @@ scripts/smoke-sidecar.sh --dir bin --ego-browser bin/fakeego
 scripts/smoke-sidecar.sh --app /Applications/EgoLiteMCP.app --ego-browser "$(command -v ego-browser)"
 
 # Windows PowerShell
-powershell -ExecutionPolicy Bypass -File scripts\smoke-sidecar.ps1 -Dir .\EgoLiteMCP -EgoBrowser .\fakeego.exe
+pwsh -File scripts\smoke-sidecar.ps1 -Dir .\EgoLiteMCP -EgoBrowser .\fakeego.exe
 ```
 
 `egosmoke` 退出码 0 且输出 `ALL PASS (egosmoke)` 表示：sidecar 启动、IPC status/profiles/key 创建、`/mcp` 2026-07-28 `tools/list`（18 核心工具）、`tools/call session_list`、错误 token 401、撤销 Key 后 401/403、`system.shutdown` 干净退出均通过；临时数据目录自动删除。

@@ -80,6 +80,9 @@ func NewEvent(seq uint64, name string, data any) Event {
 // DecodeRequest parses and validates one request line. A returned *Error uses
 // stable codes so the GUI can surface protocol mistakes.
 func DecodeRequest(line []byte) (Request, *Error) {
+	// PowerShell 5.1's Process.StandardInput StreamWriter emits a UTF-8 BOM
+	// before the first frame it writes. Accept it like any other JSON client.
+	line = bytes.TrimPrefix(line, []byte{0xEF, 0xBB, 0xBF})
 	var wire struct {
 		V      *int            `json:"v"`
 		ID     *uint64         `json:"id"`

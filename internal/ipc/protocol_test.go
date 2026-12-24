@@ -158,3 +158,48 @@ func TestServerPreservesErrorField(t *testing.T) {
 		t.Fatalf("field not preserved over IPC: %+v", resp.Error)
 	}
 }
+
+func TestDecodeRequestAcceptsUTF8BOM(t *testing.T) {
+	// Windows PowerShell 5.1's Process.StandardInput StreamWriter emits a
+	// UTF-8 BOM on the first write. The sidecar must still accept that first
+	// frame instead of answering invalid_json and stalling the caller forever.
+	line := append([]byte{0xEF, 0xBB, 0xBF}, []byte(`{"v":1,"id":42,"method":"system.status","params":{}}`)...)
+	req, apiErr := DecodeRequest(line)
+	if apiErr != nil {
+		t.Fatalf("DecodeRequest with BOM: %v", apiErr)
+	}
+	if req.ID != 42 || req.Method != "system.status" {
+		t.Fatalf("unexpected request: %+v", req)
+	}
+}
+
+func TestServerAcceptsBOMOnFirstFrame(t *testing.T) {
+	var buf bytes.Buffer
+	srv := NewServer(func(ctx context.Context, method string, params json.RawMessage) (any, *Error) {
+		return map[string]any{"ok": true}, nil
+	}, &buf)
+	input := "\xEF\xBB\xBF" + `{"v":1,"id":1,"method":"system.status","params":{}}` + "\n" +
+		`{"v":1,"id":2,"method":"system.status","params":{}}` + "\n"
+	if err := srv.Serve(context.Background(), strings.NewReader(input)); err != nil {
+		t.Fatalf("Serve: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(buf.String()), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("responses = %q, want 2", buf.String())
+	}
+	got := map[uint64]bool{}
+	for i, line := range lines {
+		var resp Response
+		if err := json.Unmarshal([]byte(line), &resp); err != nil {
+			t.Fatalf("unmarshal response %d: %v", i, err)
+		}
+		if !resp.OK {
+			t.Fatalf("response %d = %+v, want ok", i, resp)
+		}
+		got[resp.ID] = true
+	}
+	// Handlers run concurrently, so responses can be out of order.
+	if !got[1] || !got[2] {
+		t.Fatalf("response ids = %v, want 1 and 2", got)
+	}
+}

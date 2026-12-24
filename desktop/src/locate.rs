@@ -281,6 +281,9 @@ mod tests {
         }
     }
 
+    // The real macOS `.app` layout has no `.exe` suffix on its inner
+    // executables; only macOS can resolve that scenario as written.
+    #[cfg(target_os = "macos")]
     #[test]
     fn macos_app_bundle_and_path_ego_browser_resolution() {
         let base = tmp_dir("bundle");
@@ -305,23 +308,78 @@ mod tests {
         assert_eq!(res.sidecar_source, "bundle_resources");
         assert_eq!(res.ego_browser.as_deref(), Some(ego.as_path()));
         assert_eq!(res.ego_source, "path");
+        let _ = fs::remove_dir_all(&base);
+    }
 
-        // Env overrides win.
-        let custom_side = base.join("custom-egomcp");
-        let custom_ego = base.join("custom-ego-browser");
+    #[test]
+    fn env_overrides_win_and_path_lookup_uses_platform_exe_names() {
+        let base = tmp_dir("env-overrides");
+        let pkg = base.join("EgoLiteMCP");
+        let exe = pkg.join(exe_file_name("EgoLiteMCP"));
+        touch(&exe);
+
+        // A sibling sidecar and a PATH ego-browser exist, but explicit env
+        // paths must win on every platform.
+        let sibling_sidecar = pkg.join(exe_file_name("egomcp"));
+        touch(&sibling_sidecar);
+        let bindir = base.join("usr-local-bin");
+        let path_ego = bindir.join(exe_file_name("ego-browser"));
+        touch(&path_ego);
+
+        let custom_side = base.join(exe_file_name("custom-egomcp"));
+        let custom_ego = base.join(exe_file_name("custom-ego-browser"));
         touch(&custom_side);
         touch(&custom_ego);
         let res = resolve_for_exe(
             &exe,
             Some(custom_side.to_string_lossy().as_ref()),
             Some(custom_ego.to_string_lossy().as_ref()),
-            None,
+            Some(bindir.to_string_lossy().as_ref()),
             &[],
         );
         assert_eq!(res.sidecar_program, custom_side);
+        assert!(res.sidecar_found);
         assert_eq!(res.sidecar_source, "env");
         assert_eq!(res.ego_browser.as_deref(), Some(custom_ego.as_path()));
         assert_eq!(res.ego_source, "env");
+
+        // Without env overrides, the sibling sidecar wins and a bare
+        // ego-browser name resolves via PATH.
+        let res = resolve_for_exe(
+            &exe,
+            None,
+            None,
+            Some(bindir.to_string_lossy().as_ref()),
+            &[],
+        );
+        assert_eq!(res.sidecar_program, sibling_sidecar);
+        assert_eq!(res.sidecar_source, "sibling");
+        assert_eq!(res.ego_browser.as_deref(), Some(path_ego.as_path()));
+        assert_eq!(res.ego_source, "path");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    // The pure resolver probes the macOS-style bundle resources location on
+    // every host; use host-native executable names so the branch stays
+    // covered on Windows/Linux too.
+    #[test]
+    fn bundle_resources_layout_resolves_platform_sidecar_name() {
+        let base = tmp_dir("bundle-generic");
+        let app = base.join("Installed").join("EgoLiteMCP.app");
+        let exe = app
+            .join("Contents")
+            .join("MacOS")
+            .join(exe_file_name("EgoLiteMCP"));
+        let embedded = app
+            .join("Contents")
+            .join("Resources")
+            .join(exe_file_name("egomcp"));
+        touch(&exe);
+        touch(&embedded);
+        let res = resolve_for_exe(&exe, None, None, Some(""), &[]);
+        assert_eq!(res.sidecar_program, embedded);
+        assert!(res.sidecar_found);
+        assert_eq!(res.sidecar_source, "bundle_resources");
         let _ = fs::remove_dir_all(&base);
     }
 

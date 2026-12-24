@@ -5,7 +5,7 @@
 #            (x86_64), SHA-256 against sibling SHA256SUMS-windows.txt when present.
 #   RUNTIME: scripts/smoke-sidecar.ps1 on a relocated install copy
 #            (EgoLiteMCP.exe --print-resolution + egosmoke.exe);
-#            MCP core flow via IPC + Streamable HTTP (doctor, 18 core tools,
+#            MCP core flow via IPC + Streamable HTTP (doctor, 19 core tools,
 #            session/navigate/snapshot/click/wait_for/fill/extract/screenshot/
 #            handoff/blocked/resume_request/not-auto-approved/explicit IPC
 #            approve/fresh snapshot/close); real ego-browser Space before/after;
@@ -21,7 +21,7 @@
 # (exit 0 unless -RequireRun).
 #
 # Usage (PowerShell on Windows 11 x64):
-#   powershell -ExecutionPolicy Bypass -File scripts\verify-platform.ps1 `
+#   pwsh -File scripts\verify-platform.ps1 `
 #     -Package dist\ego-lite-mcp-0.1.0-internal.2-windows-amd64.zip `
 #     -EgoBrowser C:\path\to\ego-browser.exe `
 #     -ExpectVersion 0.1.0-internal.2 -ExpectCommit 75b0a04
@@ -41,6 +41,10 @@ param(
     [switch]$SkipGui,
     [switch]$Keep
 )
+if ($PSVersionTable.PSVersion.Major -lt 7) {
+    Write-Host "verify-platform.ps1 requires PowerShell 7 or newer (pwsh). Windows PowerShell 5.1 is not supported."
+    exit 2
+}
 $ErrorActionPreference = "Stop"
 
 $script:Root = Split-Path -Parent $PSScriptRoot
@@ -107,6 +111,38 @@ function Get-FreePort {
     $l.Stop()
     return $port
 }
+
+function Get-PESubsystem([string]$Path) {
+    # IMAGE_OPTIONAL_HEADER.Subsystem offset is the same for PE32 and PE32+:
+    # PE signature (4) + COFF header (20) + optional header offset 68.
+    try {
+        if (-not (Test-Path -LiteralPath $Path)) { return 0 }
+        $bytes = [System.IO.File]::ReadAllBytes($Path)
+        if ($bytes.Length -lt 0x40) { return 0 }
+        $pe = [System.BitConverter]::ToInt32($bytes, 0x3C)
+        if ($pe -lt 0 -or ($pe + 24 + 70) -gt $bytes.Length) { return 0 }
+        if ([System.BitConverter]::ToUInt32($bytes, $pe) -ne 0x00004550) { return 0 }
+        return [int][System.BitConverter]::ToUInt16($bytes, $pe + 24 + 68)
+    } catch { return 0 }
+}
+
+function Remove-CaseDuplicateEnvironmentNames {
+    # Windows PowerShell 5.1's Start-Process / ProcessStartInfo.EnvironmentVariables
+    # throws "Item has already been added" when the environment block contains
+    # names differing only by case (e.g. NO_PROXY and no_proxy). Keep one of
+    # each case-insensitive group before any child process is started.
+    try {
+        $seen = @{}
+        foreach ($name in @([System.Environment]::GetEnvironmentVariables().Keys)) {
+            $lower = ([string]$name).ToLowerInvariant()
+            if ($seen.ContainsKey($lower)) {
+                try { [System.Environment]::SetEnvironmentVariable([string]$name, $null, 'Process') } catch { }
+            } else {
+                $seen[$lower] = $name
+            }
+        }
+    } catch { }
+}
 function Get-Sha256([string]$Path) {
     return (Get-FileHash -Algorithm SHA256 -LiteralPath $Path).Hash.ToLowerInvariant()
 }
@@ -116,7 +152,7 @@ function ConvertTo-JsonCompact($obj) {
 
 # ---- C# helpers: loopback test page + MCP HTTP client --------------------
 $cs = @'
-#pragma warning disable SYSLIB0014
+#pragma warning disable 618
 using System;
 using System.IO;
 using System.Net;
@@ -428,9 +464,35 @@ function Test-FakeEgo([string]$Path) {
     return ((Split-Path -Leaf $Path).ToLowerInvariant() -like "*fakeego*")
 }
 
+function Invoke-ProcessCapture([string]$FileName, [string]$Arguments, [string]$StdinText = "") {
+    # Capture raw stdout/stderr without PowerShell's native-stderr error-record
+    # wrapping (which differs between Windows PowerShell 5.1 and 7).
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $FileName
+    $psi.Arguments = $Arguments
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardInput = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.CreateNoWindow = $true
+    $utf8 = New-Object System.Text.UTF8Encoding($false)
+    $psi.StandardOutputEncoding = $utf8
+    $psi.StandardErrorEncoding = $utf8
+    $p = [System.Diagnostics.Process]::Start($psi)
+    $errTask = $p.StandardError.ReadToEndAsync()
+    if ($StdinText) { $p.StandardInput.Write($StdinText) }
+    $p.StandardInput.Close()
+    $stdout = $p.StandardOutput.ReadToEnd()
+    $stderr = $errTask.Result
+    $p.WaitForExit()
+    return [pscustomobject]@{ Out = $stdout; Err = $stderr; ExitCode = $p.ExitCode }
+}
+
 function Get-EgoSpaces([string]$EgoPath) {
     $js = "const spaces = await listTaskSpaces();`nconst mine = spaces.filter((s) => s.name && s.name.startsWith('egomcp-sess_'));`nconsole.log(JSON.stringify({count: spaces.length, own_count: mine.length}));`n"
-    $out = $js | & $EgoPath nodejs 2>&1 | Out-String
+    # ego-browser writes the JSON result to stderr; capture both streams raw.
+    $captured = Invoke-ProcessCapture $EgoPath "nodejs" $js
+    $out = $captured.Out + "`n" + $captured.Err
     foreach ($line in ($out -split "`r?`n")) {
         $t = $line.Trim()
         if ($t.StartsWith("{") -and $t.Contains("own_count")) {
@@ -464,13 +526,23 @@ if (-not $reportFull) { $reportFull = Join-Path $script:Root "build\verify-platf
 $reportDir = Split-Path -Parent $reportFull
 if ($reportDir -and -not (Test-Path $reportDir)) { New-Item -ItemType Directory -Path $reportDir -Force | Out-Null }
 $script:ReportWriter = [System.IO.StreamWriter]::new($reportFull, $false, [System.Text.UTF8Encoding]::new($false))
+$script:ReportWriter.AutoFlush = $true
 $workDir = Join-Path ([System.IO.Path]::GetTempPath()) ("egomcp-win-verify-" + [guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Path $workDir -Force | Out-Null
 $script:GuiProcess = $null
 $script:GuiSidecarPid = 0
 
 try {
-    Add-Type -TypeDefinition $cs -Language CSharp
+    Remove-CaseDuplicateEnvironmentNames
+    $addTypeParams = @{ TypeDefinition = $cs; Language = "CSharp" }
+    if ($PSVersionTable.PSVersion.Major -ge 7) {
+        # .NET's modern C# compiler reports WebRequest.Create as obsolete
+        # (SYSLIB0014), while Windows PowerShell 5.1's older compiler rejects
+        # that warning number as invalid. Keep the numeric 618 pragma in the
+        # source for 5.1 and pass the modern warning id only on PowerShell 7.
+        $addTypeParams["CompilerOptions"] = "/nowarn:SYSLIB0014"
+    }
+    Add-Type @addTypeParams
 
     $HostIsWindows = ($env:OS -eq "Windows_NT")
     $HostArch = "unknown"
@@ -514,13 +586,21 @@ try {
     } else {
         $sha = Get-Sha256 $Package
         Log "package_zip=$(Split-Path -Leaf $Package) sha256=$sha bytes=$($pkgItem.Length)"
-        $sums = Join-Path (Split-Path -Parent $Package) "SHA256SUMS-windows.txt"
-        if (Test-Path -LiteralPath $sums) {
+        $sums = $null
+        foreach ($manifestName in @("SHA256SUMS-windows.txt", "SHA256SUMS-windows-amd64.txt")) {
+            $candidate = Join-Path (Split-Path -Parent $Package) $manifestName
+            if (Test-Path -LiteralPath $candidate) { $sums = $candidate; break }
+        }
+        if ($sums) {
             $line = Get-Content $sums | Where-Object { $_ -match [regex]::Escape((Split-Path -Leaf $Package)) } | Select-Object -First 1
             if ($line) {
                 $want = ($line -split '\s+')[0].ToLowerInvariant()
                 if ($want -eq $sha) { Pass "static.zip_checksum_matches_manifest" } else { Fail "static.zip_checksum_matches_manifest" "want=$want got=$sha" }
+            } else {
+                Fail "static.zip_checksum_matches_manifest" "no entry for $(Split-Path -Leaf $Package) in $sums"
             }
+        } else {
+            Fail "static.zip_checksum_manifest" "no SHA256SUMS-windows*.txt next to package"
         }
         if ($Package.ToLowerInvariant().EndsWith(".zip")) {
             $pkgDir = Join-Path $isolated "pkg"
@@ -570,6 +650,28 @@ try {
         if ($a -eq "unknown" -or $a -eq "missing") { Fail "static.binary_format_$($pair[0])" "arch=$a"; $peOk = $false }
         elseif ($a -ne $expected) { Fail "static.binary_arch_$($pair[0])" "arch=$a expected=$expected"; $peOk = $false }
         else { Pass "static.binary_arch_$($pair[0])=$a" }
+    }
+    if (Test-Path -LiteralPath $guiExe) {
+        $subsystem = Get-PESubsystem $guiExe
+        if ($subsystem -eq 2) {
+            Pass "static.desktop_gui_subsystem" "subsystem=windows(2)"
+        } else {
+            Fail "static.desktop_gui_subsystem" "subsystem=$subsystem expected=2 (IMAGE_SUBSYSTEM_WINDOWS_GUI)"
+        }
+        if ($HostIsWindows) {
+            try {
+                $vi = (Get-Item -LiteralPath $guiExe).VersionInfo
+                if ($vi.FileVersion -and $vi.ProductVersion) {
+                    Pass "static.desktop_version_info" "FileVersion=$($vi.FileVersion) ProductVersion=$($vi.ProductVersion)"
+                } else {
+                    Fail "static.desktop_version_info" "FileVersion/ProductVersion missing"
+                }
+            } catch {
+                Fail "static.desktop_version_info" "$($_.Exception.Message)"
+            }
+        } else {
+            Skip "static.desktop_version_info" "VersionInfo requires a Windows host"
+        }
     }
     if ($ExpectVersion) {
         if ($biVersion -eq $ExpectVersion) { Pass "static.expected_version=$ExpectVersion" } else { Fail "static.expected_version" "want=$ExpectVersion got=$biVersion" }
@@ -633,7 +735,8 @@ try {
             $EgoBrowser = ""
         } else {
             try {
-                $ev = (& $EgoBrowser --version 2>&1 | Out-String).Trim()
+                $captured = Invoke-ProcessCapture $EgoBrowser "--version" ""
+                $ev = ($captured.Out + "`n" + $captured.Err).Trim()
                 Log "ego_browser=$EgoBrowser version=$ev"
             } catch { Log "ego_browser=$EgoBrowser version=unavailable" }
         }
@@ -648,7 +751,7 @@ try {
         Log "== smoke-sidecar.ps1 (relocated install copy: EgoLiteMCP.exe --print-resolution + egosmoke.exe) =="
         $smokeScript = Join-Path $script:Root "scripts\smoke-sidecar.ps1"
         try {
-            $smokeOut = & $smokeScript -Dir $pkgDir -EgoBrowser $EgoBrowser -ExpectedArch $expected -RequireRun 2>&1
+            $smokeOut = & $smokeScript -Dir $pkgDir -EgoBrowser $EgoBrowser -ExpectedArch $expected -RequireRun *>&1
             $smokeOut | ForEach-Object { Log "$_" }
             if (($smokeOut -join "`n") -match "RESULT runtime=tested") { Pass "runtime.smoke_sidecar" } else { Fail "runtime.smoke_sidecar" "no RESULT runtime=tested" }
         } catch {
@@ -660,7 +763,7 @@ try {
     # ---- Core MCP flow + path rules + process tree + firewall ----
     if ($EgoBrowser -and -not $SkipCore) {
         Log ""
-        Log "== core MCP checks (doctor / 18 tools / chain / approval / path rules / cancel / network) =="
+        Log "== core MCP checks (doctor / 19 tools / chain / approval / path rules / cancel / network) =="
         $page = $null
         $dataDir = Join-Path $workDir "data"
         $tmpDir = Join-Path $workDir "tmp"
@@ -677,7 +780,7 @@ try {
                 if ($okVer) { Pass "sidecar.expected_build" } else { Fail "sidecar.expected_build" "version=$($st.version) commit=$($st.commit)" }
             }
             $docR = Invoke-Ipc "system.doctor" @{}
-            if ($docR.Ok -and $docR.Result.ok -eq $true -and $docR.Result.compatible -eq $true -and $docR.Result.cli_available -eq $true) {
+            if ($docR.Ok -and $docR.Result.compatible -eq $true -and $docR.Result.cli_available -eq $true -and $docR.Result.probe_ok -eq $true) {
                 Pass "doctor.compatible" "cli=$($docR.Result.run_version) skill=$($docR.Result.skill_version) probe_ok=$($docR.Result.probe_ok)"
             } else {
                 Fail "doctor.compatible" "ok=$($docR.Ok) result=$($docR.Result | ConvertTo-Json -Compress -Depth 4)"
@@ -706,10 +809,10 @@ try {
             try { $toolsParsed = $toolsResp.Body | ConvertFrom-Json } catch { }
             $toolNames = @()
             if ($toolsParsed -and $toolsParsed.result -and $toolsParsed.result.tools) { $toolNames = @($toolsParsed.result.tools | ForEach-Object { "$($_.name)" }) }
-            $core = @("session_create","session_list","session_close","navigate","page_info","snapshot","tabs_list","tab_new","tab_select","tab_close","click","fill","wait_for","extract","screenshot","batch_steps","handoff","resume_request")
+            $core = @("session_create","session_list","session_close","navigate","page_info","snapshot","tabs_list","tab_new","tab_select","tab_close","click","fill","wait_for","extract","screenshot","batch_steps","handoff","resume_request","frp_access_info")
             $adv = @("page_evaluate","cdp_command","file_upload","file_download")
-            $toolsOk = ($toolsResp.Status -eq 200) -and ($toolNames.Count -eq 18) -and ((@(Compare-Object ($core | Sort-Object) ($toolNames | Sort-Object))).Count -eq 0) -and ((@($toolNames | Where-Object { $adv -contains $_ })).Count -eq 0)
-            if ($toolsOk) { Pass "tools.default_18_core" "count=$($toolNames.Count)" } else { Fail "tools.default_18_core" "status=$($toolsResp.Status) count=$($toolNames.Count) names=$($toolNames -join ',')" }
+            $toolsOk = ($toolsResp.Status -eq 200) -and ($toolNames.Count -eq 19) -and ((@(Compare-Object ($core | Sort-Object) ($toolNames | Sort-Object))).Count -eq 0) -and ((@($toolNames | Where-Object { $adv -contains $_ })).Count -eq 0)
+            if ($toolsOk) { Pass "tools.default_19_core" "count=$($toolNames.Count)" } else { Fail "tools.default_19_core" "status=$($toolsResp.Status) count=$($toolNames.Count) names=$($toolNames -join ',')" }
 
             $sid = $null; $oldSnap = $null; $shotId = $null
             if ($token) {
@@ -783,6 +886,11 @@ try {
                         else { Fail "chain.fresh_snapshot" "error=$($r.Error)" }
                         $r = Invoke-Tool $token "click" @{ browser_session_id = $sid; selector = "#start-btn"; snapshot_id = $snap2 }
                         if (-not $r.IsError) { Pass "chain.post_resume_click" } else { Fail "chain.post_resume_click" "error=$($r.Error)" }
+                        # The test page updates #count asynchronously ~250ms after
+                        # the click. Wait for the visible result before extracting
+                        # so this is not a race on faster Windows hosts.
+                        $r = Invoke-Tool $token "wait_for" @{ browser_session_id = $sid; text = "第 2 次点击"; timeout_ms = 8000 }
+                        if (-not $r.IsError) { Pass "chain.post_resume_wait" } else { Fail "chain.post_resume_wait" "error=$($r.Error)" }
                         $r = Invoke-Tool $token "extract" @{ browser_session_id = $sid; mode = "text"; selector = "#count" }
                         if ($isFake) {
                             if (-not $r.IsError) { Pass "chain.post_resume_extract" "content_assert=skipped_fakeego" } else { Fail "chain.post_resume_extract" "error=$($r.Error)" }
@@ -861,7 +969,9 @@ try {
             if ($goCmd -and (Test-Path -LiteralPath $policyTest)) {
                 Push-Location $script:Root
                 try {
-                    $out = & go test ./internal/policy -run "TestSanitizeDownloadNameWindowsReserved" -count=1 2>&1 | Out-String
+                    $previousEap = $ErrorActionPreference
+                    $ErrorActionPreference = "Continue"
+                    try { $out = & go test ./internal/policy -run "TestSanitizeDownloadNameWindowsReserved" -count=1 2>&1 | Out-String } finally { $ErrorActionPreference = $previousEap }
                     if ($LASTEXITCODE -eq 0 -and $out -match "ok\s+github\.com/yaofeng/ego-lite-mcp/internal/policy") { Pass "path.reserved_download_names_unit_test" } else { Fail "path.reserved_download_names_unit_test" "$($out.Trim())" }
                 } finally { Pop-Location }
             } else {
@@ -988,7 +1098,8 @@ try {
                 if ($script:GuiProcess.HasExited) { break }
                 if (Test-Path -LiteralPath $lock) {
                     $kids = @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$guiPid" -ErrorAction SilentlyContinue)
-                    if ($kids.Count -ge 1) { $sidecarPid = [int]$kids[0].ProcessId; break }
+                    $egomcpKids = @($kids | Where-Object { $_.Name -ieq "egomcp.exe" })
+                    if ($egomcpKids.Count -ge 1) { $sidecarPid = [int]$egomcpKids[0].ProcessId; break }
                 }
                 Start-Sleep -Milliseconds 150
             }
@@ -1005,8 +1116,8 @@ try {
                 } else {
                     Fail "gui.single_instance_rejects_second" "exited=$exited log=$(("$secondText" -replace "`r?`n", " ").Trim())"
                 }
-                $stillKids = @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$guiPid" -ErrorAction SilentlyContinue)
-                if (-not $script:GuiProcess.HasExited -and $stillKids.Count -eq 1) {
+                $stillKids = @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$guiPid" -ErrorAction SilentlyContinue | Where-Object { $_.Name -ieq "egomcp.exe" })
+                if (-not $script:GuiProcess.HasExited -and $stillKids.Count -eq 1 -and [int]$stillKids[0].ProcessId -eq $sidecarPid) {
                     Pass "gui.first_instance_still_running_single_sidecar"
                 } else {
                     Fail "gui.first_instance_still_running_single_sidecar" "exited=$($script:GuiProcess.HasExited) children=$($stillKids.Count)"

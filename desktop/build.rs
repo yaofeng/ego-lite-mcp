@@ -55,14 +55,86 @@ fn embed_windows_icon() {
         .to_string_lossy()
         .replace('\\', "/")
         .replace('"', "\\\"");
-    fs::write(
-        &resource_rc,
-        format!("IDI_APP_ICON ICON \"{icon_path}\"\n"),
-    )
-    .expect("write Windows icon resource script");
+    let version = clean_env("EGOMCP_VERSION")
+        .or_else(|| clean_env("CARGO_PKG_VERSION"))
+        .unwrap_or_else(|| "0.0.0".to_string());
+    let commit = clean_env("EGOMCP_COMMIT").unwrap_or_else(|| "unknown".to_string());
+    let (v1, v2, v3, v4) = numeric_version(&version);
+    let file_version = format!("{v1}.{v2}.{v3}.{v4}");
+    let product_version = rc_value(&version);
+    let commit = rc_value(&commit);
+    // Keep the icon and add a VERSIONINFO block: the CLI/--version output is
+    // not visible in Explorer or Windows event logs, which read these fields.
+    let rc = format!(
+        "IDI_APP_ICON ICON \"{icon_path}\"\n\
+1 VERSIONINFO\n\
+FILEVERSION {v1},{v2},{v3},{v4}\n\
+PRODUCTVERSION {v1},{v2},{v3},{v4}\n\
+FILEFLAGSMASK 0x3fL\n\
+FILEFLAGS 0x0L\n\
+FILEOS 0x40004L\n\
+FILETYPE 0x1L\n\
+FILESUBTYPE 0x0L\n\
+BEGIN\n\
+  BLOCK \"StringFileInfo\"\n\
+  BEGIN\n\
+    BLOCK \"040904b0\"\n\
+    BEGIN\n\
+      VALUE \"CompanyName\", \"EgoLite MCP\"\n\
+      VALUE \"FileDescription\", \"EgoLite MCP Desktop Control Panel\"\n\
+      VALUE \"FileVersion\", \"{file_version}\"\n\
+      VALUE \"InternalName\", \"EgoLiteMCP\"\n\
+      VALUE \"OriginalFilename\", \"EgoLiteMCP.exe\"\n\
+      VALUE \"ProductName\", \"EgoLite MCP\"\n\
+      VALUE \"ProductVersion\", \"{product_version}\"\n\
+      VALUE \"Comments\", \"commit {commit}\"\n\
+    END\n\
+  END\n\
+  BLOCK \"VarFileInfo\"\n\
+  BEGIN\n\
+    VALUE \"Translation\", 0x409, 1200\n\
+  END\n\
+END\n"
+    );
+    fs::write(&resource_rc, rc).expect("write Windows resource script");
     println!("cargo:rerun-if-changed={}", resource_rc.display());
 
     if let Err(err) = embed_resource::compile(&resource_rc, embed_resource::NONE).manifest_optional() {
         panic!("embed Windows icon resource failed: {err}");
     }
+}
+
+fn clean_env(name: &str) -> Option<String> {
+    env::var(name)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+/// Parse the leading dotted numeric components of a release version. Pre-release
+/// suffixes such as `-internal.2` are ignored for the numeric PE fields.
+fn numeric_version(version: &str) -> (u16, u16, u16, u16) {
+    let core = version.split(['-', '+']).next().unwrap_or("");
+    let mut parts = [0u16; 4];
+    for (slot, piece) in parts.iter_mut().zip(core.split('.')) {
+        *slot = piece.trim().parse::<u16>().unwrap_or(0);
+    }
+    (parts[0], parts[1], parts[2], parts[3])
+}
+
+/// Restrict resource string values to characters that need no RC escaping;
+/// release versions and commit ids never contain anything else.
+fn rc_value(value: &str) -> String {
+    value
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '+' | '(' | ')' | ' ') {
+                c
+            } else {
+                ' '
+            }
+        })
+        .collect::<String>()
+        .trim()
+        .to_string()
 }

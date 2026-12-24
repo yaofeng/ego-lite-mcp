@@ -26,7 +26,7 @@ scripts/package-internal.sh --all-arches
 # 或单架构：scripts/build-macos.sh --arch x86_64 [--no-dmg]
 
 # Windows 原生（PowerShell）：生成 EgoLiteMCP.exe/egomcp.exe/egosmoke.exe zip + SHA256 并自动冒烟
-powershell -ExecutionPolicy Bypass -File scripts\build-windows.ps1
+pwsh -File scripts\build-windows.ps1
 
 # Linux/CI（无原生 GUI 链接器）：生成侧车暂存 zip + 安装目录解析/冒烟证据
 scripts/package-internal.sh
@@ -60,7 +60,7 @@ scripts/verify-platform.sh --zip dist/ego-lite-mcp-0.1.0-internal.2-macos-arm64.
   --arch arm64 --ego-browser "$(command -v ego-browser)" --require-run
 
 # Task 21 Windows 11 平台验收（PowerShell，Windows 真机）
-powershell -ExecutionPolicy Bypass -File scripts\verify-platform.ps1 \
+pwsh -File scripts\verify-platform.ps1 \
   -Package dist\ego-lite-mcp-0.1.0-internal.2-windows-amd64.zip -EgoBrowser "C:\path\to\ego-browser.exe"
 
 # Task 20 客户端复测（详见 scripts/client-smoke/README.md）

@@ -312,6 +312,53 @@ fn loopback_origin_suggestions(port: u32) -> String {
     )
 }
 
+fn is_loopback_host_entry(entry: &str) -> bool {
+    let entry = entry.trim().to_ascii_lowercase();
+    let Some((host, port)) = entry.rsplit_once(':') else {
+        return false;
+    };
+    if port.is_empty() || !port.chars().all(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    matches!(host, "localhost" | "127.0.0.1" | "::1")
+}
+
+fn is_loopback_origin_entry(entry: &str) -> bool {
+    entry
+        .trim()
+        .to_ascii_lowercase()
+        .strip_prefix("http://")
+        .is_some_and(is_loopback_host_entry)
+}
+
+/// Keep operator-entered whitelist entries, but move the auto-generated
+/// loopback Host/Origin suggestions to the current listen port. Without this,
+/// changing the port in loopback mode leaves allowed_origins pointing at the
+/// old port and browser-style requests to the new port fail with
+/// origin_not_allowed.
+fn refresh_loopback_whitelist(existing: &str, port: u32, origin: bool) -> String {
+    let mut items = parse_list_text(existing);
+    items.retain(|item| {
+        !(if origin {
+            is_loopback_origin_entry(item)
+        } else {
+            is_loopback_host_entry(item)
+        })
+    });
+    let suggestions = if origin {
+        loopback_origin_suggestions(port)
+    } else {
+        loopback_host_suggestions(port)
+    };
+    for item in parse_list_text(&suggestions) {
+        if !items.iter().any(|x| x.eq_ignore_ascii_case(&item)) {
+            items.push(item);
+        }
+    }
+    items.join(", ")
+}
+
 fn merge_list_text(existing: &str, addition: &str) -> String {
     let mut items = parse_list_text(existing);
     for item in parse_list_text(addition) {
@@ -804,14 +851,22 @@ impl SettingsForm {
         let host = self.listen_host.trim();
         let port: u32 = Self::parse_num("监听端口", &self.listen_port)?;
         let retention: i64 = Self::parse_num("保留期", &self.retention_days)?;
+        let (allowed_hosts, allowed_origins) = if self.network_mode == "loopback" {
+            (
+                refresh_loopback_whitelist(&self.allowed_hosts, port, false),
+                refresh_loopback_whitelist(&self.allowed_origins, port, true),
+            )
+        } else {
+            (self.allowed_hosts.clone(), self.allowed_origins.clone())
+        };
         Ok(json!({
             "listen_host": host,
             "listen_port": port,
             "network_mode": self.network_mode,
             "external_url": self.external_url.trim(),
             "dev_allow_plaintext_remote": self.dev_allow_plaintext_remote,
-            "allowed_hosts": parse_list_text(&self.allowed_hosts),
-            "allowed_origins": parse_list_text(&self.allowed_origins),
+            "allowed_hosts": parse_list_text(&allowed_hosts),
+            "allowed_origins": parse_list_text(&allowed_origins),
             "retention_days": retention,
             "screenshot_storage": self.screenshot_storage,
             "upload_roots": parse_list_text(&self.upload_roots),
@@ -1828,5 +1883,65 @@ mod tests {
         assert_eq!(utf8.form.host_cursor, 4);
         assert!(utf8.form.apply_listen_host_key("backspace", None));
         assert_eq!(utf8.form.listen_host, "ab");
+    }
+
+    #[test]
+    fn test_loopback_port_change_refreshes_auto_loopback_whitelists() {
+        let mut state = SettingsState::new();
+        let mut settings = Settings::default();
+        settings.allowed_hosts = parse_list_text(&loopback_host_suggestions(38471));
+        settings.allowed_origins = parse_list_text(&loopback_origin_suggestions(38471));
+        settings.allowed_origins.push("https://custom.example".into());
+        state
+            .apply_get_result(&json!({
+                "settings": settings,
+                "url": "http://127.0.0.1:38471/mcp",
+                "listen_addr": "127.0.0.1:38471"
+            }))
+            .expect("apply get");
+
+        state.form.listen_port = "38473".into();
+        let patch = state.build_update_params().expect("patch");
+        let hosts: Vec<&str> = patch["allowed_hosts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        let origins: Vec<&str> = patch["allowed_origins"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        for expected in ["localhost:38473", "127.0.0.1:38473", "[::1]:38473"] {
+            assert!(hosts.contains(&expected), "hosts={hosts:?}");
+        }
+        for expected in [
+            "http://localhost:38473",
+            "http://127.0.0.1:38473",
+            "http://[::1]:38473",
+        ] {
+            assert!(origins.contains(&expected), "origins={origins:?}");
+        }
+        assert!(
+            origins.contains(&"https://custom.example"),
+            "custom origin must be preserved: {origins:?}"
+        );
+        assert!(
+            !hosts.iter().any(|h| h.ends_with(":38471")),
+            "stale loopback hosts must be removed: {hosts:?}"
+        );
+        assert!(
+            !origins.iter().any(|o| o.ends_with(":38471")),
+            "stale loopback origins must be removed: {origins:?}"
+        );
+
+        // Non-loopback modes keep the operator's explicit whitelist unchanged.
+        state.form.network_mode = "reverse_proxy".into();
+        state.form.external_url = "https://mcp.example.test/mcp".into();
+        state.form.allowed_origins = "https://mcp.example.test".into();
+        let patch = state.build_update_params().expect("reverse proxy patch");
+        assert_eq!(patch["allowed_origins"], json!(["https://mcp.example.test"]));
     }
 }

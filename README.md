@@ -57,7 +57,7 @@ Harness / MCP Client（Claude Code、Codex 或其他 Streamable HTTP MCP 客户�
 
 ### 1. 启动桌面端
 
-从 GitHub Releases 获取对应平台的未签名内部包（macOS `.zip`/`.dmg`、Windows `-windows-amd64.zip`），或参考[配置项与命令](#配置项与命令)从源码构建。
+从 GitHub Releases 获取对应平台的未签名内部包（macOS `.zip`/`.dmg`、Windows `-windows-amd64.zip`），或参考[配置项与命令](#配置项与命令)从源码构建。Windows 另提供 Inno Setup 安装器 `EgoLiteMCP-Setup-<version>-windows-amd64.exe`：默认逐用户安装（无需管理员），创建开始菜单快捷方式、卸载程序和可选的桌面快捷方式。
 
 ```bash
 # 查看安装目录解析结果（内嵌 sidecar 与本机 ego-browser 路径）
@@ -370,7 +370,8 @@ python3 scripts/e2e_m1.py --ego-browser "$(command -v ego-browser)"
 scripts/smoke-sidecar.sh --dir bin --ego-browser bin/fakeego
 scripts/build-macos.sh --arch x86_64 [--version X] [--no-dmg]
 scripts/package-internal.sh --all-arches [--version X]
-powershell -ExecutionPolicy Bypass -File scripts\build-windows.ps1 -Version X
+pwsh -File scripts\build-windows.ps1 -Version X
+pwsh -File scripts\build-windows-installer.ps1 -Version X -Iscc <path-to-ISCC.exe>
 scripts/test-package-scripts.sh
 
 # 发布 / 验收（详见 docs/project-status.md 与 docs/acceptance/）
@@ -380,6 +381,7 @@ scripts/verify-platform.sh --app dist/EgoLiteMCP.app --ego-browser "$(command -v
 ```
 
 - 推送 `v<major>.<minor>.<patch>` tag 会触发 `.github/workflows/release.yml` 自动测试、构建 macOS x86_64/arm64 与 Windows x64 包、生成 `SHA256SUMS.txt` 并创建 GitHub Release；版本号由 `scripts/release-version.sh` 从 tag 派生。详见 [docs/release-automation.md](docs/release-automation.md)。
+- Windows 安装器基于 [packaging/windows/installer.iss](packaging/windows/installer.iss)（Inno Setup 6），需先执行 `build-windows.ps1` 生成 `build/windows/EgoLiteMCP`，产物为 `dist/EgoLiteMCP-Setup-<version>-windows-amd64.exe`；`ISCC.exe` 不在 PATH 时用 `-Iscc` 指定。
 - 内部包历史、平台验收命令与档案见 [docs/project-status.md](docs/project-status.md)。
 
 ## Harness 最佳实践与提示词示例
@@ -524,7 +526,7 @@ session_close { "browser_session_id": "<sid>" }
 - **审计边界**：审计按设计不保存页面正文、填写值、表达式/结果内容或错误原文；不要把审计当作页面数据备份。
 - **传输安全**：服务不内置 TLS；跨主机访问请使用 VPN 或 HTTPS 反向代理，不要在公网直接暴露明文 HTTP。
 - **内网穿透边界**：`frps` 默认关闭，需要桌面端显式配置并应用；`frp_access_info` 仅反映已生效配置，不返回草稿；MCP 不管理 frpc 进程/代理；桌面端显示代理“已注册”不等于业务可用（业务可达性标注「未检测」）。
-- **运行前提**：桌面端需保持运行（窗口关闭后驻留托盘）；退出应用或系统睡眠会中断服务。已实测客户端与平台信息见 [docs/clients.md](docs/clients.md)、[docs/compatibility-matrix.md](docs/compatibility-matrix.md)；Windows 11 原生/Apple Silicon/最低 macOS 等仍有未实机覆盖项，详见兼容性矩阵与 [docs/project-status.md](docs/project-status.md)。
+- **运行前提**：桌面端需保持运行（窗口关闭后驻留托盘）；退出应用或系统睡眠会中断服务。已实测客户端与平台信息见 [docs/clients.md](docs/clients.md)、[docs/compatibility-matrix.md](docs/compatibility-matrix.md)；Windows 11 x64 已在修复后通过 MSVC 本地构建与实机自动验收（2026-12-24，见 [docs/acceptance/windows-11.md](docs/acceptance/windows-11.md) §5），Apple Silicon、最低 macOS 等仍有待实机覆盖项，详见兼容性矩阵与 [docs/project-status.md](docs/project-status.md)。
 - **包签名**：当前发布包为未签名内部/测试包，首次打开需按 [快速开始](#1-启动桌面端) 处理系统信任提示。
 
 ## 文档索引

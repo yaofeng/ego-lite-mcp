@@ -152,9 +152,14 @@ try {
         $env:PATH = "$bin;$env:SystemRoot\System32;$env:SystemRoot"
         $verOut = @()
         try {
-            $res = & $gui --print-resolution
+            # EgoLiteMCP.exe is a GUI-subsystem app in release builds. A bare
+            # `& $gui ...` assignment in PowerShell returns immediately without
+            # capturing output for GUI apps; piping through Out-String makes
+            # PowerShell wait for the CLI flags and capture stdout.
+            $resOut = & $gui --print-resolution | Out-String
             if ($LASTEXITCODE -ne 0) { throw "EgoLiteMCP.exe --print-resolution exited $LASTEXITCODE" }
-            $verOut = & $gui --version
+            $res = @($resOut -split "`r?`n" | Where-Object { $_.Trim().Length -gt 0 })
+            $verOut = @((& $gui --version | Out-String) -split "`r?`n" | Where-Object { $_.Trim().Length -gt 0 })
             if ($LASTEXITCODE -ne 0) { throw "EgoLiteMCP.exe --version exited $LASTEXITCODE" }
         } finally {
             $env:PATH = $oldPath

@@ -368,18 +368,49 @@ mod tests {
     use std::path::PathBuf;
 
     static SCRIPT_COUNTER: AtomicU64 = AtomicU64::new(0);
+    // Windows mock scripts run under Windows PowerShell, which has a
+    // noticeably slower cold start than /bin/sh.
+    const START_EVENT_TIMEOUT: Duration = Duration::from_secs(10);
 
     fn write_script(contents: &str) -> PathBuf {
         let n = SCRIPT_COUNTER.fetch_add(1, Ordering::SeqCst);
+        let extension = if cfg!(windows) { "ps1" } else { "sh" };
         let path = std::env::temp_dir().join(format!(
-            "egomcp-sidecar-test-{}-{}.sh",
+            "egomcp-sidecar-test-{}-{}.{}",
             std::process::id(),
-            n
+            n,
+            extension
         ));
         fs::write(&path, contents).expect("write fake sidecar script");
         path
     }
 
+    /// Spawn a mock sidecar script with a host-native interpreter.
+    #[cfg(not(windows))]
+    fn spawn_script(script: &std::path::Path) -> Sidecar {
+        Sidecar::spawn(SidecarConfig::new("/bin/sh").arg(script.to_string_lossy().into_owned()))
+            .expect("spawn fake sidecar")
+    }
+
+    /// Windows has no `/bin/sh`; drive the mock with the in-box Windows
+    /// PowerShell so spawn/request/response/timeout/shutdown stay covered on
+    /// Windows without extra binaries or crates.
+    #[cfg(windows)]
+    fn spawn_script(script: &std::path::Path) -> Sidecar {
+        Sidecar::spawn(
+            SidecarConfig::new("powershell.exe")
+                .arg("-NoLogo")
+                .arg("-NoProfile")
+                .arg("-NonInteractive")
+                .arg("-ExecutionPolicy")
+                .arg("Bypass")
+                .arg("-File")
+                .arg(script.to_string_lossy().into_owned()),
+        )
+        .expect("spawn fake sidecar")
+    }
+
+    #[cfg(not(windows))]
     const ECHO_SIDECAR: &str = r#"#!/bin/sh
 printf '%s\n' '{"v":1,"event":"service.started","seq":1,"data":{"version":"test-0.1"}}'
 while IFS= read -r line; do
@@ -398,6 +429,37 @@ while IFS= read -r line; do
 done
 "#;
 
+    #[cfg(windows)]
+    const ECHO_SIDECAR: &str = r#"$out = [Console]::Out
+$out.WriteLine('{"v":1,"event":"service.started","seq":1,"data":{"version":"test-0.1"}}')
+$out.Flush()
+while ($true) {
+    $line = [Console]::In.ReadLine()
+    if ($null -eq $line) { break }
+    if ([string]::IsNullOrWhiteSpace($line)) { continue }
+    try { $req = $line | ConvertFrom-Json } catch { continue }
+    $id = $req.id
+    switch ($req.method) {
+        'system.status' {
+            $out.WriteLine('{"v":1,"id":' + $id + ',"ok":true,"result":{"version":"test-0.1","pid":1}}')
+        }
+        'system.fail' {
+            $out.WriteLine('{"v":1,"id":' + $id + ',"ok":false,"error":{"code":"boom","message":"simulated failure"}}')
+        }
+        'system.shutdown' {
+            $out.WriteLine('{"v":1,"id":' + $id + ',"ok":true,"result":{"stopping":true}}')
+            $out.Flush()
+            exit 0
+        }
+        default {
+            $out.WriteLine('{"v":1,"id":' + $id + ',"ok":true,"result":{"echoed":true}}')
+        }
+    }
+    $out.Flush()
+}
+"#;
+
+    #[cfg(not(windows))]
     const STUBBORN_SIDECAR: &str = r#"#!/bin/sh
 printf '%s\n' '{"v":1,"event":"service.started","seq":1,"data":{}}'
 while IFS= read -r line; do
@@ -412,12 +474,42 @@ done
 while :; do sleep 1; done
 "#;
 
+    #[cfg(windows)]
+    const STUBBORN_SIDECAR: &str = r#"$out = [Console]::Out
+$out.WriteLine('{"v":1,"event":"service.started","seq":1,"data":{}}')
+$out.Flush()
+while ($true) {
+    $line = [Console]::In.ReadLine()
+    if ($null -eq $line) { break }
+    if ([string]::IsNullOrWhiteSpace($line)) { continue }
+    try { $req = $line | ConvertFrom-Json } catch { continue }
+    $id = $req.id
+    if ($req.method -eq 'system.shutdown') {
+        $out.WriteLine('{"v":1,"id":' + $id + ',"ok":true,"result":{"stopping":true}}')
+    } else {
+        $out.WriteLine('{"v":1,"id":' + $id + ',"ok":true,"result":{}}')
+    }
+    $out.Flush()
+}
+while ($true) { Start-Sleep -Seconds 1 }
+"#;
+
+    #[cfg(not(windows))]
     const EXIT_EARLY_SIDECAR: &str = r#"#!/bin/sh
 printf '%s\n' '{"v":1,"event":"service.started","seq":1,"data":{}}'
 sleep 0.2
 exit 3
 "#;
 
+    #[cfg(windows)]
+    const EXIT_EARLY_SIDECAR: &str = r#"$out = [Console]::Out
+$out.WriteLine('{"v":1,"event":"service.started","seq":1,"data":{}}')
+$out.Flush()
+Start-Sleep -Milliseconds 200
+exit 3
+"#;
+
+    #[cfg(not(windows))]
     const SILENT_SIDECAR: &str = r#"#!/bin/sh
 printf '%s\n' '{"v":1,"event":"service.started","seq":1,"data":{}}'
 while IFS= read -r line; do
@@ -425,13 +517,21 @@ while IFS= read -r line; do
 done
 "#;
 
+    #[cfg(windows)]
+    const SILENT_SIDECAR: &str = r#"$out = [Console]::Out
+$out.WriteLine('{"v":1,"event":"service.started","seq":1,"data":{}}')
+$out.Flush()
+while ($null -ne [Console]::In.ReadLine()) {
+    # ignore every request and never reply
+}
+"#;
+
     #[test]
     fn request_response_event_and_shutdown() {
         let script = write_script(ECHO_SIDECAR);
-        let sidecar = Sidecar::spawn(SidecarConfig::new("/bin/sh").arg(script.to_string_lossy().into_owned()))
-            .expect("spawn fake sidecar");
+        let sidecar = spawn_script(&script);
         let events = sidecar.take_events().expect("event receiver");
-        let started = events.recv_timeout(Duration::from_secs(2)).expect("started event");
+        let started = events.recv_timeout(START_EVENT_TIMEOUT).expect("started event");
         assert_eq!(started.event, "service.started");
         assert_eq!(started.seq, 1);
         assert_eq!(started.data.unwrap()["version"], "test-0.1");
@@ -473,10 +573,9 @@ done
     #[test]
     fn exit_detection_marks_stopped_and_resolves_pending() {
         let script = write_script(EXIT_EARLY_SIDECAR);
-        let sidecar = Sidecar::spawn(SidecarConfig::new("/bin/sh").arg(script.to_string_lossy().into_owned()))
-            .expect("spawn fake sidecar");
+        let sidecar = spawn_script(&script);
         let events = sidecar.take_events().expect("event receiver");
-        let started = events.recv_timeout(Duration::from_secs(2)).expect("started event");
+        let started = events.recv_timeout(START_EVENT_TIMEOUT).expect("started event");
         assert_eq!(started.event, "service.started");
 
         let result = sidecar.request_timeout("system.status", json!({}), Duration::from_secs(3));
@@ -497,10 +596,9 @@ done
     #[test]
     fn request_timeout_is_reported() {
         let script = write_script(SILENT_SIDECAR);
-        let sidecar = Sidecar::spawn(SidecarConfig::new("/bin/sh").arg(script.to_string_lossy().into_owned()))
-            .expect("spawn fake sidecar");
+        let sidecar = spawn_script(&script);
         let events = sidecar.take_events().expect("event receiver");
-        let _ = events.recv_timeout(Duration::from_secs(2)).expect("started event");
+        let _ = events.recv_timeout(START_EVENT_TIMEOUT).expect("started event");
 
         let result = sidecar.request_timeout("system.status", json!({}), Duration::from_millis(150));
         assert_eq!(result, Err(SidecarError::Timeout));
@@ -514,10 +612,9 @@ done
     #[test]
     fn shutdown_force_kills_stubborn_sidecar() {
         let script = write_script(STUBBORN_SIDECAR);
-        let sidecar = Sidecar::spawn(SidecarConfig::new("/bin/sh").arg(script.to_string_lossy().into_owned()))
-            .expect("spawn fake sidecar");
+        let sidecar = spawn_script(&script);
         let events = sidecar.take_events().expect("event receiver");
-        let _ = events.recv_timeout(Duration::from_secs(2)).expect("started event");
+        let _ = events.recv_timeout(START_EVENT_TIMEOUT).expect("started event");
 
         let start = Instant::now();
         sidecar.shutdown(Duration::from_millis(400));

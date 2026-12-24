@@ -194,6 +194,31 @@ jobs:
           key: windows-x86_64-pc-windows-msvc-release
           add-job-id-key: false
           save-if: false
+      - name: Go tests (Windows)
+        shell: pwsh
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          $ErrorActionPreference = "Stop"
+          go test -count=1 ./...
+          if ($LASTEXITCODE -ne 0) { throw "Go tests failed ($LASTEXITCODE)" }
+      - name: Build Go helpers for Rust integration tests
+        shell: pwsh
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Path bin -Force | Out-Null
+          go build -trimpath -o bin/egomcp.exe ./cmd/egomcp
+          if ($LASTEXITCODE -ne 0) { throw "go build egomcp failed ($LASTEXITCODE)" }
+          go build -trimpath -o bin/fakeego.exe ./testdata/fakeego
+          if ($LASTEXITCODE -ne 0) { throw "go build fakeego failed ($LASTEXITCODE)" }
+      - name: Rust tests (Windows)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          cargo test --manifest-path desktop/Cargo.toml --locked
+          if ($LASTEXITCODE -ne 0) { throw "Rust tests failed ($LASTEXITCODE)" }
       - name: Build and smoke Windows package
         shell: pwsh
         run: |
@@ -213,7 +238,9 @@ jobs:
           $sideText = ("$side" -join "`n").Trim()
           Write-Host $sideText
           if (-not $sideText.StartsWith("egomcp $v ")) { throw "sidecar version mismatch: $sideText" }
-          $desk = & "$pkg/EgoLiteMCP.exe" --version
+          # Release EgoLiteMCP.exe is a Windows GUI-subsystem app; pipe through
+          # Out-String so PowerShell waits for completion and captures stdout.
+          $desk = & "$pkg/EgoLiteMCP.exe" --version | Out-String
           if ($LASTEXITCODE -ne 0) { throw "EgoLiteMCP.exe --version failed ($LASTEXITCODE)" }
           $deskText = ("$desk" -join "`n").Trim()
           Write-Host $deskText

@@ -271,7 +271,7 @@ fn four_workspaces_drive_real_go_sidecar() {
         .expect("real system.status");
     let expected_version = std::env::var("EGOMCP_EXPECT_SIDECAR_VERSION")
         .or_else(|_| std::env::var("EGOMCP_EXPECT_BUILD_VERSION"))
-        .unwrap_or_else(|_| "0.1.0-internal.2".to_string());
+        .unwrap_or_else(|_| ego_lite_mcp_desktop::build_info::VERSION.to_string());
     assert_eq!(status["version"], expected_version.as_str());
     assert_eq!(model.overview.status.as_ref().unwrap().pid, status["pid"].as_u64().unwrap());
     assert_eq!(model.current_url(), format!("http://127.0.0.1:{port}/mcp"));

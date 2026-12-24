@@ -8,7 +8,7 @@
 | --- | --- | --- | --- |
 | macOS Intel（x86_64） | `darwin/amd64` Go sidecar + `x86_64-apple-darwin` GPUI | 原生构建 `0.1.0-internal.2`（`75b0a04`）x86_64 zip/dmg；`package-internal.sh --all-arches` PKG_RC=0、x86_64 `runtime=tested status=pass` | **已实机验证**：macOS 26.3.1 Intel，Task 19 回归 98/98 通过（核心 56 + 域名 28 + 加测 14），G2 离屏验收通过；见 `docs/acceptance/intel-mac.md` |
 | macOS Apple Silicon（arm64） | `darwin/arm64` Go sidecar + `aarch64-apple-darwin` GPUI | 原生构建 arm64 zip/dmg；静态校验 PASS（Mach-O arm64、Info.plist、build-info），`runtime=pending` | **未在 Apple Silicon 实机运行**（Task 21）；复测脚本 `scripts/verify-platform.sh`，见 `docs/acceptance/apple-silicon.md` |
-| Windows 11 x64 | `windows/amd64` Go sidecar + `x86_64-pc-windows-msvc` GPUI | Go `windows/amd64` 交叉编译通过（egomcp/egosmoke/fakeego PE32+ x86-64）；Rust 交叉 `cargo check --target x86_64-pc-windows-msvc`（含 `--tests`）在**干净构建目录**用**真实 LLVM 18.1.3 `llvm-rc`**通过（`gpui.lib` 为 1460B `MSVC .res` 含 manifest）；`scripts/verify-platform.ps1` 语法与 `-StaticOnly` 本地自检通过 | **未在 Windows 11 原生构建/实机运行**：`EgoLiteMCP.exe` 需 Windows MSVC 链接与 Windows SDK（`scripts/build-windows.ps1`），随后运行 `scripts/verify-platform.ps1`；见 `docs/acceptance/windows-11.md` |
+| Windows 11 x64 | `windows/amd64` Go sidecar + `x86_64-pc-windows-msvc` GPUI | Go `windows/amd64` 交叉编译通过（egomcp/egosmoke/fakeego PE32+ x86-64）；Rust 交叉 `cargo check --target x86_64-pc-windows-msvc`（含 `--tests`）在**干净构建目录**用**真实 LLVM 18.1.3 `llvm-rc`**通过（`gpui.lib` 为 1460B `MSVC .res` 含 manifest）；`scripts/verify-platform.ps1` 语法与 `-StaticOnly` 本地自检通过 | **已实机验证（2026-12-24，修复后）**：Windows 11 x64，MSVC 14.44.35207 + Windows SDK 10.0.26100.0 本地构建，verify-platform.ps1 68 PASS / 0 FAIL / 6 MANUAL；见 `docs/acceptance/windows-11.md` §5 与 §9 |
 | Linux x86_64（开发/CI） | `linux/amd64` Go sidecar + 自检二进制 | Go 全量测试通过；`egosmoke` 对真实 `egomcp`+`fakeego` 通过；安装目录 `.app` 布局解析 + 迁移后冒烟通过；GPUI 窗口不构建（仅用于 IPC/模型/脚本验证） | 非目标发布平台；GPUI 窗口不可用 |
 
 - 当前 Go 构建：`go1.26.x`，`CGO_ENABLED=0 -trimpath`，sqlite 使用纯 Go `modernc.org/sqlite`。
@@ -20,7 +20,7 @@
 | 组件 | 最低/验证版本 | 说明 |
 | --- | --- | --- |
 | macOS | Info.plist 声明 `LSMinimumSystemVersion 13.0`（策略值）；实际运行验证：macOS 26.3.1 (a) Intel x86_64 | 旧版本（13/14/15）未实测，Task 21 在可得最低版本运行后更新；未实测前不宣称支持旧系统 |
-| Windows | Windows 11 x64（目标） | 尚未实机验证（Task 21） |
+| Windows | Windows 11 x64（目标） | Windows 11 x64 修复后实机自动验收已通过（2026-12-24，verify-platform.ps1 68 PASS / 0 FAIL / 6 MANUAL，见 §9 与 `docs/acceptance/windows-11.md` §5）；MSVC 14.44 + Windows SDK 10.0.26100.0 本地构建也通过 |
 | ego-lite / ego-browser | 已实测 CLI 0.6.5.30、指南 v2.3.1（最低指南 `>=2.3.0`）；`createProfile(name)` 需 ego-lite ≥ 0.6.4.22 | 真实运行时 `profiles()` 返回 `{id, name, isDefault}`；`createProfile(name)` 返回 `{id, name}`（旧版缺失时返回 `profile_create_unsupported`）；`createTaskSpace(name,{profileId})`；截图返回 PNG 路径；多标签 `task.tabs()/task.page(label)`；要求本机已安装并登录 |
 | Go | 1.26+（构建/运行 sidecar） | 仅打包/开发需要；最终用户机器不需要 Go |
 | Rust | 1.100.1（构建桌面端） | 仅源码构建需要；安装包不含 Rust |
@@ -101,4 +101,11 @@
   - `scripts/verify-platform.sh`：macOS（arm64/Intel）静态 + `smoke-sidecar.sh` + `scripts/lib/platform_checks.py` + 单实例/生命周期 + MANUAL 窗口托盘清单；异架构/非 Darwin 仅静态并标 PENDING（`--require-run` 拒绝）。已用真实 `75b0a04` Intel ZIP 在 Linux 完成 `--static-only` 自检（18/18 PASS）及 pending/require-run 分支验证。
   - `scripts/verify-platform.ps1`：Windows 11 x64 静态 + `smoke-sidecar.ps1` + IPC/MCP 核心链路（doctor/18 工具/审批/路径规则/超时取消进程树/loopback 与防火墙提示/单实例）+ MANUAL 清单。已用 PowerShell 7.7.1 解析器语法检查与 `-StaticOnly` 夹具自检（13/13），并在 Linux 上验证 C# LoopbackServer/HTTP MCP 客户端（tools/list 18、tools/call、异步调用）。
 - **Windows x64 桌面交叉检查（真实 `llvm-rc`）**：在 Linux 干净 `CARGO_TARGET_DIR` 中用 Ubuntu noble `llvm-18`（LLVM 18.1.3 `llvm-rc`，非空桩）执行 `cargo check --offline --target x86_64-pc-windows-msvc` 通过（1m03s，`--tests` 2.19s）；资源产物 `gpui.lib` 1460 bytes `MSVC .res` 含完整 manifest；Go `windows/amd64` 交叉编译产出三个 PE32+ x86-64。详见 `docs/acceptance/windows-11.md`。
-- **仍待真机/原生**：Windows 11 原生构建（MSVC 链接 + Windows SDK）与 `verify-platform.ps1` 实跑；Apple Silicon arm64 实跑；最低 macOS 13/14/15 实跑；真实跨主机/VPN；Codex 模型驱动（登录环境）；macOS 真实窗口/托盘人工交互。
+- **仍待真机/原生**：Apple Silicon arm64 实跑；最低 macOS 13/14/15 实跑；真实跨主机/VPN；Codex 模型驱动（登录环境）；macOS 真实窗口/托盘人工交互。Windows 11 原生 MSVC 构建与 `verify-platform.ps1` 实跑已于 2026-12-24 完成（§9）。
+
+## 9. 2026-12-24 Windows 11 x64 修复后复测
+
+- 在 Windows 11 家庭版中文版 10.0.26300 x64、ego-lite / ego-browser 0.6.5.39（指南 2.3.1）上，以修复后的源码构建包实跑 `scripts/verify-platform.ps1`（PowerShell 7.7.1，`-RequireRun`）：**68 PASS / 0 FAIL / 0 SKIP / 6 MANUAL**。Go `go test -count=1 ./...` 全部通过（250 个测试级事件，15 个包通过）；Rust `cargo test` **165 passed / 0 failed**（lib 163 + appearance_observer 1 + real_sidecar_workspaces 1）；`e2e_m1` 真实浏览器 12 步 ALL PASS；追加 E2E 65 项 ALL PASS。
+- 修复与复测期间先以 GNU 工具链（`x86_64-pc-windows-gnu` + w64devkit + 由 `d3dcompiler_47.dll` 真实编译的 shader）验证；随后安装 PortableBuildTools 2.10.2（MSVC 14.44.35207）并补齐 Windows SDK 10.0.26100.0（NuGet Microsoft.Windows.SDK.CPP/CPP.x64）。最终用 **MSVC 工具链**重跑：`cargo test` 165 passed / 0 failed、`scripts/build-windows.ps1 -Version 0.5.3` 成功（`fxc.exe` 真实编译 shader）、MSVC 构建包 `verify-platform.ps1` **68 PASS / 0 FAIL / 6 MANUAL**（`build/windows-test/verify-platform-msvc.log`）。`.github/workflows/release.yml` 的 build-windows job 已增加 Windows Go/Rust 测试步骤，并新增 `.github/workflows/windows-tests.yml`（push main / PR）；这两个工作流尚未在 GitHub 上实际执行，只做了本地 YAML 结构检查与等价命令实跑。
+- 修复要点与证据：GUI Profile 下拉外部点击崩溃（`desktop/src/app.rs`，新增 GPUI 回归）；frps 日志句柄泄漏（`internal/frp/logging.go`，5 次 restart 句柄 248→248，新增 Windows 回归）；release 桌面端改 Windows GUI 子系统并嵌入 VERSIONINFO（实测 PE Subsystem=2、FileVersion 0.5.3.0）；`verify-platform.ps1` 更新到 19 个核心工具及当前 doctor/smoke/清单契约并明确要求 PowerShell 7（`pwsh`）；Go/Rust 测试在 Windows 下全部可运行（含 `real_sidecar_workspaces` 不再静默 SKIP）。完整记录见 `docs/acceptance/windows-11.md` §5。
+- 人工项复核（2026-12-24）：window.starts、托盘菜单/关窗驻留/显示窗口、审批确认框（授权后 MCP 复核 active）、非回环风险提示、防火墙提示、设置保存重启均通过；托盘“退出”菜单项未点击（直接结束测试进程），测试产生的 `egomcp` Public 入站防火墙规则需管理员执行 `Remove-NetFirewallRule -DisplayName egomcp` 清理。人工验收中新发现并修复了 loopback 端口变更后 `allowed_hosts`/`allowed_origins` 未刷新导致新端口 Origin 403 的问题（`desktop/src/model/settings.rs`，回归测试 `test_loopback_port_change_refreshes_auto_loopback_whitelists`）。官方 v0.5.3 发布资产不含这些修复，需重新发布。
