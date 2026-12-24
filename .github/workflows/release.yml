@@ -75,7 +75,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          bash -n scripts/build-macos.sh scripts/package-internal.sh scripts/smoke-sidecar.sh scripts/release-version.sh scripts/test-package-scripts.sh
+          bash -n scripts/build-macos.sh scripts/package-internal.sh scripts/verify-macos-package.sh scripts/smoke-sidecar.sh scripts/release-version.sh scripts/test-package-scripts.sh
           test "$(scripts/release-version.sh v0.1.0)" = "0.1.0"
           test "$(scripts/release-version.sh v1.2.3)" = "1.2.3"
           for bad in v0.1 1.0.0 v1.0.0-rc1 v1.2.3.4 vfoo v; do
@@ -114,59 +114,63 @@ jobs:
           test "${out#EgoLiteMCP $VERSION }" != "$out"
 
   build-macos:
-    name: Build macOS (${{ matrix.arch }})
+    name: Build macOS (x86_64 + arm64)
     needs: guard
     if: needs.guard.outputs.valid == 'true'
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runner: macos-15-intel
-            arch: x86_64
-          - runner: macos-15
-            arch: arm64
-    runs-on: ${{ matrix.runner }}
+    # One macos-15 (arm64) runner builds both architectures sequentially:
+    # only one runner slot is needed (macos-15 capacity is constrained and two
+    # parallel jobs can leave one queueing until GitHub cancels it), and host
+    # proc-macros/build scripts are shared between both targets.
+    runs-on: macos-15
     env:
       VERSION: ${{ needs.guard.outputs.version }}
-      ARCH: ${{ matrix.arch }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-          cache: true
+          cache: false
       - uses: dtolnay/rust-toolchain@stable
-      - name: Build and smoke macOS package
+      - name: Add Rust targets for dual-arch build
+        shell: bash
+        run: rustup target add x86_64-apple-darwin aarch64-apple-darwin
+      # Tag-scoped caches cannot be read by other tags, so release runs only
+      # restore the cache warmed on main by test.yml (save-if: false keeps
+      # tag refs from accumulating unreadable cache entries). The single
+      # macOS cache holds both target-triple directories (cargo keeps them
+      # separate under desktop/target/<triple>); Windows has its own key.
+      - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          workspaces: "desktop -> target"
+          key: macos-x86_64-apple-darwin-aarch64-apple-darwin-release
+          add-job-id-key: false
+          save-if: false
+      - name: Build, verify and stage macOS packages (x86_64 + arm64)
         shell: bash
         run: |
           set -euo pipefail
-          scripts/package-internal.sh --arch "$ARCH" --version "$VERSION"
-      - name: Verify package version metadata and GUI/CLI version
-        shell: bash
-        run: |
-          set -euo pipefail
-          app="dist/EgoLiteMCP.app"
-          test -f "$app/Contents/Resources/build-info.txt"
-          grep -qx "version=${VERSION}" "$app/Contents/Resources/build-info.txt"
-          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")" = "$VERSION"
-          sidecar_out="$("$app/Contents/Resources/egomcp" --version)"
-          echo "$sidecar_out"
-          test "${sidecar_out#egomcp $VERSION }" != "$sidecar_out"
-          desktop_out="$("$app/Contents/MacOS/EgoLiteMCP" --version)"
-          echo "$desktop_out"
-          test "${desktop_out#EgoLiteMCP $VERSION }" != "$desktop_out"
-          mkdir -p release-out
-          cp "dist/ego-lite-mcp-${VERSION}-macos-${ARCH}.zip" release-out/
-          cp "dist/ego-lite-mcp-${VERSION}-macos-${ARCH}.dmg" release-out/
-          cp dist/VERIFICATION.txt "release-out/VERIFICATION-macos-${ARCH}.txt"
-          cp "$app/Contents/Resources/build-info.txt" "release-out/build-info-macos-${ARCH}.txt"
-          printf '%s\n' "$desktop_out" > "release-out/desktop-version-macos-${ARCH}.txt"
-          printf '%s\n' "$sidecar_out" > "release-out/sidecar-version-macos-${ARCH}.txt"
-          ls -l release-out
+          for spec in "x86_64 x86_64-apple-darwin" "arm64 aarch64-apple-darwin"; do
+            set -- $spec
+            arch="$1"
+            target="$2"
+            echo "== macOS arch=$arch target=$target =="
+            # dist/EgoLiteMCP.app is a fixed path overwritten by the next arch,
+            # so verify and copy every per-arch artifact before building the
+            # next one. verify-macos-package.sh runs --version when executable
+            # here (native or Rosetta 2), otherwise does static Mach-O/metadata
+            # checks and records verify_runtime=static ... reason=rosetta_unavailable.
+            scripts/package-internal.sh --arch "$arch" --version "$VERSION"
+            scripts/verify-macos-package.sh --arch "$arch" --version "$VERSION" --out "release-out/macos-${arch}" --verification dist/VERIFICATION.txt
+          done
       - uses: actions/upload-artifact@v4
         with:
-          name: release-macos-${{ matrix.arch }}
-          path: release-out/*
+          name: release-macos-x86_64
+          path: release-out/macos-x86_64/*
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-macos-arm64
+          path: release-out/macos-arm64/*
           if-no-files-found: error
 
   build-windows:
@@ -181,8 +185,15 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-          cache: true
+          cache: false
       - uses: dtolnay/rust-toolchain@stable
+      # Restore-only for the same reason as build-macos: main owns cache writes.
+      - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          workspaces: "desktop -> target"
+          key: windows-x86_64-pc-windows-msvc-release
+          add-job-id-key: false
+          save-if: false
       - name: Build and smoke Windows package
         shell: pwsh
         run: |

@@ -49,7 +49,7 @@ build_arch() {
   GOOS=darwin GOARCH="$goarch" CGO_ENABLED=0 "$GO" build -trimpath -ldflags "$LDFLAGS" -o "$work/egomcp" ./cmd/egomcp
   GOOS=darwin GOARCH="$goarch" CGO_ENABLED=0 "$GO" build -trimpath -ldflags "$LDFLAGS" -o "$work/egosmoke" ./cmd/egosmoke
   EGOMCP_VERSION="$VERSION" EGOMCP_COMMIT="$COMMIT" EGOMCP_BUILD_TIME="$BUILD_TIME" \
-    "$CARGO" build --release --manifest-path desktop/Cargo.toml --target "$triple"
+    "$CARGO" build --release --locked --manifest-path desktop/Cargo.toml --target "$triple"
   cp "desktop/target/${triple}/release/ego-lite-mcp-desktop" "$work/EgoLiteMCP"
   chmod +x "$work/EgoLiteMCP" "$work/egomcp" "$work/egosmoke"
 }

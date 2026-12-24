@@ -80,6 +80,16 @@ def steps_using(job, prefix):
     return [s for s in step_dicts(job) if str(s.get("uses", "")).startswith(prefix)]
 
 
+def rust_cache_with(job):
+    caches = steps_using(job, "Swatinem/rust-cache@")
+    return (caches[0].get("with") or {}) if caches else {}
+
+
+def setup_go_with(job):
+    steps = steps_using(job, "actions/setup-go@")
+    return (steps[0].get("with") or {}) if steps else {}
+
+
 def check_manual_workflow():
     if not MANUAL_WORKFLOW.is_file():
         check("manual_workflow_exists", False, str(MANUAL_WORKFLOW))
@@ -99,6 +109,11 @@ def check_manual_workflow():
     check("manual.ref_input_defaults_to_main",
           isinstance(ref_input, dict) and ref_input.get("default") == "main",
           repr(ref_input))
+    warm_input = inputs.get("warm_release_cache", {}) if isinstance(inputs, dict) else {}
+    check("manual.warm_release_cache_input_defaults_false",
+          isinstance(warm_input, dict) and warm_input.get("default") is False
+          and warm_input.get("type") == "boolean",
+          repr(warm_input))
 
     jobs = doc.get("jobs", {})
     check("manual.has_ubuntu_and_windows_jobs",
@@ -141,7 +156,8 @@ def check_manual_workflow():
           all(s in ubuntu_cmds for s in [
               "scripts/test-release-workflow.py",
               "bash -n scripts/build-macos.sh scripts/package-internal.sh "
-              "scripts/smoke-sidecar.sh scripts/release-version.sh scripts/test-package-scripts.sh",
+              "scripts/verify-macos-package.sh scripts/smoke-sidecar.sh "
+              "scripts/release-version.sh scripts/test-package-scripts.sh",
               "for bad in v0.1 1.0.0 v1.0.0-rc1 v1.2.3.4 vfoo v; do",
           ]), ubuntu_cmds[-1500:])
     check("manual.ubuntu_runs_go_and_rust_tests_like_release",
@@ -205,6 +221,113 @@ def check_manual_workflow():
               upload_idx > windows_steps.index(summary),
               repr((windows_steps.index(summary), upload_idx)))
 
+    warm_macos = jobs.get("warm-macos", {})
+    warm_windows = jobs.get("warm-windows", {})
+    check("manual.has_warm_release_cache_jobs",
+          {"warm-macos", "warm-windows"} <= set(jobs.keys()),
+          repr(sorted(jobs.keys())))
+    check("manual.warm_macos_uses_apple_silicon_and_both_targets",
+          warm_macos.get("runs-on") == "macos-15"
+          and "matrix" not in warm_macos.get("strategy", {})
+          and "rustup target add x86_64-apple-darwin aarch64-apple-darwin"
+          in commands_text(step_dicts(warm_macos)),
+          repr((warm_macos.get("runs-on"), warm_macos.get("strategy"))))
+    check("manual.warm_windows_runner_is_2025",
+          warm_windows.get("runs-on") == "windows-2025",
+          repr(warm_windows.get("runs-on")))
+    for label, job in (("macos", warm_macos), ("windows", warm_windows)):
+        check("manual.warm_%s_gated_on_input" % label,
+              job.get("if") == "inputs.warm_release_cache == true",
+              repr(job.get("if")))
+        checkouts = steps_using(job, "actions/checkout@")
+        checkout_ref = str((checkouts[0].get("with") or {}).get("ref", "")) if checkouts else ""
+        check("manual.warm_%s_checks_out_requested_ref" % label,
+              "inputs.ref" in checkout_ref, repr(checkouts[:1]))
+        check("manual.warm_%s_rust_toolchain_is_stable" % label,
+              any(s.get("uses") == "dtolnay/rust-toolchain@stable" for s in step_dicts(job)),
+              repr([s.get("uses") for s in step_dicts(job)]))
+        caches = steps_using(job, "Swatinem/rust-cache@")
+        cw = rust_cache_with(job)
+        check("manual.warm_%s_rust_cache_config" % label,
+              len(caches) == 1
+              and str(caches[0].get("uses", "")) == "Swatinem/rust-cache@v2.9.3"
+              and cw.get("workspaces") == "desktop -> target"
+              and cw.get("add-job-id-key") is False
+              and "release" in str(cw.get("key", ""))
+              and cw.get("save-if") is not False,
+              repr(caches))
+    check("manual.warm_cache_keys_match_release",
+          rust_cache_with(warm_macos).get("key")
+          == "macos-x86_64-apple-darwin-aarch64-apple-darwin-release"
+          and rust_cache_with(warm_windows).get("key") == "windows-x86_64-pc-windows-msvc-release",
+          repr((rust_cache_with(warm_macos), rust_cache_with(warm_windows))))
+    # rust-cache hashes CARGO*/CC/CFLAGS/CXX/CMAKE/RUST* env vars into the key;
+    # job-level env here must not drift from release.yml's build jobs.
+    hashed_prefixes = ("CARGO", "CC", "CFLAGS", "CXX", "CMAKE", "RUST")
+    for label, job in (("macos", warm_macos), ("windows", warm_windows)):
+        env_keys = sorted((job.get("env") or {}).keys())
+        check("manual.warm_%s_env_matches_release_cache_key" % label,
+              not any(k.startswith(hashed_prefixes) for k in env_keys),
+              repr(env_keys))
+    warm_macos_cmds = commands_text(step_dicts(warm_macos))
+    warm_macos_go = setup_go_with(warm_macos)
+    check("manual.warm_macos_setup_go_disables_cache",
+          warm_macos_go.get("go-version-file") == "go.mod"
+          and warm_macos_go.get("cache") is False,
+          repr(warm_macos_go))
+    check("manual.warm_macos_adds_target_and_builds_release",
+          "rustup target add x86_64-apple-darwin aarch64-apple-darwin" in warm_macos_cmds
+          and "for target in x86_64-apple-darwin aarch64-apple-darwin; do" in warm_macos_cmds
+          and "cargo build --release --locked --manifest-path desktop/Cargo.toml --target" in warm_macos_cmds
+          and "rust_cache_hit" in warm_macos_cmds
+          and "cargo_build_seconds" in warm_macos_cmds
+          and "MACOSX_DEPLOYMENT_TARGET" in warm_macos_cmds,
+          warm_macos_cmds[-1500:])
+    check("manual.warm_macos_rehearses_packaging_and_verification",
+          all(s in warm_macos_cmds for s in [
+              'scripts/package-internal.sh --arch "$arch" --version "$VERSION"',
+              'scripts/verify-macos-package.sh --arch "$arch" --version "$VERSION"',
+              "unzip -q", "lipo -archs", "PlistBuddy", "build-info.txt",
+              "artifact_metadata",
+          ]), warm_macos_cmds[-2000:])
+    warm_macos_uploads = {
+        str(s.get("with", {}).get("name")): str(s.get("with", {}).get("path", ""))
+        for s in step_dicts(warm_macos)
+        if str(s.get("uses", "")).startswith("actions/upload-artifact@")
+    }
+    check("manual.warm_macos_uploads_rehearsal_artifacts",
+          warm_macos_uploads == {
+              "warm-macos-x86_64": "release-out/warm-macos-x86_64/*",
+              "warm-macos-arm64": "release-out/warm-macos-arm64/*",
+          }, repr(warm_macos_uploads))
+    warm_windows_cmds = commands_text(step_dicts(warm_windows))
+    warm_windows_go = setup_go_with(warm_windows)
+    check("manual.warm_windows_setup_go_disables_cache",
+          warm_windows_go.get("go-version-file") == "go.mod"
+          and warm_windows_go.get("cache") is False,
+          repr(warm_windows_go))
+    check("manual.warm_windows_builds_release",
+          "cargo build --release --locked --manifest-path desktop/Cargo.toml" in warm_windows_cmds
+          and "rust_cache_hit" in warm_windows_cmds
+          and "cargo_build_seconds" in warm_windows_cmds,
+          warm_windows_cmds[-1200:])
+    check("manual.warm_windows_rehearses_packaging_and_verification",
+          all(s in warm_windows_cmds for s in [
+              "./scripts/build-windows.ps1 -Version $v",
+              "build-info.txt", "egomcp $v ", "EgoLiteMCP $v ",
+              "Get-PeMachine", "0x8664", "artifact_pe_machine",
+              "pe-machine-windows-amd64.txt", "release-out/warm-windows-amd64",
+          ]), warm_windows_cmds[-2000:])
+    warm_windows_uploads = {
+        str(s.get("with", {}).get("name")): str(s.get("with", {}).get("path", ""))
+        for s in step_dicts(warm_windows)
+        if str(s.get("uses", "")).startswith("actions/upload-artifact@")
+    }
+    check("manual.warm_windows_uploads_rehearsal_artifact",
+          warm_windows_uploads == {
+              "warm-windows-amd64": "release-out/warm-windows-amd64/*",
+          }, repr(warm_windows_uploads))
+
     docs = (ROOT / "docs/release-automation.md").read_text(encoding="utf-8")
     check("manual.docs_describe_trigger_and_logs",
           all(s in docs for s in [
@@ -212,6 +335,12 @@ def check_manual_workflow():
               "test-logs-ubuntu", "test-logs-windows",
               "bin/egomcp.exe", "bin/fakeego.exe",
               "continue-on-error", "Check test results",
+          ]), "docs/release-automation.md")
+    check("manual.docs_describe_warm_cache",
+          all(s in docs for s in [
+              "warm_release_cache", "Swatinem/rust-cache@v2.9.3",
+              "warm-macos", "warm-windows", "refs/heads/main",
+              "save-if: false", "cargo_build_seconds",
           ]), "docs/release-automation.md")
 
 
@@ -257,6 +386,8 @@ def main():
     test_cmds = commands_text(test_job.get("steps", []))
     check("test_job_runs_go_and_rust_tests",
           "go test ./..." in test_cmds and "cargo test --manifest-path desktop/Cargo.toml" in test_cmds)
+    check("test_job_syntax_checks_verify_helper",
+          "scripts/verify-macos-package.sh" in test_cmds)
     check("test_job_injects_tag_version_into_rust",
           all(s in test_cmds for s in [
               "EGOMCP_VERSION", "EGOMCP_EXPECT_BUILD_VERSION",
@@ -265,28 +396,81 @@ def main():
           test_cmds[-2000:])
 
     mac = jobs.get("build-macos", {})
-    matrix = mac.get("strategy", {}).get("matrix", {}).get("include", [])
-    check("macos_matrix_builds_intel_and_arm64",
-          sorted((m.get("runner"), m.get("arch")) for m in matrix)
-          == [("macos-15", "arm64"), ("macos-15-intel", "x86_64")],
-          repr(matrix))
+    check("macos_builds_both_arches_on_apple_silicon",
+          mac.get("runs-on") == "macos-15" and "matrix" not in mac.get("strategy", {}),
+          repr((mac.get("runs-on"), mac.get("strategy"))))
     mac_steps = mac.get("steps", [])
     mac_cmds = commands_text(mac_steps)
+    mac_go = setup_go_with(mac)
+    check("macos_setup_go_disables_cache",
+          mac_go.get("go-version-file") == "go.mod" and mac_go.get("cache") is False,
+          repr(mac_go))
+    mac_cache = rust_cache_with(mac)
+    check("macos_uses_rust_cache_pinned_version",
+          any(str(s.get("uses", "")) == "Swatinem/rust-cache@v2.9.3" for s in step_dicts(mac)),
+          repr([s.get("uses") for s in step_dicts(mac)]))
+    check("macos_rust_cache_config",
+          mac_cache.get("workspaces") == "desktop -> target"
+          and mac_cache.get("key") == "macos-x86_64-apple-darwin-aarch64-apple-darwin-release"
+          and mac_cache.get("add-job-id-key") is False
+          and mac_cache.get("save-if") is False,
+          repr(mac_cache))
+    check("macos_adds_rust_targets_for_cross_compile",
+          "rustup target add x86_64-apple-darwin aarch64-apple-darwin" in mac_cmds
+          and 'for spec in "x86_64 x86_64-apple-darwin" "arm64 aarch64-apple-darwin"; do' in mac_cmds,
+          mac_cmds[-2500:])
     check("macos_build_uses_package_script_with_version",
-          'scripts/package-internal.sh --arch "$ARCH" --version "$VERSION"' in mac_cmds)
+          'scripts/package-internal.sh --arch "$arch" --version "$VERSION"' in mac_cmds)
+    check("macos_calls_shared_verify_and_stage_helper",
+          'scripts/verify-macos-package.sh --arch "$arch" --version "$VERSION" '
+          '--out "release-out/macos-${arch}" --verification dist/VERIFICATION.txt' in mac_cmds,
+          mac_cmds[-1200:])
+    verify_macos = ROOT / "scripts/verify-macos-package.sh"
+    verify_text = verify_macos.read_text(encoding="utf-8") if verify_macos.is_file() else ""
+    check("verify_macos_helper_exists_and_executable",
+          verify_macos.is_file() and bool(verify_macos.stat().st_mode & 0o111))
     check("macos_verifies_build_info_plist_sidecar_and_desktop_version",
-          all(s in mac_cmds for s in [
-              "build-info.txt", "CFBundleShortVersionString", "egomcp $VERSION",
-              "EgoLiteMCP $VERSION", "ego-lite-mcp-${VERSION}-macos-${ARCH}.zip",
-              "ego-lite-mcp-${VERSION}-macos-${ARCH}.dmg"]), mac_cmds[-1200:])
-    check("macos_uploads_artifact",
-          any(isinstance(s, dict) and str(s.get("uses", "")).startswith("actions/upload-artifact@")
-              and s.get("with", {}).get("name") == "release-macos-${{ matrix.arch }}"
-              for s in mac_steps), repr(mac_steps[-1:]))
+          all(s in verify_text for s in [
+              "build-info.txt", "CFBundleShortVersionString",
+              "egomcp $VERSION", "EgoLiteMCP $VERSION",
+              "ego-lite-mcp-${VERSION}-macos-${ARCH}.zip",
+              "ego-lite-mcp-${VERSION}-macos-${ARCH}.dmg"]), verify_text[-1200:])
+    check("macos_verifies_foreign_arch_honestly",
+          all(s in verify_text for s in [
+              "/usr/bin/arch -x86_64 /usr/bin/true",
+              "verify_runtime=static",
+              "reason=rosetta_unavailable",
+              "binary_format",
+              "expected_arch_allows",
+              "verify_runtime=${runtime_mode}",
+              "VERIFICATION", "metadata version=",
+          ]), verify_text[-2500:])
+    artifact_uploads = {
+        str(s.get("with", {}).get("name")): str(s.get("with", {}).get("path", ""))
+        for s in mac_steps
+        if isinstance(s, dict) and str(s.get("uses", "")).startswith("actions/upload-artifact@")
+    }
+    check("macos_uploads_both_arch_artifacts",
+          artifact_uploads == {
+              "release-macos-x86_64": "release-out/macos-x86_64/*",
+              "release-macos-arm64": "release-out/macos-arm64/*",
+          }, repr(artifact_uploads))
 
     win = jobs.get("build-windows", {})
     win_cmds = commands_text(win.get("steps", []))
     check("windows_runner_is_x64", win.get("runs-on") == "windows-2025", repr(win.get("runs-on")))
+    win_go = setup_go_with(win)
+    check("windows_setup_go_disables_cache",
+          win_go.get("go-version-file") == "go.mod" and win_go.get("cache") is False,
+          repr(win_go))
+    win_cache = rust_cache_with(win)
+    check("windows_rust_cache_config",
+          any(str(s.get("uses", "")) == "Swatinem/rust-cache@v2.9.3" for s in step_dicts(win))
+          and win_cache.get("workspaces") == "desktop -> target"
+          and win_cache.get("key") == "windows-x86_64-pc-windows-msvc-release"
+          and win_cache.get("add-job-id-key") is False
+          and win_cache.get("save-if") is False,
+          repr(win_cache))
     check("windows_build_uses_script_with_version",
           "./scripts/build-windows.ps1 -Version $env:VERSION" in win_cmds)
     check("windows_verifies_versions_and_uploads",
@@ -300,6 +484,11 @@ def main():
     rel = jobs.get("release", {})
     rel_steps = rel.get("steps", [])
     rel_cmds = commands_text(rel_steps)
+    hashed_prefixes = ("CARGO", "CC", "CFLAGS", "CXX", "CMAKE", "RUST")
+    check("build_jobs_have_no_rust_cache_env_drift",
+          not any(k.startswith(hashed_prefixes)
+                  for k in list(mac.get("env") or {}) + list(win.get("env") or {})),
+          repr((mac.get("env"), win.get("env"))))
     check("release_has_contents_write_permission",
           rel.get("permissions", {}).get("contents") == "write", repr(rel.get("permissions")))
     check("release_downloads_artifacts_and_checksums",
@@ -346,12 +535,23 @@ def main():
     smoke_ps = (ROOT / "scripts/smoke-sidecar.ps1").read_text(encoding="utf-8")
     check("build_macos_injects_rust_version_env",
           'EGOMCP_VERSION="$VERSION" EGOMCP_COMMIT="$COMMIT" EGOMCP_BUILD_TIME="$BUILD_TIME"' in build_macos)
+    check("build_macos_builds_release_locked_for_target",
+          '--release --locked --manifest-path desktop/Cargo.toml --target "$triple"' in build_macos)
     check("build_macos_replaces_readme_version",
           'packaging/macos/README.txt > "$APP/Contents/Resources/README.txt"' in build_macos)
     check("build_windows_injects_rust_version_env",
           "$env:EGOMCP_VERSION = $Version" in build_win)
+    check("build_windows_builds_release_locked",
+          "--release --locked --manifest-path desktop/Cargo.toml" in build_win)
     check("build_windows_replaces_readme_version",
           "README.txt" in build_win and "0\\.1\\.0-internal\\.2" in build_win)
+    docs = (ROOT / "docs/release-automation.md").read_text(encoding="utf-8")
+    check("docs_describe_release_cache_and_cross_compile",
+          all(s in docs for s in [
+              "Swatinem/rust-cache@v2.9.3", "macos-15-intel",
+              "x86_64-apple-darwin", "aarch64-apple-darwin",
+              "rosetta", "verify_runtime=static", "save-if: false",
+          ]), "docs/release-automation.md")
     check("smoke_sh_checks_desktop_version", "desktop.version matches build-info" in smoke_sh)
     check("smoke_ps_checks_desktop_version", "desktop.version matches build-info" in smoke_ps)
 
