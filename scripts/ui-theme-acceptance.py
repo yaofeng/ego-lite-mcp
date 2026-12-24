@@ -3940,6 +3940,124 @@ class Runner:
         finally:
             d.quit()
 
+    def run_ppy61_frp_config_tab_order(self, fixture):
+        """PPY-61: Tab/Shift+Tab traverse the Tunnel config fields and every
+        external-address input in visual order; a Tab-reached address input
+        accepts direct keys and IME composition without clicking it first."""
+        fx = json.loads(Path(fixture).read_text(encoding="utf-8"))
+        addresses = [
+            {"id": "addr_1", "label": "入口一", "host": "a.example.com",
+             "port": 7000, "enabled": True},
+            {"id": "addr_2", "label": "入口二", "host": "b.example.com",
+             "port": 7001, "enabled": True},
+        ]
+        fx["frp"]["draft"]["external_addresses"] = json.loads(json.dumps(addresses))
+        fx["frp"]["applied"]["external_addresses"] = json.loads(json.dumps(addresses))
+        fx_path = self.work / "ppy61-frp-config-tab-order.json"
+        fx_path.write_text(json.dumps(fx, ensure_ascii=False), encoding="utf-8")
+
+        d, _ = self.start_fixture(fx_path, "overview", "ppy61-frp-tab-order")
+        try:
+            d.nav("tunnel")
+            d.cmd("frp-tab config")
+
+            def focus_key():
+                th = d.state().get("theme") or {}
+                if th.get("frp_focused"):
+                    return th["frp_focused"]
+                if th.get("focused_field"):
+                    return th["focused_field"]
+                return (th.get("text_input") or {}).get("field")
+
+            def text_input():
+                return ((d.state().get("theme") or {}).get("text_input") or {})
+
+            forward = [
+                "frp-listen-host", "frp-listen-port", "frp-proxy-bind-host",
+                "frp-allowed-ports", "frp-http-port", "frp-https-port",
+                "frp-address-label-0", "frp-address-host-0", "frp-address-port-0",
+                "frp-address-label-1", "frp-address-host-1", "frp-address-port-1",
+                "tab:config", "frp-listen-host",
+            ]
+            got = []
+            for _ in forward:
+                d.cmd("key tab")
+                got.append(focus_key())
+            self.check("ppy61.config_tab_order.forward",
+                       got == forward, {"got": got, "expected": forward})
+
+            d.cmd("frp-tab config")
+            backward = [
+                "frp-address-port-1", "frp-address-host-1", "frp-address-label-1",
+                "frp-address-port-0", "frp-address-host-0", "frp-address-label-0",
+                "frp-https-port", "frp-http-port", "frp-allowed-ports",
+                "frp-proxy-bind-host", "frp-listen-port", "frp-listen-host",
+                "tab:config",
+            ]
+            got_back = []
+            for _ in backward:
+                d.cmd("key shift-tab")
+                got_back.append(focus_key())
+            self.check("ppy61.config_tab_order.backward",
+                       got_back == backward, {"got": got_back, "expected": backward})
+
+            # Tab into row 0 host: direct keys and IME composition both edit it.
+            d.cmd("frp-tab config")
+            for _ in range(8):
+                d.cmd("key tab")
+            ti = text_input()
+            self.check("ppy61.address_input.tab_focus",
+                       ti.get("field") == "frp-address-host-0"
+                       and ti.get("value") == "a.example.com",
+                       ti)
+            d.cmd("key x")
+            d.cmd("key y")
+            ti = text_input()
+            self.check("ppy61.address_input.direct_keys_after_tab",
+                       ti.get("field") == "frp-address-host-0"
+                       and ti.get("value") == "a.example.comxy",
+                       ti)
+            d.cmd("key left")
+            d.cmd("key left")
+            d.cmd("ime mark dian")
+            ti = text_input()
+            self.check("ppy61.address_input.ime_mark_after_tab",
+                       ti.get("field") == "frp-address-host-0"
+                       and ti.get("value") == "a.example.comdianxy"
+                       and ti.get("marked_utf16") == [13, 17],
+                       ti)
+            d.cmd("ime commit 点")
+            ti = text_input()
+            self.check("ppy61.address_input.ime_commit_after_tab",
+                       ti.get("field") == "frp-address-host-0"
+                       and ti.get("value") == "a.example.com点xy"
+                       and ti.get("marked_range") is None,
+                       ti)
+
+            # Tab continues to the next address row; its inputs are editable too.
+            d.cmd("key tab")
+            ti = text_input()
+            self.check("ppy61.address_input.tab_next_widget",
+                       ti.get("field") == "frp-address-port-0"
+                       and ti.get("value") == "7000",
+                       ti)
+            d.type_text("9")
+            ti = text_input()
+            self.check("ppy61.address_input.text_input_after_tab",
+                       ti.get("field") == "frp-address-port-0"
+                       and ti.get("value") == "70009",
+                       ti)
+            d.cmd("key tab")
+            ti = text_input()
+            d.cmd("key q")
+            ti = text_input()
+            self.check("ppy61.address_input.second_row_editable",
+                       ti.get("field") == "frp-address-label-1"
+                       and ti.get("value") == "入口二q",
+                       ti)
+        finally:
+            d.quit()
+
     def run_runtime_phase(self):
         if not self.args.egomcp or not self.args.ego_browser:
             self.skip("runtime.real_sidecar_theme_switch", "pass --egomcp and --ego-browser to enable")
@@ -9596,6 +9714,7 @@ def main():
             runner.run_ppy51_double_click(fixture)
             runner.run_ppy51_segment_keys(fixture)
             runner.run_ppy51_custom_host(fixture)
+            runner.run_ppy61_frp_config_tab_order(fixture)
             if not args.skip_stress:
                 stress = Path(args.stress_fixture).resolve()
                 if stress.is_file():

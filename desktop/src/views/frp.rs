@@ -148,7 +148,7 @@ fn address_input(
     } else {
         rgb(theme.border_strong)
     };
-    let focus = view.frp_address_focus(field);
+    let focus = view.frp_address_focus(index, field, cx);
     let display_opacity = if focused { 0.0 } else { 1.0 };
     div()
         .id(ElementId::Name(SharedString::from(format!(
