@@ -350,7 +350,7 @@ pub(crate) struct AppView {
     pub(crate) focused_field: Option<TextFieldId>,
     pub(crate) frp_address_focused: Option<(usize, FrpAddressField)>,
     last_window_active: bool,
-    frp_address_focus_handles: HashMap<FrpAddressField, FocusHandle>,
+    frp_address_focus_handles: RefCell<HashMap<(usize, FrpAddressField), FocusHandle>>,
     frp_tab_focus_handles: HashMap<FrpTabs, FocusHandle>,
     frp_services_history_focus: FocusHandle,
     frp_clients_history_focus: FocusHandle,
@@ -468,10 +468,7 @@ impl AppView {
         for id in TEXT_FIELDS {
             field_focus.insert(id, cx.focus_handle().tab_stop(true));
         }
-        let mut frp_address_focus_handles = HashMap::new();
-        for field in FrpAddressField::ALL {
-            frp_address_focus_handles.insert(field, cx.focus_handle());
-        }
+        let frp_address_focus_handles = RefCell::new(HashMap::new());
         let mut frp_tab_focus_handles = HashMap::new();
         for tab in FrpTabs::ALL {
             let tab_stop = tab == FrpTabs::Services;
@@ -1121,7 +1118,12 @@ impl AppView {
     pub(crate) fn field_ref_focus(&self, field: FieldRef) -> FocusHandle {
         match field {
             FieldRef::Text(id) => self.field_focus(id),
-            FieldRef::FrpAddress { field, .. } => self.frp_address_focus(field),
+            FieldRef::FrpAddress { index, field } => self
+                .frp_address_focus_handles
+                .borrow()
+                .get(&(index, field))
+                .cloned()
+                .unwrap_or_else(|| self.root_focus.clone()),
         }
     }
 
@@ -2812,9 +2814,9 @@ impl AppView {
         self.frp_focus_for(&focused)
     }
 
-    /// Keep `focused_field` / `frp_focused` in sync after keyboard Tab moves
-    /// focus inside the Tunnel workspace.
-    fn sync_tunnel_focus_state(&mut self, window: &Window, cx: &mut Context<Self>) {
+    /// Keep `focused_field` / `frp_focused` / `frp_address_focused` in sync
+    /// after keyboard Tab moves focus inside the Tunnel workspace.
+    fn sync_tunnel_focus_state(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let focused = window.focused(cx);
         self.frp_focused = focused.as_ref().and_then(|h| self.frp_focus_for(h));
         if self.frp_focused.is_some() {
@@ -2834,10 +2836,51 @@ impl AppView {
             self.frp_address_focused = None;
             self.model.borrow_mut().on_field_focused(field);
             self.flush_model_requests(cx);
+            return;
+        }
+        let address = focused
+            .as_ref()
+            .and_then(|handle| self.frp_address_target_for(handle));
+        if let Some((index, field)) = address {
+            self.focus_frp_address_from_keyboard(index, field, window, cx);
         } else {
             self.focused_field = None;
             self.frp_address_focused = None;
         }
+    }
+
+    fn frp_address_target_for(&self, focused: &FocusHandle) -> Option<(usize, FrpAddressField)> {
+        self.frp_address_focus_handles
+            .borrow()
+            .iter()
+            .find_map(|(&(index, field), handle)| (handle == focused).then_some((index, field)))
+    }
+
+    /// Make an external-address input reached via Tab the active field so
+    /// direct typing and IME composition work without a preceding click.
+    fn focus_frp_address_from_keyboard(
+        &mut self,
+        index: usize,
+        field: FrpAddressField,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let field_ref = FieldRef::FrpAddress { index, field };
+        if self.frp_address_focused == Some((index, field)) {
+            self.sync_field_edit(field_ref);
+            return;
+        }
+        self.end_drag();
+        let previous = self.active_field_ref();
+        if let Some(prev) = previous {
+            self.cancel_field_composition(prev, Some(window));
+        }
+        self.focused_field = None;
+        self.frp_focused = None;
+        self.frp_address_focused = Some((index, field));
+        self.sync_field_edit(field_ref);
+        self.reset_caret_blink(window, cx);
+        self.notify_field_selection_changed(field_ref, window);
     }
 
     pub(crate) fn frp_tab_key(
@@ -2982,6 +3025,7 @@ pub(crate) fn frp_history_key(
 
     pub(crate) fn frp_remove_address(&mut self, cx: &mut Context<Self>, index: usize) {
         self.model.borrow_mut().frp.remove_address(index);
+        self.shift_frp_address_focus_handles_after_remove(index);
         if let Some((focused_index, field)) = self.frp_address_focused {
             if focused_index == index {
                 self.frp_address_focused = None;
@@ -2992,16 +3036,55 @@ pub(crate) fn frp_history_key(
         cx.notify();
     }
 
+    /// Keep per-row focus handles aligned with row indices after a removal so
+    /// a focused row that shifts up keeps its focus handle.
+    fn shift_frp_address_focus_handles_after_remove(&self, index: usize) {
+        let mut handles = self.frp_address_focus_handles.borrow_mut();
+        let mut shifted = HashMap::with_capacity(handles.len());
+        for ((row, field), handle) in handles.drain() {
+            if row == index {
+                continue;
+            }
+            let row = if row > index { row - 1 } else { row };
+            shifted.insert((row, field), handle);
+        }
+        *handles = shifted;
+    }
+
     pub(crate) fn frp_toggle_address_enabled(&mut self, cx: &mut Context<Self>, index: usize) {
         self.model.borrow_mut().frp.toggle_address_enabled(index);
         cx.notify();
     }
 
-    pub(crate) fn frp_address_focus(&self, field: FrpAddressField) -> FocusHandle {
-        self.frp_address_focus_handles
-            .get(&field)
+    pub(crate) fn frp_address_focus(
+        &self,
+        index: usize,
+        field: FrpAddressField,
+        cx: &mut Context<Self>,
+    ) -> FocusHandle {
+        self.ensure_frp_address_focus(index, field, cx)
+    }
+
+    fn ensure_frp_address_focus(
+        &self,
+        index: usize,
+        field: FrpAddressField,
+        cx: &mut Context<Self>,
+    ) -> FocusHandle {
+        if let Some(handle) = self
+            .frp_address_focus_handles
+            .borrow()
+            .get(&(index, field))
             .cloned()
-            .unwrap_or_else(|| self.root_focus.clone())
+        {
+            return handle;
+        }
+        let handle = cx.focus_handle().tab_stop(true);
+        self.frp_address_focus_handles
+            .borrow_mut()
+            .entry((index, field))
+            .or_insert(handle)
+            .clone()
     }
 
     #[cfg_attr(not(feature = "acceptance"), allow(dead_code))]
@@ -3043,6 +3126,7 @@ pub(crate) fn frp_history_key(
         cx: &mut Context<Self>,
     ) {
         let field_ref = FieldRef::FrpAddress { index, field };
+        let handle = self.ensure_frp_address_focus(index, field, cx);
         self.end_drag();
         let previous = self.active_field_ref();
         if let Some(prev) = previous {
@@ -3114,9 +3198,7 @@ pub(crate) fn frp_history_key(
         } else {
             self.field_edits.insert(field_ref, FieldEdit::new(&value));
         }
-        if let Some(handle) = self.frp_address_focus_handles.get(&field).cloned() {
-            window.focus(&handle, cx);
-        }
+        window.focus(&handle, cx);
         if let Some((mode, progress)) = drag_start {
             self.drag = Some(TextDragState {
                 field: field_ref,
