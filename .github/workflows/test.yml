@@ -5,6 +5,13 @@ name: Manual Tests
 #     validation, Go tests, version-injected Rust tests) for pre-release checks.
 #   - test-windows runs the Windows-only Go and desktop tests that release.yml
 #     never executes (it only builds and smokes the Windows package).
+#   - warm-macos / warm-windows (only when warm_release_cache is true) build
+#     the release profile with the exact rust-cache configuration used by
+#     release.yml so a run dispatched on main writes refs/heads/main caches
+#     that later tag runs can restore. They also run the real packaging
+#     scripts as a build rehearsal and upload the packages/verification
+#     evidence (warm-* artifacts). Caches stay scoped to the ref the workflow
+#     runs on (the branch selected in "Use workflow from").
 # Pick any branch, tag or commit via the `ref` input (default: main). On failure
 # each job uploads its full step log as `test-logs-ubuntu` / `test-logs-windows`.
 on:
@@ -15,6 +22,11 @@ on:
         required: false
         default: main
         type: string
+      warm_release_cache:
+        description: 'Also warm the release-profile Rust dependency cache (macOS x86_64/arm64, Windows x64)'
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -87,7 +99,7 @@ jobs:
           log="logs/ubuntu.log"
           {
             echo "=== validate release helper and shell scripts ==="
-            bash -n scripts/build-macos.sh scripts/package-internal.sh scripts/smoke-sidecar.sh scripts/release-version.sh scripts/test-package-scripts.sh
+            bash -n scripts/build-macos.sh scripts/package-internal.sh scripts/verify-macos-package.sh scripts/smoke-sidecar.sh scripts/release-version.sh scripts/test-package-scripts.sh
             test "$(scripts/release-version.sh v0.1.0)" = "0.1.0"
             test "$(scripts/release-version.sh v1.2.3)" = "1.2.3"
             for bad in v0.1 1.0.0 v1.0.0-rc1 v1.2.3.4 vfoo v; do
@@ -273,3 +285,220 @@ jobs:
           path: logs/
           if-no-files-found: ignore
           retention-days: 14
+
+  warm-macos:
+    name: Warm release cache (macOS x86_64 + arm64)
+    if: inputs.warm_release_cache == true
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Add Rust targets for dual-arch build
+        shell: bash
+        run: rustup target add x86_64-apple-darwin aarch64-apple-darwin
+      - name: Resolve package version
+        shell: bash
+        env:
+          REF: ${{ inputs.ref || github.ref }}
+        run: |
+          set -euo pipefail
+          ref_name="${REF#refs/tags/}"
+          if version="$(scripts/release-version.sh "$ref_name" 2>/dev/null)"; then
+            echo "release tag $ref_name -> version=$version"
+          else
+            version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' desktop/Cargo.toml | head -n 1)"
+            echo "not a release tag -> package version=$version"
+          fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+      # Same workspaces/key/add-job-id-key as release.yml build-macos so the
+      # cache saved on main is restored by tag runs. Do not add RUST_*,
+      # CARGO_*, CC/CXX/CFLAGS/CMAKE job-level env here: rust-cache hashes
+      # those env vars into the key and release.yml does not set them.
+      - uses: Swatinem/rust-cache@v2.9.3
+        id: rust_cache
+        with:
+          workspaces: "desktop -> target"
+          key: macos-x86_64-apple-darwin-aarch64-apple-darwin-release
+          add-job-id-key: false
+      - name: Build release desktop binaries (cache warm-up)
+        shell: bash
+        env:
+          RUST_CACHE_HIT: ${{ steps.rust_cache.outputs.cache-hit }}
+        run: |
+          set -euo pipefail
+          echo "rust_cache_hit=${RUST_CACHE_HIT:-false} targets=x86_64-apple-darwin,aarch64-apple-darwin"
+          # Match build-macos.sh's deployment target and EGOMCP_* env so the
+          # cached release dependency artifacts have identical fingerprints.
+          export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-13.0}"
+          export EGOMCP_VERSION="$VERSION"
+          export EGOMCP_COMMIT="$(git rev-parse --short=12 HEAD)"
+          export EGOMCP_BUILD_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          for target in x86_64-apple-darwin aarch64-apple-darwin; do
+            start=$(date +%s)
+            cargo build --release --locked --manifest-path desktop/Cargo.toml --target "$target"
+            echo "cargo_build_seconds=$(( $(date +%s) - start )) target=$target"
+            ls -l "desktop/target/$target/release/ego-lite-mcp-desktop"
+          done
+      - name: Build, verify and stage macOS packages (release rehearsal)
+        shell: bash
+        run: |
+          set -euo pipefail
+          . scripts/lib/arch.sh
+          for arch in x86_64 arm64; do
+            echo "== rehearsal macOS arch=$arch version=$VERSION =="
+            package_start=$(date +%s)
+            scripts/package-internal.sh --arch "$arch" --version "$VERSION"
+            echo "package_seconds=$(( $(date +%s) - package_start )) arch=$arch"
+            out="release-out/warm-macos-${arch}"
+            scripts/verify-macos-package.sh --arch "$arch" --version "$VERSION" --out "$out" --verification dist/VERIFICATION.txt
+
+            # Inspect the zip artifact itself: package filenames, Mach-O
+            # architectures via lipo, and Info.plist/build-info metadata.
+            work="build/warm-zip-${arch}"
+            rm -rf "$work"
+            mkdir -p "$work"
+            unzip -q "dist/ego-lite-mcp-${VERSION}-macos-${arch}.zip" -d "$work"
+            zip_app="$work/EgoLiteMCP.app"
+            test -d "$zip_app"
+            test -s "dist/ego-lite-mcp-${VERSION}-macos-${arch}.dmg"
+            for f in "$zip_app/Contents/MacOS/EgoLiteMCP" "$zip_app/Contents/Resources/egomcp" "$zip_app/Contents/Resources/egosmoke"; do
+              archs="$(lipo -archs "$f")"
+              echo "artifact_lipo_archs arch=$arch file=$f archs=$archs"
+              if ! expected_arch_allows "$arch" "$(binary_archs "$f")"; then
+                echo "artifact arch mismatch: $f archs=$archs expected=$arch" >&2
+                exit 1
+              fi
+            done
+            zip_plist="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$zip_app/Contents/Info.plist")"
+            if [ "$zip_plist" != "$VERSION" ]; then
+              echo "zip Info.plist version mismatch: $zip_plist expected=$VERSION" >&2
+              exit 1
+            fi
+            grep -qx "version=${VERSION}" "$zip_app/Contents/Resources/build-info.txt"
+            echo "artifact_metadata zip=ego-lite-mcp-${VERSION}-macos-${arch}.zip dmg=ego-lite-mcp-${VERSION}-macos-${arch}.dmg version=$VERSION arch=$arch ok"
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: warm-macos-x86_64
+          path: release-out/warm-macos-x86_64/*
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: warm-macos-arm64
+          path: release-out/warm-macos-arm64/*
+          if-no-files-found: error
+
+  warm-windows:
+    name: Warm release cache (Windows x64)
+    if: inputs.warm_release_cache == true
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Resolve package version
+        shell: bash
+        env:
+          REF: ${{ inputs.ref || github.ref }}
+        run: |
+          set -euo pipefail
+          ref_name="${REF#refs/tags/}"
+          if version="$(scripts/release-version.sh "$ref_name" 2>/dev/null)"; then
+            echo "release tag $ref_name -> version=$version"
+          else
+            version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' desktop/Cargo.toml | head -n 1)"
+            echo "not a release tag -> package version=$version"
+          fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+      # Same workspaces/key/add-job-id-key as release.yml build-windows.
+      - uses: Swatinem/rust-cache@v2.9.3
+        id: rust_cache
+        with:
+          workspaces: "desktop -> target"
+          key: windows-x86_64-pc-windows-msvc-release
+          add-job-id-key: false
+      - name: Build release desktop binary (cache warm-up)
+        shell: pwsh
+        env:
+          RUST_CACHE_HIT: ${{ steps.rust_cache.outputs.cache-hit }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          Write-Host "rust_cache_hit=$($env:RUST_CACHE_HIT) target=x86_64-pc-windows-msvc"
+          $env:EGOMCP_VERSION = $env:VERSION
+          $env:EGOMCP_COMMIT = (& git rev-parse --short=12 HEAD).Trim()
+          $env:EGOMCP_BUILD_TIME = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+          $sw = [Diagnostics.Stopwatch]::StartNew()
+          & cargo build --release --locked --manifest-path desktop/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { throw "cargo build failed ($LASTEXITCODE)" }
+          $sw.Stop()
+          Write-Host ("cargo_build_seconds={0:N1}" -f $sw.Elapsed.TotalSeconds)
+          Get-Item "desktop/target/release/ego-lite-mcp-desktop.exe"
+      - name: Build and verify Windows package (release rehearsal)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $v = $env:VERSION
+          $sw = [Diagnostics.Stopwatch]::StartNew()
+          ./scripts/build-windows.ps1 -Version $v
+          if ($LASTEXITCODE -ne 0) { throw "build-windows.ps1 failed ($LASTEXITCODE)" }
+          $sw.Stop()
+          Write-Host ("package_seconds={0:N1}" -f $sw.Elapsed.TotalSeconds)
+          $pkg = "build/windows/EgoLiteMCP"
+          $bi = Get-Content "$pkg/build-info.txt"
+          if (-not ($bi -contains "version=$v")) { throw "build-info.txt missing version=$v" }
+          $side = & "$pkg/egomcp.exe" --version
+          if ($LASTEXITCODE -ne 0) { throw "egomcp.exe --version failed ($LASTEXITCODE)" }
+          $sideText = ("$side" -join "`n").Trim()
+          Write-Host $sideText
+          if (-not $sideText.StartsWith("egomcp $v ")) { throw "sidecar version mismatch: $sideText" }
+          $desk = & "$pkg/EgoLiteMCP.exe" --version
+          if ($LASTEXITCODE -ne 0) { throw "EgoLiteMCP.exe --version failed ($LASTEXITCODE)" }
+          $deskText = ("$desk" -join "`n").Trim()
+          Write-Host $deskText
+          if (-not $deskText.StartsWith("EgoLiteMCP $v ")) { throw "desktop version mismatch: $deskText" }
+          function Get-PeMachine([string]$Path) {
+            $fs = [System.IO.File]::OpenRead($Path)
+            try {
+              $br = New-Object System.IO.BinaryReader($fs)
+              $fs.Seek(0x3C, [System.IO.SeekOrigin]::Begin) | Out-Null
+              $peOffset = $br.ReadInt32()
+              $fs.Seek($peOffset, [System.IO.SeekOrigin]::Begin) | Out-Null
+              $sig = $br.ReadUInt32()
+              if ($sig -ne 0x00004550) { throw "not a PE file: $Path" }
+              return $br.ReadUInt16()
+            } finally { $fs.Dispose() }
+          }
+          $peLines = @()
+          foreach ($exe in @("EgoLiteMCP.exe", "egomcp.exe", "egosmoke.exe")) {
+            $machine = Get-PeMachine (Join-Path $pkg $exe)
+            $hex = "0x{0:X4}" -f $machine
+            Write-Host "artifact_pe_machine file=$exe pe_machine=$hex"
+            if ($machine -ne 0x8664) { throw "$exe PE machine $hex is not x86_64 (0x8664)" }
+            $peLines += "$exe pe_machine=$hex"
+          }
+          $out = "release-out/warm-windows-amd64"
+          New-Item -ItemType Directory -Path $out -Force | Out-Null
+          Copy-Item "dist/ego-lite-mcp-$v-windows-amd64.zip" $out/
+          if (Test-Path "dist/VERIFICATION-windows.txt") { Copy-Item "dist/VERIFICATION-windows.txt" "$out/VERIFICATION-windows-amd64.txt" }
+          if (Test-Path "dist/SHA256SUMS-windows.txt") { Copy-Item "dist/SHA256SUMS-windows.txt" "$out/SHA256SUMS-windows-amd64.txt" }
+          Copy-Item "$pkg/build-info.txt" "$out/build-info-windows-amd64.txt"
+          Set-Content -Path "$out/desktop-version-windows-amd64.txt" -Value $deskText -Encoding ASCII
+          Set-Content -Path "$out/sidecar-version-windows-amd64.txt" -Value $sideText -Encoding ASCII
+          Set-Content -Path "$out/pe-machine-windows-amd64.txt" -Value $peLines -Encoding ASCII
+          Get-ChildItem $out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: warm-windows-amd64
+          path: release-out/warm-windows-amd64/*
+          if-no-files-found: error

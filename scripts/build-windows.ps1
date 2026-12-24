@@ -41,11 +41,11 @@ $oldVersionEnv = $env:EGOMCP_VERSION; $oldCommitEnv = $env:EGOMCP_COMMIT; $oldBu
 $env:EGOMCP_VERSION = $Version; $env:EGOMCP_COMMIT = $commit; $env:EGOMCP_BUILD_TIME = $buildTime
 try {
     if ($target) {
-        & $cargo build --release --manifest-path desktop/Cargo.toml --target $target
+        & $cargo build --release --locked --manifest-path desktop/Cargo.toml --target $target
         if ($LASTEXITCODE -ne 0) { throw "cargo build desktop failed" }
         $desktopBin = Join-Path $root "desktop\target\$target\release\ego-lite-mcp-desktop.exe"
     } else {
-        & $cargo build --release --manifest-path desktop/Cargo.toml
+        & $cargo build --release --locked --manifest-path desktop/Cargo.toml
         if ($LASTEXITCODE -ne 0) { throw "cargo build desktop failed" }
         $desktopBin = Join-Path $root "desktop\target\release\ego-lite-mcp-desktop.exe"
     }
