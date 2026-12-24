@@ -105,6 +105,9 @@ def is_overview_scroll_child(k):
         "overview-session-row-",
         "overview-recent-row-",
         "overview-recent-title-",
+        "overview-recent-time-",
+        "overview-recent-status-",
+        "overview-recent-duration-",
         "overview-approval-card-",
         "overview-client-row-",
     ))
@@ -6470,6 +6473,113 @@ class Runner:
                             prefix, "approvals", "top",
                             scb["overview-approvals-fade-top"], ap,
                             cb.get("overview-approval-card-0"))
+            finally:
+                d.quit()
+
+        # ---- Recent activity breakpoint widths (PPY-63) ----
+        # From 1160px up the single-line row must never wrap: duration stays
+        # on the time/status line, normal row height stays ~27.5px, titles
+        # keep >=140px, and nothing overflows horizontally or scrolls the page.
+        recent_ids = [r["id"] for r in base["recent"]["items"]]
+        recent_error_ids = {
+            r["id"] for r in base["recent"]["items"]
+            if r.get("decision") == "deny"
+            or r.get("result_status") in ("error", "denied", "timeout",
+                                          "interrupted_unknown")
+        }
+        for W in (1160, 1200, 1259, 1260, 1280):
+            H = 800
+            prefix = "overview.panels.recent-breakpoint.%dx%d" % (W, H)
+            d, _ = self.start_fixture(
+                fixture, "overview", "overview-panels-recent-%dx%d" % (W, H),
+                width=W, height=H)
+            try:
+                d.theme("light")
+                layout = d.layout()
+                cb = layout.get("control_bounds") or {}
+                scroll = layout.get("scroll") or {}
+                rp = cb.get("overview-panel-recent")
+                self.check(prefix + ".no_page_scroll",
+                           bool(scroll) and abs(scroll.get("max_y", 0)) < 0.5
+                           and abs(scroll.get("height", 0) - (H - 66.0)) <= 0.5,
+                           {"scroll": scroll})
+                rows = {rid: cb.get("overview-recent-row-" + rid)
+                        for rid in recent_ids}
+                titles = {rid: cb.get("overview-recent-title-" + rid)
+                          for rid in recent_ids}
+                times = {rid: cb.get("overview-recent-time-" + rid)
+                         for rid in recent_ids}
+                statuses = {rid: cb.get("overview-recent-status-" + rid)
+                            for rid in recent_ids}
+                durations = {rid: cb.get("overview-recent-duration-" + rid)
+                             for rid in recent_ids}
+                self.check(
+                    prefix + ".controls_recorded",
+                    bool(rp) and all(rows.values())
+                    and all(titles.values()) and all(times.values())
+                    and all(statuses.values()) and all(durations.values()),
+                    {"panel": rp, "rows": rows})
+                if not (rp and all(rows.values()) and all(titles.values())
+                        and all(times.values()) and all(statuses.values())
+                        and all(durations.values())):
+                    continue
+                normal_heights = [rows[rid]["h"] for rid in recent_ids
+                                  if rid not in recent_error_ids]
+                error_heights = [rows[rid]["h"] for rid in recent_ids
+                                 if rid in recent_error_ids]
+                self.check(
+                    prefix + ".rows_single_line_stable_height",
+                    bool(normal_heights)
+                    and all(25.5 <= h <= 29.0 for h in normal_heights)
+                    and max(normal_heights) - min(normal_heights) <= 1.5
+                    and all(44.0 <= h <= 49.0 for h in error_heights),
+                    {"normal_heights": normal_heights,
+                     "error_heights": error_heights})
+
+                def center_y(box):
+                    return (box["y0"] + box["y1"]) / 2.0
+
+                same_line = all(
+                    abs(center_y(durations[rid]) - center_y(times[rid])) <= 1.5
+                    and abs(center_y(durations[rid]) - center_y(statuses[rid])) <= 1.5
+                    and durations[rid]["x0"] >= statuses[rid]["x1"] - 0.5
+                    and statuses[rid]["x0"] >= titles[rid]["x1"] - 0.5
+                    for rid in recent_ids
+                )
+                self.check(
+                    prefix + ".time_status_duration_same_line",
+                    same_line,
+                    {rid: {"time": times[rid], "status": statuses[rid],
+                           "duration": durations[rid],
+                           "title": titles[rid]}
+                     for rid in recent_ids})
+                self.check(
+                    prefix + ".titles_keep_min_width",
+                    all(titles[rid]["w"] >= 140.0 for rid in recent_ids),
+                    {rid: round(titles[rid]["w"], 1) for rid in recent_ids})
+                recent_boxes = [rows[rid] for rid in recent_ids] + [
+                    titles[rid] for rid in recent_ids] + [
+                    times[rid] for rid in recent_ids] + [
+                    statuses[rid] for rid in recent_ids] + [
+                    durations[rid] for rid in recent_ids]
+                self.check(
+                    prefix + ".no_horizontal_overflow",
+                    all(box["x0"] >= rp["x0"] + 15.5
+                        and box["x1"] <= rp["x1"] - 15.5
+                        for box in recent_boxes),
+                    {"panel": rp,
+                     "min_x0": min(box["x0"] for box in recent_boxes),
+                     "max_x1": max(box["x1"] for box in recent_boxes)})
+                self.check(
+                    prefix + ".all_rows_fit_without_fade",
+                    len(rows) == 5
+                    and all(rows[rid]["y0"] >= rp["y0"] + 15.5
+                            and rows[rid]["y1"] <= rp["y1"] - 15.5
+                            for rid in recent_ids)
+                    and "overview-recent-fade-top" not in cb
+                    and "overview-recent-fade-bottom" not in cb,
+                    {"panel": rp, "rows": rows,
+                     "fades": sorted(k for k in cb if "recent-fade" in k)})
             finally:
                 d.quit()
 

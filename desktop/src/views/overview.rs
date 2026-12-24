@@ -25,6 +25,8 @@ const SERVICE_STACK_MIN_WIDTH: f32 = 925.0;
 const SERVICE_STACK_MIN_HEIGHT: f32 = 800.0;
 /// Below this window width the four-column recent activity row no longer has
 /// room for a readable title, so it falls back to a two-line compact layout.
+/// From this width up the tightened fixed columns + 140px title minimum must
+/// always fit on a single line (no flex-wrap).
 const RECENT_COMPACT_BREAKPOINT: f32 = 1160.0;
 /// Height of the soft scroll-edge fade inside a clipped panel body.
 const SCROLL_FADE_HEIGHT: f32 = 24.0;
@@ -1036,29 +1038,41 @@ pub(crate) fn render(
                 StatusTone::Danger => theme.danger,
                 StatusTone::Neutral => theme.text_muted,
             };
-            let time_el = div()
-                .w(px(54.0))
-                .flex_none()
-                .text_size(px(10.5))
-                .font_family(crate::theme::mono_font_family())
-                .text_color(rgb(theme.text_muted))
-                .child(ov::format_local_hms(&format_ts_rfc3339(row.ts), offset));
-            let status_el = div()
-                .w(px(48.0))
-                .flex_none()
-                .text_size(px(10.5))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(status_color))
-                .child(label);
-            let duration_el = div()
-                .w(px(58.0))
-                .flex_none()
-                .text_size(px(10.5))
-                .font_family(crate::theme::mono_font_family())
-                .text_color(rgb(theme.text_muted))
-                .child(format!("{} ms", row.duration_ms));
+            let time_el = view.record_control_in_wrapper(
+                format!("overview-recent-time-{}", row.id),
+                div().flex_none(),
+                div()
+                    .w(px(54.0))
+                    .flex_none()
+                    .text_size(px(10.5))
+                    .font_family(crate::theme::mono_font_family())
+                    .text_color(rgb(theme.text_muted))
+                    .child(ov::format_local_hms(&format_ts_rfc3339(row.ts), offset)),
+            );
+            let status_el = view.record_control_in_wrapper(
+                format!("overview-recent-status-{}", row.id),
+                div().flex_none(),
+                div()
+                    .w(px(42.0))
+                    .flex_none()
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(status_color))
+                    .child(label),
+            );
+            let duration_el = view.record_control_in_wrapper(
+                format!("overview-recent-duration-{}", row.id),
+                div().flex_none(),
+                div()
+                    .w(px(52.0))
+                    .flex_none()
+                    .text_size(px(10.5))
+                    .font_family(crate::theme::mono_font_family())
+                    .text_color(rgb(theme.text_muted))
+                    .child(format!("{} ms", row.duration_ms)),
+            );
             let key_el = div()
-                .w(px(88.0))
+                .w(px(72.0))
                 .flex_none()
                 .text_size(px(10.5))
                 .text_color(rgb(theme.text_muted))
@@ -1132,13 +1146,12 @@ pub(crate) fn render(
                         .min_w(px(0.0))
                         .flex()
                         .flex_row()
-                        .flex_wrap()
                         .items_center()
-                        .gap(px(10.0))
+                        .gap(px(7.0))
                         .child(time_el)
                         .child(
                             div()
-                                .w(px(112.0))
+                                .w(px(100.0))
                                 .flex_none()
                                 .text_size(px(11.0))
                                 .font_weight(FontWeight::SEMIBOLD)
@@ -1156,7 +1169,7 @@ pub(crate) fn render(
             if !error_summary.is_empty() {
                 item = item.child(
                     div()
-                        .pl(if compact_recent { px(0.0) } else { px(64.0) })
+                        .pl(if compact_recent { px(0.0) } else { px(61.0) })
                         .w_full()
                         .min_w(px(0.0))
                         .text_size(px(10.5))
