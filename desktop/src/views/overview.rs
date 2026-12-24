@@ -2,7 +2,9 @@
 //! 内网穿透/frps) with aligned metric footers, followed by active sessions +
 //! recent activity, pending approvals + client counts.
 
-use gpui::{Context, FontWeight, IntoElement, div, prelude::*, px, rgb};
+use gpui::{
+    Context, FontWeight, IntoElement, div, prelude::*, px, relative, rgb,
+};
 
 use super::{
     approval_primary_button, avatar, card_bg, error_box, faint, format_remaining, muted,
@@ -140,10 +142,21 @@ pub(crate) fn render(
         .flex()
         .flex_col()
         .gap(px(15.0))
-        .w_full();
+        .w_full()
+        .min_w(px(0.0))
+        .flex_1()
+        .min_h(px(0.0))
+        .overflow_hidden();
 
     if let Some(err) = &model.overview.error {
-        content = content.child(error_box(err, theme));
+        content = content.child(
+            error_box(err, theme)
+                .id("overview-error-banner")
+                .flex_none()
+                .max_h(px(72.0))
+                .min_h(px(0.0))
+                .overflow_y_scroll(),
+        );
     }
 
     // ---- Ego-Lite MCP service card ----
@@ -624,7 +637,7 @@ pub(crate) fn render(
         frp_card_inner,
     );
 
-    let service_cards = if stacked {
+    let mut service_cards = if stacked {
         div()
             .w_full()
             .flex()
@@ -642,56 +655,34 @@ pub(crate) fn render(
             .child(mcp_card)
             .child(frp_card)
     };
+    service_cards = service_cards.flex_none();
     content = content.child(service_cards);
 
     // ---- Main two-column area ----
-    let mut left = div().flex_grow(1.9).min_w(px(0.0)).flex().flex_col().gap(px(15.0));
-    // Active sessions card.
-    let mut sessions_card = card_bg(theme)
-        .flex_1()
-        .p(px(16.0))
+    // PPY-63: the panel area fills the remaining viewport height. Panels (1)
+    // 活动会话 and (2) 待审批操作 size to their content up to half of this
+    // area; panels (3) 最近活动 and (4) 接入端 fill the leftover height.
+    // Every panel scrolls inside its own body so the page never grows.
+    let mut left = div()
+        .flex_grow(1.9)
+        .min_w(px(0.0))
         .flex()
         .flex_col()
-        .gap(px(4.0))
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(8.0))
-                        .child(subheading("活动会话", theme))
-                        .child(
-                            div()
-                                .px(px(7.0))
-                                .py(px(1.0))
-                                .rounded(px(999.0))
-                                .bg(rgb(theme.surface_alt))
-                                .text_size(px(10.0))
-                                .text_color(rgb(theme.text_muted))
-                                .child(format!("{}", metrics.active_sessions)),
-                        ),
-                )
-                .child(
-                    div()
-                        .id("overview-view-history")
-                        .cursor_pointer()
-                        .text_size(px(11.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(theme.accent))
-                        .on_click(cx.listener(|view, _, _, cx| {
-                            view.select_workspace(cx, Workspace::History)
-                        }))
-                        .child("查看全部 →"),
-                ),
-        );
+        .gap(px(15.0));
+    if !narrow {
+        left = left.h_full().min_h(px(0.0));
+    }
+
+    // Active sessions card (1).
+    let mut sessions_body = div()
+        .w_full()
+        .min_w(px(0.0))
+        .min_h(px(0.0))
+        .flex()
+        .flex_col()
+        .gap(px(4.0));
     if rows.is_empty() {
-        sessions_card = sessions_card.child(
+        sessions_body = sessions_body.child(
             div()
                 .py(px(18.0))
                 .flex()
@@ -755,38 +746,96 @@ pub(crate) fn render(
             if idx + 1 < rows.len() {
                 r = r.border_b_1().border_color(rgb(theme.border));
             }
-            sessions_card = sessions_card.child(r);
+            sessions_body = sessions_body.child(r);
         }
     }
-    left = left.child(sessions_card);
-
-    // Recent activity card.
-    let mut recent_card = card_bg(theme)
-        .p(px(16.0))
+    let sessions_body = if !narrow {
+        sessions_body
+            .id("overview-sessions-scroll")
+            .flex_shrink(1.0)
+            .overflow_y_scroll()
+            .into_any_element()
+    } else {
+        sessions_body.into_any_element()
+    };
+    let sessions_card = card_bg(theme)
+        .w_full()
+        .min_w(px(0.0))
+        .min_h(px(0.0))
         .flex()
         .flex_col()
-        .gap(px(6.0))
+        .gap(px(4.0))
+        .overflow_hidden()
         .child(
             div()
+                .flex_none()
                 .flex()
                 .flex_row()
                 .items_center()
                 .justify_between()
-                .child(subheading("最近活动", theme))
                 .child(
                     div()
-                        .id("overview-recent-all")
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(subheading("活动会话", theme))
+                        .child(
+                            div()
+                                .px(px(7.0))
+                                .py(px(1.0))
+                                .rounded(px(999.0))
+                                .bg(rgb(theme.surface_alt))
+                                .text_size(px(10.0))
+                                .text_color(rgb(theme.text_muted))
+                                .child(format!("{}", metrics.active_sessions)),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("overview-view-history")
                         .cursor_pointer()
                         .text_size(px(11.0))
+                        .font_weight(FontWeight::MEDIUM)
                         .text_color(rgb(theme.accent))
                         .on_click(cx.listener(|view, _, _, cx| {
                             view.select_workspace(cx, Workspace::History)
                         }))
-                        .child("活动历史 →"),
+                        .child("查看全部 →"),
                 ),
-        );
+        )
+        .child(sessions_body);
+    let mut sessions_wrap = div()
+        .w_full()
+        .min_w(px(0.0))
+        .flex()
+        .flex_col()
+        .flex_none();
+    if !narrow {
+        sessions_wrap = sessions_wrap.max_h(relative(0.5)).min_h(px(0.0));
+    }
+    let sessions_panel: gpui::AnyElement = if narrow {
+        sessions_wrap.child(sessions_card).into_any_element()
+    } else {
+        view.record_control_in_wrapper(
+            "overview-panel-sessions",
+            sessions_wrap,
+            sessions_card,
+        )
+        .into_any_element()
+    };
+    left = left.child(sessions_panel);
+
+    // Recent activity card (3).
+    let mut recent_body = div()
+        .w_full()
+        .min_w(px(0.0))
+        .min_h(px(0.0))
+        .flex()
+        .flex_col()
+        .gap(px(6.0));
     if recent.is_empty() {
-        recent_card = recent_card.child(muted("暂无活动记录。", theme));
+        recent_body = recent_body.child(muted("暂无活动记录。", theme));
     } else {
         for (idx, row) in recent.iter().enumerate() {
             let title = model
@@ -939,57 +988,89 @@ pub(crate) fn render(
             if idx + 1 < recent.len() {
                 item = item.border_b_1().border_color(rgb(theme.border));
             }
-            recent_card = recent_card.child(item);
+            recent_body = recent_body.child(item);
         }
     }
-    left = left.child(recent_card);
-
-    // Right column: pending approvals + clients.
-    let mut right = div().flex_grow(1.0).min_w(px(0.0)).flex().flex_col().gap(px(15.0));
-    let mut approvals_card = card_bg(theme)
+    let recent_body = if !narrow {
+        recent_body
+            .id("overview-recent-scroll")
+            .flex_1()
+            .min_h(px(0.0))
+            .overflow_y_scroll()
+            .into_any_element()
+    } else {
+        recent_body.into_any_element()
+    };
+    let mut recent_card = card_bg(theme)
+        .w_full()
+        .min_w(px(0.0))
+        .min_h(px(0.0))
         .p(px(16.0))
         .flex()
         .flex_col()
-        .gap(px(10.0))
+        .gap(px(6.0))
+        .overflow_hidden()
         .child(
             div()
+                .flex_none()
                 .flex()
                 .flex_row()
                 .items_center()
                 .justify_between()
+                .child(subheading("最近活动", theme))
                 .child(
                     div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(8.0))
-                        .child(subheading("待审批操作", theme))
-                        .child(
-                            div()
-                                .px(px(7.0))
-                                .py(px(1.0))
-                                .rounded(px(999.0))
-                                .bg(rgb(theme.warning_soft))
-                                .text_color(rgb(theme.warning))
-                                .text_size(px(10.0))
-                                .font_weight(FontWeight::BOLD)
-                                .child(format!("{}", cards.len())),
-                        ),
-                )
-                .child(
-                    div()
-                        .id("overview-view-approvals")
+                        .id("overview-recent-all")
                         .cursor_pointer()
                         .text_size(px(11.0))
                         .text_color(rgb(theme.accent))
                         .on_click(cx.listener(|view, _, _, cx| {
                             view.select_workspace(cx, Workspace::History)
                         }))
-                        .child("全部记录 →"),
+                        .child("活动历史 →"),
                 ),
-        );
+        )
+        .child(recent_body);
+    let mut recent_wrap = div().w_full().min_w(px(0.0)).flex().flex_col();
+    if !narrow {
+        recent_wrap = recent_wrap.flex_1().min_h(px(0.0));
+        recent_card = recent_card.flex_1();
+    } else {
+        recent_wrap = recent_wrap.flex_none();
+    }
+    let recent_panel: gpui::AnyElement = if narrow {
+        recent_wrap.child(recent_card).into_any_element()
+    } else {
+        view.record_control_in_wrapper(
+            "overview-panel-recent",
+            recent_wrap,
+            recent_card,
+        )
+        .into_any_element()
+    };
+    left = left.child(recent_panel);
+
+    // Right column: pending approvals + clients.
+    let mut right = div()
+        .flex_grow(1.0)
+        .min_w(px(0.0))
+        .flex()
+        .flex_col()
+        .gap(px(15.0));
+    if !narrow {
+        right = right.h_full().min_h(px(0.0));
+    }
+
+    // Pending approvals card (2).
+    let mut approvals_body = div()
+        .w_full()
+        .min_w(px(0.0))
+        .min_h(px(0.0))
+        .flex()
+        .flex_col()
+        .gap(px(10.0));
     if cards.is_empty() {
-        approvals_card = approvals_card.child(
+        approvals_body = approvals_body.child(
             div()
                 .py(px(14.0))
                 .flex()
@@ -1129,22 +1210,101 @@ pub(crate) fn render(
                         ),
                 );
             }
-            approvals_card = approvals_card.child(card);
+            approvals_body = approvals_body.child(card);
         }
     }
-    right = right.child(approvals_card);
-
-    let mut clients_card = card_bg(theme)
+    let approvals_body = if !narrow {
+        approvals_body
+            .id("overview-approvals-scroll")
+            .flex_shrink(1.0)
+            .min_h(px(0.0))
+            .overflow_y_scroll()
+            .into_any_element()
+    } else {
+        approvals_body.into_any_element()
+    };
+    let approvals_card = card_bg(theme)
+        .w_full()
+        .min_w(px(0.0))
+        .min_h(px(0.0))
         .p(px(16.0))
         .flex()
         .flex_col()
-        .gap(px(8.0))
-        .child(subheading("接入端", theme));
+        .gap(px(10.0))
+        .overflow_hidden()
+        .child(
+            div()
+                .flex_none()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(subheading("待审批操作", theme))
+                        .child(
+                            div()
+                                .px(px(7.0))
+                                .py(px(1.0))
+                                .rounded(px(999.0))
+                                .bg(rgb(theme.warning_soft))
+                                .text_color(rgb(theme.warning))
+                                .text_size(px(10.0))
+                                .font_weight(FontWeight::BOLD)
+                                .child(format!("{}", cards.len())),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("overview-view-approvals")
+                        .cursor_pointer()
+                        .text_size(px(11.0))
+                        .text_color(rgb(theme.accent))
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            view.select_workspace(cx, Workspace::History)
+                        }))
+                        .child("全部记录 →"),
+                ),
+        )
+        .child(approvals_body);
+    let mut approvals_wrap = div()
+        .w_full()
+        .min_w(px(0.0))
+        .flex()
+        .flex_col()
+        .flex_none();
+    if !narrow {
+        approvals_wrap = approvals_wrap.max_h(relative(0.5)).min_h(px(0.0));
+    }
+    let approvals_panel: gpui::AnyElement = if narrow {
+        approvals_wrap.child(approvals_card).into_any_element()
+    } else {
+        view.record_control_in_wrapper(
+            "overview-panel-approvals",
+            approvals_wrap,
+            approvals_card,
+        )
+        .into_any_element()
+    };
+    right = right.child(approvals_panel);
+
+    // Connected clients card (4).
+    let mut clients_body = div()
+        .w_full()
+        .min_w(px(0.0))
+        .min_h(px(0.0))
+        .flex()
+        .flex_col()
+        .gap(px(8.0));
     if clients.is_empty() {
-        clients_card = clients_card.child(muted("暂无接入端会话。", theme));
+        clients_body = clients_body.child(muted("暂无接入端会话。", theme));
     } else {
         for c in &clients {
-            clients_card = clients_card.child(
+            clients_body = clients_body.child(
                 div()
                     .flex()
                     .flex_row()
@@ -1170,25 +1330,73 @@ pub(crate) fn render(
             );
         }
     }
-    right = right.child(clients_card);
+    let clients_body = if !narrow {
+        clients_body
+            .id("overview-clients-scroll")
+            .flex_1()
+            .min_h(px(0.0))
+            .overflow_y_scroll()
+            .into_any_element()
+    } else {
+        clients_body.into_any_element()
+    };
+    let mut clients_card = card_bg(theme)
+        .w_full()
+        .min_w(px(0.0))
+        .min_h(px(0.0))
+        .p(px(16.0))
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .overflow_hidden()
+        .child(div().flex_none().child(subheading("接入端", theme)))
+        .child(clients_body);
+    let mut clients_wrap = div().w_full().min_w(px(0.0)).flex().flex_col();
+    if !narrow {
+        clients_wrap = clients_wrap.flex_1().min_h(px(0.0));
+        clients_card = clients_card.flex_1();
+    } else {
+        clients_wrap = clients_wrap.flex_none();
+    }
+    let clients_panel: gpui::AnyElement = if narrow {
+        clients_wrap.child(clients_card).into_any_element()
+    } else {
+        view.record_control_in_wrapper(
+            "overview-panel-clients",
+            clients_wrap,
+            clients_card,
+        )
+        .into_any_element()
+    };
+    right = right.child(clients_panel);
 
     let main = if narrow {
         div()
+            .id("overview-narrow-scroll")
             .flex()
             .flex_col()
             .gap(px(15.0))
             .w_full()
+            .min_w(px(0.0))
+            .flex_1()
+            .min_h(px(0.0))
+            .overflow_y_scroll()
             .child(left)
             .child(right)
+            .into_any_element()
     } else {
         div()
             .flex()
             .flex_row()
             .gap(px(15.0))
-            .items_start()
+            .items_stretch()
             .w_full()
+            .min_w(px(0.0))
+            .flex_1()
+            .min_h(px(0.0))
             .child(left)
             .child(right)
+            .into_any_element()
     };
     content = content.child(main);
     content
