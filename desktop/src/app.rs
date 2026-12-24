@@ -4283,6 +4283,28 @@ impl Render for AppView {
                     window_width,
                 ))
                 .into_any_element()
+        } else if model.workspace == Workspace::Overview {
+            // PPY-63: Overview owns a fixed viewport; the four lower panels
+            // fill the remaining height and scroll internally when needed.
+            div()
+                .id("workspace-scroll")
+                .flex_1()
+                .min_h(px(0.0))
+                .min_w(px(0.0))
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                .px(px(22.0))
+                .py(px(18.0))
+                .track_scroll(&self.workspace_scroll)
+                .child(views::render_workspace(
+                    self,
+                    &model,
+                    &theme,
+                    cx,
+                    window_width,
+                ))
+                .into_any_element()
         } else {
             div()
                 .id("workspace-scroll")

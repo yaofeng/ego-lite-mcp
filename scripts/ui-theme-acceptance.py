@@ -6182,6 +6182,246 @@ class Runner:
             finally:
                 d.quit()
 
+    def run_overview_panel_layout(self, fixture):
+        """PPY-63: below the two service cards the four overview panels fill the
+        remaining viewport height. 活动会话 (1) and 待审批操作 (2) size to their
+        content up to half of that area; 最近活动 (3) and 接入端 (4) fill the
+        leftover height. Overflow scrolls inside each panel with no page-level
+        scrollbar, including empty and error states."""
+        base = json.loads(Path(fixture).read_text(encoding="utf-8"))
+
+        def write_variant(name, mutate):
+            fx = json.loads(json.dumps(base))
+            mutate(fx)
+            path = self.work / ("overview-panels-%s.json" % name)
+            path.write_text(json.dumps(fx, ensure_ascii=False), encoding="utf-8")
+            return path
+
+        def mutate_many(fx):
+            sessions = fx["sessions"]["sessions"]
+            fx["sessions"]["sessions"] = sessions + [
+                dict(sessions[0], id="sess_panel_%02d" % i,
+                     key_id="key_panel_%02d" % i, title="额外会话 %02d" % i)
+                for i in range(10)]
+            approvals = fx["approvals"]["approvals"]
+            fx["approvals"]["approvals"] = approvals + [
+                dict(approvals[0], id="appr_panel_%02d" % i,
+                     reason="补充审批理由 " + ("需要用户确认后继续执行恢复操作。" * 3))
+                for i in range(8)]
+
+        def mutate_empty(fx):
+            fx["sessions"]["sessions"] = []
+            fx["approvals"]["approvals"] = []
+            fx["recent"]["items"] = []
+
+        many_path = write_variant("many", mutate_many)
+        empty_path = write_variant("empty", mutate_empty)
+        shots_dir = self.out / "screenshots" / "overview"
+        shots_dir.mkdir(parents=True, exist_ok=True)
+
+        def panel_area(cb, H):
+            mcp = cb.get("overview-service-card-mcp")
+            frp = cb.get("overview-service-card-frp")
+            if not (mcp and frp):
+                return None, None
+            return max(mcp["y1"], frp["y1"]) + 15.0, H - 18.0
+
+        def check_panels(prefix, cb, W, H, expect_capped):
+            top, bottom = panel_area(cb, H)
+            panels = {name: cb.get("overview-panel-" + name)
+                      for name in ("sessions", "approvals", "recent", "clients")}
+            self.check(prefix + ".panels_present",
+                       top is not None and all(panels.values()),
+                       {"top": top, "bottom": bottom, "panels": panels})
+            if top is None or not all(panels.values()):
+                return panels, top, bottom
+            area_h = bottom - top
+            half = area_h / 2.0
+            s, a, r, c = (panels["sessions"], panels["approvals"],
+                          panels["recent"], panels["clients"])
+            self.check(prefix + ".panels_fill_red_box",
+                       abs(s["y0"] - top) <= 0.5 and abs(a["y0"] - top) <= 0.5
+                       and abs(r["y1"] - bottom) <= 0.5
+                       and abs(c["y1"] - bottom) <= 0.5
+                       and abs(s["x0"] - r["x0"]) <= 0.5
+                       and abs(s["x1"] - r["x1"]) <= 0.5
+                       and abs(a["x0"] - c["x0"]) <= 0.5
+                       and abs(a["x1"] - c["x1"]) <= 0.5
+                       and s["x1"] <= a["x0"] - 8.0,
+                       {"panels": panels, "area": [top, bottom]})
+            self.check(prefix + ".top_panels_capped_at_half_and_bottom_fills",
+                       s["h"] > 0.0 and a["h"] > 0.0
+                       and s["h"] <= half + 0.5 and a["h"] <= half + 0.5
+                       and abs(r["y0"] - (s["y1"] + 15.0)) <= 0.5
+                       and abs(c["y0"] - (a["y1"] + 15.0)) <= 0.5
+                       and abs(r["h"] - (bottom - s["y1"] - 15.0)) <= 0.5
+                       and abs(c["h"] - (bottom - a["y1"] - 15.0)) <= 0.5,
+                       {"half": half, "sessions": s, "approvals": a,
+                        "recent": r, "clients": c})
+            if expect_capped:
+                self.check(prefix + ".overflowing_top_panels_hit_half",
+                           abs(s["h"] - half) <= 0.5 and abs(a["h"] - half) <= 0.5,
+                           {"half": half, "sessions_h": s["h"],
+                            "approvals_h": a["h"]})
+            out = {k: b for k, b in cb.items()
+                   if b["x1"] > W + 0.5 or b["y1"] > H + 0.5
+                   or b["x0"] < -0.5 or b["y0"] < -0.5}
+            self.check(prefix + ".no_cropped_recorded_controls", not out,
+                       {"out_of_window": out})
+            return panels, top, bottom
+
+        # ---- Default content at desktop widths ----
+        for W, H in ((1280, 800), (1100, 720), (1000, 800), (925, 720)):
+            prefix = "overview.panels.default.%dx%d" % (W, H)
+            d, _ = self.start_fixture(
+                fixture, "overview", "overview-panels-default-%dx%d" % (W, H),
+                width=W, height=H)
+            try:
+                d.theme("light")
+                layout = d.layout()
+                cb = layout.get("control_bounds") or {}
+                scroll = layout.get("scroll") or {}
+                self.check(prefix + ".no_page_scroll",
+                           bool(scroll) and abs(scroll.get("max_y", 0)) < 0.5
+                           and abs(scroll.get("height", 0) - (H - 66.0)) <= 0.5,
+                           {"scroll": scroll})
+                panels, top, bottom = check_panels(prefix, cb, W, H, False)
+                if top is not None and all(panels.values()) and W == 1280:
+                    half = (bottom - top) / 2.0
+                    self.check(prefix + ".sessions_size_to_content",
+                               panels["sessions"]["h"] < half - 0.5
+                               and panels["approvals"]["h"] <= half + 0.5,
+                               {"sessions": panels["sessions"],
+                                "approvals": panels["approvals"], "half": half})
+                    p = shots_dir / "overview-panels-1280x800.png"
+                    r = d.shot(str(p))
+                    self.check(prefix + ".screenshot_dims",
+                               r.get("dims") == [W * 2, H * 2], r)
+                    self.artifacts.setdefault("overview_screenshots", []).append(p.name)
+            finally:
+                d.quit()
+
+        # ---- Content overflow: capped top panels scroll internally ----
+        for W, H in ((1280, 800), (1100, 720)):
+            prefix = "overview.panels.many.%dx%d" % (W, H)
+            d, _ = self.start_fixture(
+                many_path, "overview", "overview-panels-many-%dx%d" % (W, H),
+                width=W, height=H)
+            try:
+                d.theme("light")
+                panels, _, _ = check_panels(
+                    prefix, d.layout().get("control_bounds") or {}, W, H, True)
+                if all(panels.values()):
+                    before = d.shot(str(shots_dir / (
+                        "overview-panels-many-%dx%d-before.png" % (W, H))))
+                    for name in ("sessions", "approvals", "clients"):
+                        box = panels[name]
+                        d.scroll((box["x0"] + box["x1"]) / 2.0,
+                                 (box["y0"] + box["y1"]) / 2.0, -260.0)
+                    d.tick(60)
+                    after = d.shot(str(shots_dir / (
+                        "overview-panels-many-%dx%d-after.png" % (W, H))))
+                    self.check(prefix + ".internal_scroll_keeps_page_fixed",
+                               Path(before["path"]).read_bytes()
+                               != Path(after["path"]).read_bytes()
+                               and abs((d.layout().get("scroll") or {}).get("max_y", 0)) < 0.5,
+                               {"before": before.get("path"), "after": after.get("path"),
+                                "page_scroll": d.layout().get("scroll")})
+            finally:
+                d.quit()
+
+        # ---- Empty state: top panels shrink, bottom panels still fill ----
+        prefix = "overview.panels.empty.1280x800"
+        d, _ = self.start_fixture(empty_path, "overview", "overview-panels-empty",
+                                  width=1280, height=800)
+        try:
+            d.theme("light")
+            panels, top, bottom = check_panels(
+                prefix, d.layout().get("control_bounds") or {}, 1280, 800, False)
+            if top is not None and all(panels.values()):
+                half = (bottom - top) / 2.0
+                self.check(prefix + ".empty_top_panels_shrink_to_content",
+                           panels["sessions"]["h"] < half - 40.0
+                           and panels["approvals"]["h"] < half - 40.0
+                           and abs(panels["recent"]["y1"] - bottom) <= 0.5
+                           and abs(panels["clients"]["y1"] - bottom) <= 0.5,
+                           {"panels": panels, "half": half})
+            self.check(prefix + ".no_page_scroll",
+                       abs((d.layout().get("scroll") or {}).get("max_y", 0)) < 0.5,
+                       {"scroll": d.layout().get("scroll")})
+        finally:
+            d.quit()
+
+        # ---- Error state: banner is capped and panels still fit ----
+        long_error = ("操作失败：" + "无法连接本地 egomcp 服务，请检查进程状态并重试。" * 12)
+        for W, H in ((1280, 800), (720, 720)):
+            prefix = "overview.panels.error.%dx%d" % (W, H)
+            d, _ = self.start_fixture(
+                fixture, "overview", "overview-panels-error-%dx%d" % (W, H),
+                width=W, height=H)
+            try:
+                d.theme("light")
+                seq0 = d.state()["model_meta"]["next_request_seq"]
+                res, _ = self.click_control(
+                    d, "ov-pause", W, H, prefix + ".click_pause")
+                st = d.state()
+                pause = next((r for r in self.requests_after(st, seq0)
+                              if r.get("kind") == "Pause"), None)
+                if pause:
+                    d.respond_error(pause["seq"], "internal", long_error)
+                    d.tick(120)
+                st = d.state()
+                cb = d.layout().get("control_bounds") or {}
+                mcp = cb.get("overview-service-card-mcp")
+                self.check(prefix + ".error_banner_capped",
+                           res is not None and bool(pause)
+                           and bool((st.get("overview") or {}).get("error"))
+                           and bool(mcp)
+                           and 0.0 < mcp["y0"] - 84.0 - 15.0 <= 72.5,
+                           {"error": (st.get("overview") or {}).get("error"),
+                            "mcp_card": mcp})
+                self.check(prefix + ".no_page_scroll",
+                           abs((d.layout().get("scroll") or {}).get("max_y", 0)) < 0.5,
+                           {"scroll": d.layout().get("scroll")})
+                if W >= 925:
+                    check_panels(prefix, cb, W, H, False)
+                else:
+                    out = {k: b for k, b in cb.items()
+                           if b["x1"] > W + 0.5 or b["y1"] > H + 0.5
+                           or b["x0"] < -0.5 or b["y0"] < -0.5}
+                    self.check(prefix + ".no_cropped_recorded_controls", not out,
+                               {"out_of_window": out})
+            finally:
+                d.quit()
+
+        # ---- Narrow layout scrolls inside the workspace, never the page ----
+        for W, H in ((720, 800), (760, 720)):
+            prefix = "overview.panels.narrow.%dx%d" % (W, H)
+            d, _ = self.start_fixture(
+                fixture, "overview", "overview-panels-narrow-%dx%d" % (W, H),
+                width=W, height=H)
+            try:
+                d.theme("light")
+                layout = d.layout()
+                scroll = layout.get("scroll") or {}
+                self.check(prefix + ".no_page_scroll",
+                           bool(scroll) and abs(scroll.get("max_y", 0)) < 0.5
+                           and abs(scroll.get("height", 0) - (H - 66.0)) <= 0.5,
+                           {"scroll": scroll})
+                before = d.shot(str(shots_dir / (
+                    "overview-panels-narrow-%dx%d-before.png" % (W, H))))
+                d.scroll(W - 80.0, H - 60.0, -300.0)
+                d.tick(60)
+                after = d.shot(str(shots_dir / (
+                    "overview-panels-narrow-%dx%d-after.png" % (W, H))))
+                self.check(prefix + ".workspace_scrolls_internally",
+                           Path(before["path"]).read_bytes()
+                           != Path(after["path"]).read_bytes()
+                           and abs((d.layout().get("scroll") or {}).get("max_y", 0)) < 0.5,
+                           {"page_scroll": d.layout().get("scroll")})
+            finally:
+                d.quit()
+
     def run_overview_icon_actions(self, fixture):
         """Overview MCP card compact icon-only actions: inline copy next to
         the URL, doctor/pause group in the card header with tooltips/aria
@@ -9739,6 +9979,7 @@ def main():
             runner.run_ppy53_port_width_acceptance(fixture)
             runner.run_overview_icon_actions(fixture)
             runner.run_overview_service_cards(fixture)
+            runner.run_overview_panel_layout(fixture)
             if stress.is_file():
                 runner.run_settings_layout(fixture, stress)
             runner.run_runtime_phase()
