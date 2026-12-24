@@ -3,7 +3,8 @@
 //! recent activity, pending approvals + client counts.
 
 use gpui::{
-    Context, FontWeight, IntoElement, div, prelude::*, px, relative, rgb,
+    Context, FontWeight, IntoElement, ScrollHandle, div, linear_color_stop, linear_gradient,
+    prelude::*, px, relative, rgb,
 };
 
 use super::{
@@ -16,6 +17,19 @@ use crate::model::{AppModel, FrpCardAction, RiskLevel, StatusTone, Workspace, ne
 use crate::theme::Theme;
 
 const SERVICE_STACK_BREAKPOINT: f32 = 1000.0;
+/// In short windows (PPY-63) stacking the two service cards leaves too little
+/// height for the four overview panels. Keep the cards side by side at or
+/// above the narrow layout breakpoint (925px); narrower windows already use
+/// the single-column scrolling layout and keep stacking the cards as before.
+const SERVICE_STACK_MIN_WIDTH: f32 = 925.0;
+const SERVICE_STACK_MIN_HEIGHT: f32 = 800.0;
+/// Below this window width the four-column recent activity row no longer has
+/// room for a readable title, so it falls back to a two-line compact layout.
+/// From this width up the tightened fixed columns + 140px title minimum must
+/// always fit on a single line (no flex-wrap).
+const RECENT_COMPACT_BREAKPOINT: f32 = 1160.0;
+/// Height of the soft scroll-edge fade inside a clipped panel body.
+const SCROLL_FADE_HEIGHT: f32 = 24.0;
 /// Fixed footer height (including the 1px top divider) so both service cards
 /// pin their status/metrics divider to the same y coordinate when side by side.
 const SERVICE_FOOTER_HEIGHT: f32 = 72.0;
@@ -113,15 +127,111 @@ fn card_divider(view: &AppView, id: &str, theme: &Theme) -> impl IntoElement {
     )
 }
 
+/// Returns `(fade_top, fade_bottom)` for a panel scroll handle. Fades only
+/// appear when the content actually overflows and more content lies beyond
+/// that edge, so fitted panels keep their full padding.
+fn scroll_fades(handle: &ScrollHandle, enabled: bool) -> (bool, bool) {
+    if !enabled {
+        return (false, false);
+    }
+    let offset = handle.offset().y.as_f32();
+    let max = handle.max_offset().y.as_f32();
+    (
+        offset < -0.5,
+        max > 0.5 && offset > -max + 0.5,
+    )
+}
+
+fn scroll_fade(
+    view: &AppView,
+    id: String,
+    theme: &Theme,
+    top: bool,
+) -> impl IntoElement {
+    let surface = rgb(theme.surface);
+    let (start_alpha, end_alpha) = if top { (1.0, 0.0) } else { (0.0, 1.0) };
+    // GPUI follows CSS angles: 180deg runs top -> bottom.
+    let gradient = div().w_full().h_full().bg(linear_gradient(
+        180.0,
+        linear_color_stop(surface.alpha(start_alpha), 0.0),
+        linear_color_stop(surface.alpha(end_alpha), 1.0),
+    ));
+    let wrapper = if top {
+        div()
+            .absolute()
+            .top(px(0.0))
+            .left(px(0.0))
+            .right(px(0.0))
+            .h(px(SCROLL_FADE_HEIGHT))
+    } else {
+        div()
+            .absolute()
+            .bottom(px(0.0))
+            .left(px(0.0))
+            .right(px(0.0))
+            .h(px(SCROLL_FADE_HEIGHT))
+    };
+    view.record_control_in_wrapper(id, wrapper, gradient)
+}
+
+/// Wraps a scrollable panel body with soft top/bottom fades. Painted over the
+/// clipped edge so partially scrolled rows and cards fade into the card
+/// surface instead of being cut off by a hard line.
+fn scroll_layer(
+    view: &AppView,
+    theme: &Theme,
+    prefix: &str,
+    body: gpui::AnyElement,
+    top_fade: bool,
+    bottom_fade: bool,
+    grow: bool,
+) -> gpui::AnyElement {
+    let mut layer = div()
+        .relative()
+        .w_full()
+        .min_w(px(0.0))
+        .min_h(px(0.0))
+        .flex()
+        .flex_col()
+        .overflow_hidden();
+    layer = if grow {
+        layer.flex_1()
+    } else {
+        layer.flex_shrink(1.0)
+    };
+    layer = layer.child(body);
+    if top_fade {
+        layer = layer.child(scroll_fade(
+            view,
+            format!("overview-{prefix}-fade-top"),
+            theme,
+            true,
+        ));
+    }
+    if bottom_fade {
+        layer = layer.child(scroll_fade(
+            view,
+            format!("overview-{prefix}-fade-bottom"),
+            theme,
+            false,
+        ));
+    }
+    layer.into_any_element()
+}
+
 pub(crate) fn render(
     view: &AppView,
     model: &AppModel,
     theme: &Theme,
     cx: &mut Context<AppView>,
     window_width: f32,
+    window_height: f32,
 ) -> impl IntoElement {
     let narrow = window_width < 925.0;
-    let stacked = window_width < SERVICE_STACK_BREAKPOINT;
+    let stacked = window_width < SERVICE_STACK_BREAKPOINT
+        && (window_width < SERVICE_STACK_MIN_WIDTH
+            || window_height >= SERVICE_STACK_MIN_HEIGHT);
+    let compact_recent = window_width < RECENT_COMPACT_BREAKPOINT;
     let now_unix = model.now_unix();
     let offset = model.utc_offset_seconds();
     let metrics = ov::metrics(model);
@@ -664,13 +774,18 @@ pub(crate) fn render(
     // area; panels (3) 最近活动 and (4) 接入端 fill the leftover height.
     // Every panel scrolls inside its own body so the page never grows.
     let mut left = div()
-        .flex_grow(1.9)
+        .flex_grow(1.5)
         .min_w(px(0.0))
         .flex()
         .flex_col()
         .gap(px(15.0));
     if !narrow {
-        left = left.h_full().min_h(px(0.0));
+        // PPY-63: split the row by a fixed basis so long approval copy or
+        // extra rows never squeeze the other column's panels.
+        left = left
+            .flex_basis(px(0.0))
+            .h_full()
+            .min_h(px(0.0));
     }
 
     // Active sessions card (1).
@@ -702,7 +817,7 @@ pub(crate) fn render(
                 .flex_row()
                 .items_center()
                 .gap(px(11.0))
-                .py(px(10.0))
+                .py(px(6.0))
                 .px(px(4.0))
                 .rounded(px(9.0))
                 .on_click(cx.listener(move |view, _, _, cx| {
@@ -746,65 +861,91 @@ pub(crate) fn render(
             if idx + 1 < rows.len() {
                 r = r.border_b_1().border_color(rgb(theme.border));
             }
-            sessions_body = sessions_body.child(r);
+            sessions_body = sessions_body.child(view.record_control_in_wrapper(
+                format!("overview-session-row-{}", row.id),
+                div().w_full().min_w(px(0.0)),
+                r,
+            ));
         }
     }
-    let sessions_body = if !narrow {
+    let (sessions_fade_top, sessions_fade_bottom) =
+        scroll_fades(&view.overview_sessions_scroll, !narrow);
+    let sessions_scroll_body = if !narrow {
         sessions_body
             .id("overview-sessions-scroll")
+            .track_scroll(&view.overview_sessions_scroll)
             .flex_shrink(1.0)
+            .min_h(px(0.0))
             .overflow_y_scroll()
             .into_any_element()
     } else {
         sessions_body.into_any_element()
     };
+    let sessions_body_layer = if narrow {
+        sessions_scroll_body
+    } else {
+        scroll_layer(
+            view,
+            theme,
+            "sessions",
+            sessions_scroll_body,
+            sessions_fade_top,
+            sessions_fade_bottom,
+            false,
+        )
+    };
+    let sessions_header = div()
+        .w_full()
+        .min_w(px(0.0))
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(subheading("活动会话", theme))
+                .child(
+                    div()
+                        .px(px(7.0))
+                        .py(px(1.0))
+                        .rounded(px(999.0))
+                        .bg(rgb(theme.surface_alt))
+                        .text_size(px(10.0))
+                        .text_color(rgb(theme.text_muted))
+                        .child(format!("{}", metrics.active_sessions)),
+                ),
+        )
+        .child(
+            div()
+                .id("overview-view-history")
+                .cursor_pointer()
+                .text_size(px(11.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(theme.accent))
+                .on_click(cx.listener(|view, _, _, cx| {
+                    view.select_workspace(cx, Workspace::History)
+                }))
+                .child("查看全部 →"),
+        );
     let sessions_card = card_bg(theme)
         .w_full()
         .min_w(px(0.0))
         .min_h(px(0.0))
+        .p(px(16.0))
         .flex()
         .flex_col()
         .gap(px(4.0))
         .overflow_hidden()
-        .child(
-            div()
-                .flex_none()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(8.0))
-                        .child(subheading("活动会话", theme))
-                        .child(
-                            div()
-                                .px(px(7.0))
-                                .py(px(1.0))
-                                .rounded(px(999.0))
-                                .bg(rgb(theme.surface_alt))
-                                .text_size(px(10.0))
-                                .text_color(rgb(theme.text_muted))
-                                .child(format!("{}", metrics.active_sessions)),
-                        ),
-                )
-                .child(
-                    div()
-                        .id("overview-view-history")
-                        .cursor_pointer()
-                        .text_size(px(11.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(theme.accent))
-                        .on_click(cx.listener(|view, _, _, cx| {
-                            view.select_workspace(cx, Workspace::History)
-                        }))
-                        .child("查看全部 →"),
-                ),
-        )
-        .child(sessions_body);
+        .child(view.record_control_in_wrapper(
+            "overview-sessions-header",
+            div().w_full().min_w(px(0.0)).flex_none(),
+            sessions_header,
+        ))
+        .child(sessions_body_layer);
     let mut sessions_wrap = div()
         .w_full()
         .min_w(px(0.0))
@@ -833,7 +974,7 @@ pub(crate) fn render(
         .min_h(px(0.0))
         .flex()
         .flex_col()
-        .gap(px(6.0));
+        .gap(px(2.0));
     if recent.is_empty() {
         recent_body = recent_body.child(muted("暂无活动记录。", theme));
     } else {
@@ -891,40 +1032,126 @@ pub(crate) fn render(
                 "（无错误详情）".to_string()
             };
             let recent_id = row.id.clone();
+            let status_color = match tone {
+                StatusTone::Success => theme.success,
+                StatusTone::Warning => theme.warning,
+                StatusTone::Danger => theme.danger,
+                StatusTone::Neutral => theme.text_muted,
+            };
+            let time_el = view.record_control_in_wrapper(
+                format!("overview-recent-time-{}", row.id),
+                div().flex_none(),
+                div()
+                    .w(px(54.0))
+                    .flex_none()
+                    .text_size(px(10.5))
+                    .font_family(crate::theme::mono_font_family())
+                    .text_color(rgb(theme.text_muted))
+                    .child(ov::format_local_hms(&format_ts_rfc3339(row.ts), offset)),
+            );
+            let status_el = view.record_control_in_wrapper(
+                format!("overview-recent-status-{}", row.id),
+                div().flex_none(),
+                div()
+                    .w(px(42.0))
+                    .flex_none()
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(status_color))
+                    .child(label),
+            );
+            let duration_el = view.record_control_in_wrapper(
+                format!("overview-recent-duration-{}", row.id),
+                div().flex_none(),
+                div()
+                    .w(px(52.0))
+                    .flex_none()
+                    .text_size(px(10.5))
+                    .font_family(crate::theme::mono_font_family())
+                    .text_color(rgb(theme.text_muted))
+                    .child(format!("{} ms", row.duration_ms)),
+            );
+            let key_el = div()
+                .w(px(72.0))
+                .flex_none()
+                .text_size(px(10.5))
+                .text_color(rgb(theme.text_muted))
+                .truncate()
+                .child(key_label);
+            // Record the title column so acceptance can assert it stays wide
+            // enough to read instead of collapsing to a single glyph.
+            let title_el = view.record_control_in_wrapper(
+                format!("overview-recent-title-{}", row.id),
+                div().flex_1().min_w(px(140.0)),
+                div()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .text_size(px(11.5))
+                    .text_color(rgb(theme.text))
+                    .truncate()
+                    .child(title),
+            );
             let mut item = div()
                 .id(named_id("overview-recent", &row.id))
                 .cursor_pointer()
                 .on_click(cx.listener(move |view, _, _, cx| {
                     view.view_history_audit(cx, &recent_id)
                 }))
+                .w_full()
+                .min_w(px(0.0))
                 .flex()
                 .flex_col()
                 .gap(px(2.0))
-                .py(px(6.0))
-                .child(
+                .py(px(4.0));
+            if compact_recent {
+                item = item
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w(px(0.0))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(time_el)
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .font_family(crate::theme::mono_font_family())
+                                    .text_color(rgb(theme.text))
+                                    .truncate()
+                                    .child(method_tool),
+                            )
+                            .child(status_el)
+                            .child(duration_el),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w(px(0.0))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(title_el)
+                            .child(key_el),
+                    );
+            } else {
+                item = item.child(
                     div()
                         .w_full()
                         .min_w(px(0.0))
                         .flex()
                         .flex_row()
-                        .flex_wrap()
                         .items_center()
-                        .gap(px(10.0))
+                        .gap(px(7.0))
+                        .child(time_el)
                         .child(
                             div()
-                                .w(px(54.0))
-                                .flex_none()
-                                .text_size(px(10.5))
-                                .font_family(crate::theme::mono_font_family())
-                                .text_color(rgb(theme.text_muted))
-                                .child(ov::format_local_hms(
-                                    &format_ts_rfc3339(row.ts),
-                                    offset,
-                                )),
-                        )
-                        .child(
-                            div()
-                                .w(px(112.0))
+                                .w(px(100.0))
                                 .flex_none()
                                 .text_size(px(11.0))
                                 .font_weight(FontWeight::SEMIBOLD)
@@ -933,52 +1160,18 @@ pub(crate) fn render(
                                 .truncate()
                                 .child(method_tool),
                         )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .text_size(px(11.5))
-                                .text_color(rgb(theme.text))
-                                .truncate()
-                                .child(title),
-                        )
-                        .child(
-                            div()
-                                .w(px(88.0))
-                                .flex_none()
-                                .text_size(px(10.5))
-                                .text_color(rgb(theme.text_muted))
-                                .truncate()
-                                .child(key_label),
-                        )
-                        .child(
-                            div()
-                                .w(px(48.0))
-                                .flex_none()
-                                .text_size(px(10.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(match tone {
-                                    StatusTone::Success => theme.success,
-                                    StatusTone::Warning => theme.warning,
-                                    StatusTone::Danger => theme.danger,
-                                    StatusTone::Neutral => theme.text_muted,
-                                }))
-                                .child(label),
-                        )
-                        .child(
-                            div()
-                                .w(px(58.0))
-                                .flex_none()
-                                .text_size(px(10.5))
-                                .font_family(crate::theme::mono_font_family())
-                                .text_color(rgb(theme.text_muted))
-                                .child(format!("{} ms", row.duration_ms)),
-                        ),
+                        .child(title_el)
+                        .child(key_el)
+                        .child(status_el)
+                        .child(duration_el),
                 );
+            }
             if !error_summary.is_empty() {
                 item = item.child(
                     div()
-                        .pl(px(64.0))
+                        .pl(if compact_recent { px(0.0) } else { px(61.0) })
+                        .w_full()
+                        .min_w(px(0.0))
                         .text_size(px(10.5))
                         .text_color(rgb(theme.danger))
                         .truncate()
@@ -988,18 +1181,38 @@ pub(crate) fn render(
             if idx + 1 < recent.len() {
                 item = item.border_b_1().border_color(rgb(theme.border));
             }
-            recent_body = recent_body.child(item);
+            recent_body = recent_body.child(view.record_control_in_wrapper(
+                format!("overview-recent-row-{}", row.id),
+                div().w_full().min_w(px(0.0)),
+                item,
+            ));
         }
     }
-    let recent_body = if !narrow {
+    let (recent_fade_top, recent_fade_bottom) =
+        scroll_fades(&view.overview_recent_scroll, !narrow);
+    let recent_scroll_body = if !narrow {
         recent_body
             .id("overview-recent-scroll")
+            .track_scroll(&view.overview_recent_scroll)
             .flex_1()
             .min_h(px(0.0))
             .overflow_y_scroll()
             .into_any_element()
     } else {
         recent_body.into_any_element()
+    };
+    let recent_body_layer = if narrow {
+        recent_scroll_body
+    } else {
+        scroll_layer(
+            view,
+            theme,
+            "recent",
+            recent_scroll_body,
+            recent_fade_top,
+            recent_fade_bottom,
+            true,
+        )
     };
     let mut recent_card = card_bg(theme)
         .w_full()
@@ -1030,7 +1243,7 @@ pub(crate) fn render(
                         .child("活动历史 →"),
                 ),
         )
-        .child(recent_body);
+        .child(recent_body_layer);
     let mut recent_wrap = div().w_full().min_w(px(0.0)).flex().flex_col();
     if !narrow {
         recent_wrap = recent_wrap.flex_1().min_h(px(0.0));
@@ -1058,7 +1271,10 @@ pub(crate) fn render(
         .flex_col()
         .gap(px(15.0));
     if !narrow {
-        right = right.h_full().min_h(px(0.0));
+        right = right
+            .flex_basis(px(0.0))
+            .h_full()
+            .min_h(px(0.0));
     }
 
     // Pending approvals card (2).
@@ -1090,14 +1306,16 @@ pub(crate) fn render(
                 format_remaining(a.remaining_seconds)
             };
             let mut card = div()
-                .p(px(12.0))
+                .w_full()
+                .min_w(px(0.0))
+                .p(px(10.0))
                 .bg(rgb(theme.approval_bg))
                 .border_1()
                 .border_color(rgb(theme.approval_border))
                 .rounded(px(12.0))
                 .flex()
                 .flex_col()
-                .gap(px(7.0))
+                .gap(px(6.0))
                 .child(
                     div()
                         .flex()
@@ -1210,18 +1428,38 @@ pub(crate) fn render(
                         ),
                 );
             }
-            approvals_body = approvals_body.child(card);
+            approvals_body = approvals_body.child(view.record_control_in_wrapper(
+                format!("overview-approval-card-{idx}"),
+                div().w_full().min_w(px(0.0)),
+                card,
+            ));
         }
     }
-    let approvals_body = if !narrow {
+    let (approvals_fade_top, approvals_fade_bottom) =
+        scroll_fades(&view.overview_approvals_scroll, !narrow);
+    let approvals_scroll_body = if !narrow {
         approvals_body
             .id("overview-approvals-scroll")
+            .track_scroll(&view.overview_approvals_scroll)
             .flex_shrink(1.0)
             .min_h(px(0.0))
             .overflow_y_scroll()
             .into_any_element()
     } else {
         approvals_body.into_any_element()
+    };
+    let approvals_body_layer = if narrow {
+        approvals_scroll_body
+    } else {
+        scroll_layer(
+            view,
+            theme,
+            "approvals",
+            approvals_scroll_body,
+            approvals_fade_top,
+            approvals_fade_bottom,
+            false,
+        )
     };
     let approvals_card = card_bg(theme)
         .w_full()
@@ -1270,7 +1508,7 @@ pub(crate) fn render(
                         .child("全部记录 →"),
                 ),
         )
-        .child(approvals_body);
+        .child(approvals_body_layer);
     let mut approvals_wrap = div()
         .w_full()
         .min_w(px(0.0))
@@ -1303,14 +1541,15 @@ pub(crate) fn render(
     if clients.is_empty() {
         clients_body = clients_body.child(muted("暂无接入端会话。", theme));
     } else {
-        for c in &clients {
-            clients_body = clients_body.child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .py(px(3.0))
+        for (c_idx, c) in clients.iter().enumerate() {
+            let row = div()
+                .w_full()
+                .min_w(px(0.0))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .py(px(3.0))
                     .child(
                         div()
                             .flex()
@@ -1326,19 +1565,39 @@ pub(crate) fn render(
                                     .child(c.name.clone()),
                             ),
                     )
-                    .child(faint(format!("{} 个会话", c.sessions), theme)),
-            );
+                    .child(faint(format!("{} 个会话", c.sessions), theme));
+            clients_body = clients_body.child(view.record_control_in_wrapper(
+                format!("overview-client-row-{c_idx}"),
+                div().w_full().min_w(px(0.0)),
+                row,
+            ));
         }
     }
-    let clients_body = if !narrow {
+    let (clients_fade_top, clients_fade_bottom) =
+        scroll_fades(&view.overview_clients_scroll, !narrow);
+    let clients_scroll_body = if !narrow {
         clients_body
             .id("overview-clients-scroll")
+            .track_scroll(&view.overview_clients_scroll)
             .flex_1()
             .min_h(px(0.0))
             .overflow_y_scroll()
             .into_any_element()
     } else {
         clients_body.into_any_element()
+    };
+    let clients_body_layer = if narrow {
+        clients_scroll_body
+    } else {
+        scroll_layer(
+            view,
+            theme,
+            "clients",
+            clients_scroll_body,
+            clients_fade_top,
+            clients_fade_bottom,
+            true,
+        )
     };
     let mut clients_card = card_bg(theme)
         .w_full()
@@ -1350,7 +1609,7 @@ pub(crate) fn render(
         .gap(px(8.0))
         .overflow_hidden()
         .child(div().flex_none().child(subheading("接入端", theme)))
-        .child(clients_body);
+        .child(clients_body_layer);
     let mut clients_wrap = div().w_full().min_w(px(0.0)).flex().flex_col();
     if !narrow {
         clients_wrap = clients_wrap.flex_1().min_h(px(0.0));

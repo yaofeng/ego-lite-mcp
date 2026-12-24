@@ -399,6 +399,12 @@ pub(crate) struct AppView {
     /// Independent scroll container for the session-detail left content area
     /// (fixed viewport: only this area scrolls while the right column stays fixed).
     pub(crate) session_detail_scroll: ScrollHandle,
+    /// Per-panel scroll handles for the Overview four-panel area. Tracked so
+    /// the panels can paint soft edge fades only where more content exists.
+    pub(crate) overview_sessions_scroll: ScrollHandle,
+    pub(crate) overview_approvals_scroll: ScrollHandle,
+    pub(crate) overview_recent_scroll: ScrollHandle,
+    pub(crate) overview_clients_scroll: ScrollHandle,
     pub(crate) session_confirm: Option<SessionConfirmAction>,
     pub(crate) session_overlay: Option<SessionOverlay>,
     /// Expanded long-text sections in request record details, keyed by
@@ -512,6 +518,10 @@ impl AppView {
             workspace_scroll: ScrollHandle::new(),
             audit_scroll: ScrollHandle::new(),
             session_detail_scroll: ScrollHandle::new(),
+            overview_sessions_scroll: ScrollHandle::new(),
+            overview_approvals_scroll: ScrollHandle::new(),
+            overview_recent_scroll: ScrollHandle::new(),
+            overview_clients_scroll: ScrollHandle::new(),
             session_confirm: None,
             session_overlay: None,
             audit_detail_expanded: Rc::new(RefCell::new(HashSet::new())),
@@ -2324,6 +2334,14 @@ impl AppView {
 
     fn reset_workspace_scroll(&mut self) {
         self.workspace_scroll.set_offset(point(px(0.0), px(0.0)));
+        self.overview_sessions_scroll
+            .set_offset(point(px(0.0), px(0.0)));
+        self.overview_approvals_scroll
+            .set_offset(point(px(0.0), px(0.0)));
+        self.overview_recent_scroll
+            .set_offset(point(px(0.0), px(0.0)));
+        self.overview_clients_scroll
+            .set_offset(point(px(0.0), px(0.0)));
         self.pending_row_reveal = None;
     }
 
@@ -4281,6 +4299,7 @@ impl Render for AppView {
                     &theme,
                     cx,
                     window_width,
+                    window_height,
                 ))
                 .into_any_element()
         } else if model.workspace == Workspace::Overview {
@@ -4303,6 +4322,7 @@ impl Render for AppView {
                     &theme,
                     cx,
                     window_width,
+                    window_height,
                 ))
                 .into_any_element()
         } else {
@@ -4319,6 +4339,7 @@ impl Render for AppView {
                     &theme,
                     cx,
                     window_width,
+                    window_height,
                 ))
                 .track_scroll(&self.workspace_scroll)
                 .into_any_element()

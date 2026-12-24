@@ -787,10 +787,11 @@ pub(crate) fn render_workspace(
     theme: &Theme,
     cx: &mut Context<AppView>,
     window_width: f32,
+    window_height: f32,
 ) -> gpui::AnyElement {
     match model.workspace {
         crate::model::Workspace::Overview => {
-            overview::render(view, model, theme, cx, window_width).into_any_element()
+            overview::render(view, model, theme, cx, window_width, window_height).into_any_element()
         }
         crate::model::Workspace::Keys => keys::render(view, model, theme, cx).into_any_element(),
         crate::model::Workspace::Tunnel => frp::render(view, model, theme, cx, window_width).into_any_element(),
