@@ -6,7 +6,7 @@
 //! records in one page; cursor pagination helpers are retained for backend
 //! compatibility/tests.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
@@ -345,6 +345,45 @@ pub enum PageApplyMode {
     Refresh,
 }
 
+/// Writes a screenshot preview file into `base_dir`, creating the directory if
+/// it does not exist. On macOS `std::env::temp_dir()` honours `TMPDIR`, which
+/// can point at a directory that has been removed or never existed; writing
+/// directly then fails with `No such file or directory (os error 2)`.
+fn write_screenshot_preview(base_dir: &Path, file_name: &str, bytes: &[u8]) -> Result<PathBuf, String> {
+    if !base_dir.as_os_str().is_empty() {
+        std::fs::create_dir_all(base_dir)
+            .map_err(|e| format!("create screenshot preview directory: {e}"))?;
+    }
+    let path = base_dir.join(file_name);
+    std::fs::write(&path, bytes).map_err(|e| format!("write screenshot preview: {e}"))?;
+    Ok(path)
+}
+
+fn screenshot_preview_bases() -> Vec<PathBuf> {
+    let mut bases = vec![std::env::temp_dir()];
+    // Fallback to the desktop data directory (honours EGOMCP_DATA_DIR) when the
+    // system temp directory is missing or not writable.
+    if let Some(dir) = crate::ui_prefs::default_path().parent() {
+        let fallback = dir.join("screenshot-previews");
+        if !bases.iter().any(|base| base == &fallback) {
+            bases.push(fallback);
+        }
+    }
+    bases
+}
+
+fn save_screenshot_preview(safe_id: &str, bytes: &[u8]) -> Result<PathBuf, String> {
+    let file_name = format!("egomcp-screenshot-{safe_id}.png");
+    let mut last_error = "write screenshot preview: no writable directory".to_string();
+    for base in screenshot_preview_bases() {
+        match write_screenshot_preview(&base, &file_name, bytes) {
+            Ok(path) => return Ok(path),
+            Err(err) => last_error = err,
+        }
+    }
+    Err(last_error)
+}
+
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct AuditPageState {
     pub items: Vec<AuditRecord>,
@@ -619,8 +658,7 @@ impl AuditState {
             .chars()
             .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
             .collect();
-        let path = std::env::temp_dir().join(format!("egomcp-screenshot-{safe_id}.png"));
-        std::fs::write(&path, &bytes).map_err(|e| format!("write screenshot preview: {e}"))?;
+        let path = save_screenshot_preview(&safe_id, &bytes)?;
         self.screenshot = Some(ScreenshotPreview {
             id: id.to_string(),
             mime,
@@ -813,6 +851,26 @@ mod tests {
         assert_eq!(preview.bytes, png);
         assert_eq!(std::fs::read(&preview.path).unwrap(), png);
         let _ = std::fs::remove_file(&preview.path);
+    }
+
+    #[test]
+    fn screenshot_preview_creates_missing_destination_directory() {
+        let base = std::env::temp_dir().join(format!(
+            "egomcp-missing-preview-dir-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+
+        let path = write_screenshot_preview(&base, "egomcp-screenshot-shot_missing.png", b"png")
+            .expect("preview directory should be created before writing");
+        assert_eq!(std::fs::read(&path).unwrap(), b"png");
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
