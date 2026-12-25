@@ -54,6 +54,7 @@
 | 历史筛选/翻页为空 | 清空筛选条件后查询；游标分页使用上一页/下一页按钮（保存游标栈）；IPC 事件行 `mcp_method=ipc` 可与 `/mcp` 请求区分 |
 | 审计中看不到页面正文/填写值/表达式 | 设计如此：fill 仅长度、page_evaluate 仅表达式/结果哈希、snapshot 仅长度、extract 仅条目数、错误仅 `error_code`；不得依赖审计还原页面内容 |
 | 截图预览失败 | 截图已过期/被保留期清理/会话关闭已清缓存（session_cache）；`persistent` 关闭后仍可读，`none` 不保存；确认 `screenshot_id` 属于选中记录 |
+| AI 只拿到 `screenshot_id`、看不到截图 | 确认客户端支持 MCP `image` 内容块；`screenshot` 工具会直接返回真实 PNG（`batch_steps` 内的 screenshot 仅返回 id，需单独调用 `screenshot`）；不要用页面脚本重绘截图 |
 | 历史/截图未按保留期清理 | 保留期清理按 `retention_days`（1..365）在后台周期执行；可重启或等待周期；检查系统时间与数据目录权限 |
 | 数据目录位置/重置 | 默认 per-OS 数据目录；用 `EGOMCP_DATA_DIR` 或 `egomcp --data-dir` 指定隔离目录（内部验收应使用隔离目录）。删除数据目录会重置 Key/设置/审计/截图 |
 | Windows 防火墙提示 | 首次监听非回环地址时允许专用网络访问；仅回环模式不触发外部入站 |

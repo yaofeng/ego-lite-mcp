@@ -144,7 +144,7 @@ codex mcp list --json
 - **定位与操作**：`click` / `fill` 支持 CSS `selector` 或快照 `ref`（如 `@3` 或 `[ref=3, loc=...]` 中的定位）。使用 `ref` 时必须同时携带**当前** `snapshot_id`；任何写操作（`navigate`/`click`/`fill`/标签操作/`handoff`/恢复）都会使旧快照失效，需重新 `snapshot`，否则返回 `stale_snapshot_ref` 或 `snapshot_required`。
 - **等待与提取**：`wait_for` 支持 `selector`、`text`、`url_contains`、`load_state`（`load`/`domcontentloaded`/`networkidle`），`timeout_ms` 最大 30000；`extract` 支持 `mode=text|links|table`、可选 `selector` 与游标分页（`cursor`/`limit` 1..200，默认 50）。
 - **多标签**：`tabs_list`、`tab_new`、`tab_select`、`tab_close`。新标签成为会话选中目标；`tab_select` 可按 `targetId`/`id`/`label` 切换并持久化选中目标；失效目标返回 `tab_target_invalid`。
-- **截图**：`screenshot` 支持 `full_page` 与 `selector`，返回 `screenshot_id`、`mime`、`size_bytes`、`storage_mode`。`screenshot_storage` 为 `session_cache`（默认，仅内存，单张 10 MiB、缓存总 32 MiB，会话关闭清空）、`persistent`（写入数据目录 `screenshots/`，按保留期清理）或 `none`（禁用，返回 `screenshot_storage_disabled`）。
+- **截图**：`screenshot` 支持 `full_page` 与 `selector`，返回 `screenshot_id`、`mime`、`size_bytes`、`storage_mode`，并在 MCP `content` 中附带真实 PNG 的 `image` 内容块（base64，`mimeType=image/png`），AI 可直接查看；`batch_steps` 内的 `screenshot` 仍只返回 `screenshot_id`。`screenshot_storage` 为 `session_cache`（默认，仅内存，单张 10 MiB、缓存总 32 MiB，会话关闭清空）、`persistent`（写入数据目录 `screenshots/`，按保留期清理）或 `none`（禁用，返回 `screenshot_storage_disabled`）。
 - **批量步骤**：`batch_steps` 一次执行 1..20 步，仅允许 `navigate`/`click`/`fill`/`wait_for`/`extract`/`screenshot`；步骤内不能使用 `ref`/`snapshot_id`；`stop_on_error` 默认 `true`（失败后剩余步骤记为 `skipped`）；每步执行前重新鉴权并复核域名；每个子步骤单独记录审计。
 
 ### 接管与人工审批（handoff / resume_request）
@@ -254,7 +254,7 @@ codex mcp list --json
 | `fill` | `action` | `browser_session_id`, `selector` 或 `ref`, `value`；`ref` 需 `snapshot_id`；可选 `submit`、`timeout_ms`（0..60000） | 填写输入框；`submit=true` 提交（回车）；审计只记录值长度 |
 | `wait_for` | `read` | `browser_session_id`, `selector`/`text`/`url_contains`/`load_state`（`load`/`domcontentloaded`/`networkidle`）之一；可选 `timeout_ms`（0..30000，默认 30000） | 等待条件满足；等待结束时复核域名 |
 | `extract` | `read` | `browser_session_id`, `mode`（`text`/`links`/`table`）；可选 `selector`、`cursor`、`limit`（1..200，默认 50） | 提取文本/链接/表格；返回 `items` 与可选 `next_cursor` |
-| `screenshot` | `read` | `browser_session_id`, 可选 `full_page`, `selector` | 截图存入截图存储；返回 `screenshot_id`/`mime`/`size_bytes`/`storage_mode` |
+| `screenshot` | `read` | `browser_session_id`, 可选 `full_page`, `selector` | 截图存入截图存储；返回 `screenshot_id`/`mime`/`size_bytes`/`storage_mode`，并以 MCP `image` 内容块返回真实 PNG（`batch_steps` 内仅返回 id） |
 | `batch_steps` | `batch` | `browser_session_id`, `steps`（1..20 项 `{tool, args}`）；可选 `stop_on_error`（默认 true） | 仅允许 `navigate`/`click`/`fill`/`wait_for`/`extract`/`screenshot`；步骤不得使用 `ref`/`snapshot_id`；逐步鉴权与审计 |
 | `handoff` | `handoff` | `browser_session_id`, 可选 `reason` | 把控制权交给用户（会话 `waiting_user`）；重复调用幂等 |
 | `resume_request` | `handoff` | `browser_session_id`, 可选 `reason` | 仅在 `waiting_user` 创建/返回待处理恢复审批；**永不自动接管**；返回 `approval_id`/`status`/`expires_at`/`expires_in_seconds` |
@@ -394,7 +394,7 @@ scripts/verify-platform.sh --app dist/EgoLiteMCP.app --ego-browser "$(command -v
 4. **批量前先验证**：`batch_steps` 适合连续的无交互步骤（最多 20 步、整体超时 120 秒、不能使用 `ref`/`snapshot_id`）；需要根据结果分支时逐步调用。
 5. **尊重状态与权限错误**：`session_handed_off` 时停止浏览器操作并走 `resume_request`；`domain_blocked` 时仅能 `session_close`；`advanced_disabled`/`permission_denied` 时告知用户需要管理员授权，不要重试绕过。
 6. **提取数据用 `extract`/工具返回值**：审计日志按设计不保存页面正文、表达式结果或填写值，不能依赖审计还原页面内容。
-7. **文件与截图**：上传文件必须位于管理员配置的 `upload_roots` 内（路径在运行 EgoLite MCP 的机器上）；下载结果返回 `relative_path` 且 `delivered=true` 才表示交付成功；`session_cache` 截图的 `screenshot_id` 会在会话关闭后失效。
+7. **文件与截图**：上传文件必须位于管理员配置的 `upload_roots` 内（路径在运行 EgoLite MCP 的机器上）；下载结果返回 `relative_path` 且 `delivered=true` 才表示交付成功；`session_cache` 截图的 `screenshot_id` 会在会话关闭后失效。`screenshot` 工具会直接返回真实图片内容，不需要也不应该用页面脚本重绘截图。
 8. **不要把 API Key 写进提示词**：Key 由 MCP 客户端配置（header / 环境变量）注入；不要在日志、仓库或对话中泄露。
 
 ### 示例提示词 1：系统提示词（Harness 接入说明）

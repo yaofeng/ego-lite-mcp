@@ -565,6 +565,14 @@ func (r *Registry) toolScreenshot(ctx context.Context, call Call, lease *session
 		"size_bytes":    len(data),
 		"storage_mode":  r.deps.Screenshots.Mode(),
 	})
+	// Return the real PNG to the MCP client as an image content block so the
+	// model can see the screenshot directly. The metadata stays in the text
+	// block and structuredContent; the image is never written to the audit log.
+	out.Content = append(out.Content, Content{
+		Type:     "image",
+		Data:     base64.StdEncoding.EncodeToString(data),
+		MimeType: "image/png",
+	})
 	out.ScreenshotID = id
 	return out
 }

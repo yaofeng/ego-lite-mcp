@@ -748,6 +748,23 @@ func TestScreenshotToolModes(t *testing.T) {
 	if shotID == "" || res.ScreenshotID != shotID {
 		t.Errorf("screenshot_id = %q result.ScreenshotID=%q", shotID, res.ScreenshotID)
 	}
+	var imageContent *Content
+	for i := range res.Content {
+		if res.Content[i].Type == "image" {
+			imageContent = &res.Content[i]
+			break
+		}
+	}
+	if imageContent == nil {
+		t.Fatalf("screenshot result has no image content: %+v", res.Content)
+	}
+	if imageContent.MimeType != "image/png" {
+		t.Errorf("image mime = %q, want image/png", imageContent.MimeType)
+	}
+	decoded, err := base64.StdEncoding.DecodeString(imageContent.Data)
+	if err != nil || string(decoded) != string(payload) {
+		t.Errorf("image content = %q err=%v, want payload %q", decoded, err, payload)
+	}
 	got, _, err := env.shots.Get(shotID)
 	if err != nil || string(got) != string(payload) {
 		t.Errorf("screenshot Get = %q err=%v", got, err)

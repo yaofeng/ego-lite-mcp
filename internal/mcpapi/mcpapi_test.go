@@ -3,6 +3,7 @@ package mcpapi
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -451,6 +452,67 @@ func TestStateless20260728(t *testing.T) {
 	}
 	if callRes.IsError {
 		t.Errorf("SDK session_create returned tool error: %+v", callRes.StructuredContent)
+	}
+}
+
+func TestScreenshotReturnsImageContent(t *testing.T) {
+	ts := newTestServer(t)
+	pngBytes := []byte("\x89PNG\r\n\x1a\nreal-screenshot-payload")
+	ts.ego.setHandler(func(op string, args map[string]any) (ego.OpResult, *ego.OpError, bool) {
+		if op == "screenshot" {
+			data, _ := json.Marshal(map[string]any{"data_base64": base64.StdEncoding.EncodeToString(pngBytes)})
+			return ego.OpResult{Data: data}, nil, true
+		}
+		return ego.OpResult{}, nil, false
+	})
+
+	client := mcp.NewClient(&mcp.Implementation{Name: "sdk-test", Version: "1"}, nil)
+	transport := &mcp.StreamableClientTransport{
+		Endpoint:             ts.httpSrv.URL + "/mcp",
+		HTTPClient:           &http.Client{Transport: authRoundTripper{token: ts.token}},
+		DisableStandaloneSSE: true,
+	}
+	cs, err := client.Connect(context.Background(), transport, nil)
+	if err != nil {
+		t.Fatalf("SDK client connect: %v", err)
+	}
+	defer cs.Close()
+
+	createRes, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "session_create", Arguments: map[string]any{}})
+	if err != nil || createRes.IsError {
+		t.Fatalf("session_create: %v %+v", err, createRes)
+	}
+	createSC, _ := createRes.StructuredContent.(map[string]any)
+	sid, _ := createSC["session_id"].(string)
+	if sid == "" {
+		t.Fatalf("session_create missing session_id: %+v", createRes.StructuredContent)
+	}
+
+	shotRes, err := cs.CallTool(context.Background(), &mcp.CallToolParams{
+		Name:      "screenshot",
+		Arguments: map[string]any{"browser_session_id": sid},
+	})
+	if err != nil || shotRes.IsError {
+		t.Fatalf("screenshot: %v %+v", err, shotRes)
+	}
+	var img *mcp.ImageContent
+	var text string
+	for _, c := range shotRes.Content {
+		switch v := c.(type) {
+		case *mcp.ImageContent:
+			img = v
+		case *mcp.TextContent:
+			text = v.Text
+		}
+	}
+	if img == nil {
+		t.Fatalf("screenshot result has no image content: %+v", shotRes.Content)
+	}
+	if img.MIMEType != "image/png" || string(img.Data) != string(pngBytes) {
+		t.Errorf("image content mime=%q data=%q, want image/png %q", img.MIMEType, img.Data, pngBytes)
+	}
+	if !strings.Contains(text, `"screenshot_id"`) {
+		t.Errorf("screenshot text content missing metadata: %q", text)
 	}
 }
 

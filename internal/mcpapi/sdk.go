@@ -2,6 +2,7 @@ package mcpapi
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -136,6 +137,15 @@ func toSDKResult(res tools.Result) *mcp.CallToolResult {
 		switch c.Type {
 		case "text":
 			out.Content = append(out.Content, &mcp.TextContent{Text: c.Text})
+		case "image":
+			// tools.Content carries base64 text; mcp.ImageContent.Data is raw
+			// bytes and the SDK base64-encodes it on the wire.
+			raw, err := base64.StdEncoding.DecodeString(c.Data)
+			if err != nil {
+				out.Content = append(out.Content, &mcp.TextContent{Text: "invalid image content: " + err.Error()})
+				continue
+			}
+			out.Content = append(out.Content, &mcp.ImageContent{Data: raw, MIMEType: c.MimeType})
 		default:
 			out.Content = append(out.Content, &mcp.TextContent{Text: c.Text})
 		}

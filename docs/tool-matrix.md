@@ -20,7 +20,7 @@
 | `fill` | `action` | action | 填写输入框 `selector`/`ref` + `value`；`submit=true` 提交（回车）；值不落审计明文 |
 | `wait_for` | `read` | read | 等待 `selector`/`text`/`url_contains`/`load_state`，`timeout_ms` 0..30000 |
 | `extract` | `read` | read | 提取 `text`/`links`/`table`（`selector`、分页 `cursor`/`limit` 1..200）；审计仅条目数 |
-| `screenshot` | `read` | read | 截图并存入截图存储；返回 `screenshot_id`、`mime`、`size_bytes`、`storage_mode`；禁用时 `screenshot_storage_disabled` |
+| `screenshot` | `read` | read | 截图并存入截图存储；返回 `screenshot_id`、`mime`、`size_bytes`、`storage_mode`，并以 MCP `image` 内容块返回真实 PNG（`batch_steps` 内仅返回 id）；禁用时 `screenshot_storage_disabled` |
 | `batch_steps` | `batch` | batch | 1..20 步核心工具批处理，仅允许 `navigate`/`click`/`fill`/`wait_for`/`extract`/`screenshot`；每步逐步鉴权，记录 `audit_steps`；`stop_on_error` 默认 true，后续步记 `skipped` |
 | `handoff` | `handoff` | action | 把控制权交给用户（会话 `waiting_user`），阻断 Agent 工具调用；重复调用幂等 |
 | `resume_request` | `handoff` | action | 在 `waiting_user` 创建/返回待处理恢复审批；**永不接管**；用户需在管理端显式批准 |
