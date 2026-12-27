@@ -136,6 +136,10 @@ func TestAdvancedCDP(t *testing.T) {
 		{"CSS.getComputedStyleForNode", map[string]any{"selector": "#first"}, []map[string]any{{"enable": "DOM"}, {"enable": "CSS"}, {"method": "CSS.getComputedStyleForNode", "selector": "#first"}}},
 		{"Performance.getMetrics", map[string]any{}, []map[string]any{{"enable": "Performance"}, {"method": "Performance.getMetrics"}}},
 		{"Runtime.getHeapUsage", map[string]any{}, []map[string]any{{"method": "Runtime.getHeapUsage"}}},
+		{policy.CDPMethodSetDeviceMetrics, map[string]any{"width": 390, "height": 844, "deviceScaleFactor": 3, "mobile": true},
+			[]map[string]any{{"method": policy.CDPMethodSetDeviceMetrics, "params": map[string]any{"width": float64(390), "height": float64(844), "deviceScaleFactor": float64(3), "mobile": true}}}},
+		{policy.CDPMethodClearDeviceMetrics, map[string]any{},
+			[]map[string]any{{"method": policy.CDPMethodClearDeviceMetrics, "params": map[string]any{}}}},
 	}
 	for _, tc := range cases {
 		res := env.callTool("cdp_command", map[string]any{"browser_session_id": sid, "method": tc.method, "params": tc.params})
@@ -155,9 +159,12 @@ func TestAdvancedCDP(t *testing.T) {
 	for _, bad := range []map[string]any{
 		{"browser_session_id": sid, "method": "Network.getCookies", "params": map[string]any{}},
 		{"browser_session_id": sid, "method": "Runtime.evaluate", "params": map[string]any{"expression": "1"}},
+		{"browser_session_id": sid, "method": "Emulation.setTouchEmulationEnabled", "params": map[string]any{}},
 		{"browser_session_id": sid, "method": "DOM.describeNode", "params": map[string]any{"nodeId": 1}},
 		{"browser_session_id": sid, "method": "dom.describeNode", "params": map[string]any{"selector": "#a"}},
 		{"browser_session_id": sid, "method": "DOM.describeNode", "params": map[string]any{"selector": "#a", "extra": 1}},
+		{"browser_session_id": sid, "method": policy.CDPMethodSetDeviceMetrics, "params": map[string]any{"width": 0, "height": 844, "deviceScaleFactor": 3, "mobile": true}},
+		{"browser_session_id": sid, "method": policy.CDPMethodClearDeviceMetrics, "params": map[string]any{"width": 390}},
 	} {
 		res := env.callTool("cdp_command", bad)
 		if !res.IsError {
@@ -178,6 +185,477 @@ func TestAdvancedCDP(t *testing.T) {
 	})
 	if res := env.callTool("cdp_command", map[string]any{"browser_session_id": sid, "method": "Browser.getVersion"}); !res.IsError || errCode(res) != "cdp_result_too_large" {
 		t.Errorf("oversized CDP result = %+v", res.StructuredContent)
+	}
+}
+
+func cdpCalls(env *testEnv) []stubCall {
+	env.ego.mu.Lock()
+	defer env.ego.mu.Unlock()
+	var out []stubCall
+	for _, c := range env.ego.calls {
+		if c.Op == "cdp" {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+func emulationHandler(cdpErr *ego.OpError) func(string, map[string]any) (ego.OpResult, *ego.OpError, bool) {
+	return func(op string, args map[string]any) (ego.OpResult, *ego.OpError, bool) {
+		switch op {
+		case "cdp":
+			if cdpErr != nil {
+				return ego.OpResult{}, cdpErr, true
+			}
+			target, _ := args["selected_tab"].(string)
+			if target == "" {
+				target = "T1"
+			}
+			if skip, _ := args["handoff_clear"].(bool); skip {
+				targets, _ := args["emulation_targets"].(map[string]bool)
+				if !targets[target] {
+					data, _ := json.Marshal(map[string]any{"steps": []any{}, "target_id": target, "skipped": true})
+					return ego.OpResult{Data: data}, nil, true
+				}
+			}
+			data, _ := json.Marshal(map[string]any{
+				"steps":     []any{map[string]any{"ok": true}},
+				"target_id": target,
+			})
+			return ego.OpResult{Data: data}, nil, true
+		case "tab_select":
+			id, _ := args["tab_id"].(string)
+			return ego.OpResult{Data: json.RawMessage(`{"tab_id":"` + id + `","target_id":"` + id + `","selected":true}`)}, nil, true
+		case "tab_close":
+			id, _ := args["tab_id"].(string)
+			return ego.OpResult{Data: json.RawMessage(`{"tab_id":"` + id + `","target_id":"` + id + `","closed":true}`)}, nil, true
+		}
+		return ego.OpResult{}, nil, false
+	}
+}
+
+func selectTab(t *testing.T, env *testEnv, sid, tab string) {
+	t.Helper()
+	res := env.callTool("tab_select", map[string]any{"browser_session_id": sid, "tab_id": tab})
+	if res.IsError {
+		t.Fatalf("tab_select %s: %+v", tab, res.StructuredContent)
+	}
+}
+
+func setViewportEmulation(t *testing.T, env *testEnv, sid string) {
+	t.Helper()
+	res := env.callTool("cdp_command", map[string]any{
+		"browser_session_id": sid,
+		"method":             policy.CDPMethodSetDeviceMetrics,
+		"params":             map[string]any{"width": 390, "height": 844, "deviceScaleFactor": 3, "mobile": true},
+	})
+	if res.IsError {
+		t.Fatalf("set device metrics: %+v", res.StructuredContent)
+	}
+}
+
+func emulationMap(v any) map[string]policy.DeviceMetrics {
+	if m, ok := v.(map[string]policy.DeviceMetrics); ok {
+		return m
+	}
+	if m, ok := v.(map[string]any); ok {
+		out := map[string]policy.DeviceMetrics{}
+		for k, raw := range m {
+			if em, ok := raw.(policy.DeviceMetrics); ok {
+				out[k] = em
+			}
+		}
+		return out
+	}
+	return nil
+}
+
+func TestEmulationIsReappliedToSubsequentPageOps(t *testing.T) {
+	env := newTestEnv(t)
+	enableAllAdvanced(env)
+	env.ego.setHandler(emulationHandler(nil))
+	sid := env.createSession()
+	setViewportEmulation(t, env, sid)
+
+	// Page ops after set carry the stored emulation keyed by the actual target
+	// so the adapter can re-apply it inside each runtime round (ego-browser
+	// resets CDP overrides when the round's CDP session detaches).
+	if res := env.callTool("page_evaluate", map[string]any{"browser_session_id": sid, "expression": "1"}); res.IsError {
+		t.Fatalf("page_evaluate after set: %+v", res.StructuredContent)
+	}
+	call, ok := env.ego.last("page_evaluate")
+	if !ok {
+		t.Fatal("page_evaluate not called")
+	}
+	ems := emulationMap(call.Args["emulations"])
+	em, ok := ems["T1"]
+	if !ok || em.Width != 390 || em.Height != 844 || em.DeviceScaleFactor != 3 || !em.Mobile {
+		t.Errorf("page_evaluate emulations args = %#v, want T1 390x844@3 mobile", call.Args["emulations"])
+	}
+
+	// Read-only CDP queries also run under the active emulation.
+	if res := env.callTool("cdp_command", map[string]any{"browser_session_id": sid, "method": "Page.getLayoutMetrics", "params": map[string]any{}}); res.IsError {
+		t.Fatalf("Page.getLayoutMetrics after set: %+v", res.StructuredContent)
+	}
+	call, _ = env.ego.last("cdp")
+	if _, ok := emulationMap(call.Args["emulations"])["T1"]; !ok {
+		t.Errorf("read-only cdp did not carry emulation: %+v", call.Args)
+	}
+
+	// The clear command itself must not re-apply emulation before clearing.
+	if res := env.callTool("cdp_command", map[string]any{"browser_session_id": sid, "method": policy.CDPMethodClearDeviceMetrics, "params": map[string]any{}}); res.IsError {
+		t.Fatalf("clear device metrics: %+v", res.StructuredContent)
+	}
+	call, _ = env.ego.last("cdp")
+	if _, ok := call.Args["emulations"]; ok {
+		t.Errorf("clear cdp carried emulations: %+v", call.Args)
+	}
+
+	// Once cleared, later page ops no longer carry emulation.
+	if res := env.callTool("page_evaluate", map[string]any{"browser_session_id": sid, "expression": "2"}); res.IsError {
+		t.Fatalf("page_evaluate after clear: %+v", res.StructuredContent)
+	}
+	call, _ = env.ego.last("page_evaluate")
+	if len(emulationMap(call.Args["emulations"])) != 0 {
+		t.Errorf("page_evaluate carried emulation after clear: %+v", call.Args)
+	}
+
+	// Emulation is scoped to the actual target on which it was set.
+	selectTab(t, env, sid, "tab-a")
+	setViewportEmulation(t, env, sid)
+	if res := env.callTool("page_evaluate", map[string]any{"browser_session_id": sid, "expression": "3"}); res.IsError {
+		t.Fatalf("page_evaluate on tab-a: %+v", res.StructuredContent)
+	}
+	call, _ = env.ego.last("page_evaluate")
+	if ems := emulationMap(call.Args["emulations"]); ems["tab-a"].Width != 390 || call.Args["selected_tab"] != "tab-a" {
+		t.Errorf("tab-a page_evaluate args = %+v", call.Args)
+	}
+	selectTab(t, env, sid, "tab-b")
+	if res := env.callTool("page_evaluate", map[string]any{"browser_session_id": sid, "expression": "4"}); res.IsError {
+		t.Fatalf("page_evaluate on tab-b: %+v", res.StructuredContent)
+	}
+	call, _ = env.ego.last("page_evaluate")
+	ems = emulationMap(call.Args["emulations"])
+	if _, hasA := ems["tab-a"]; !hasA {
+		t.Errorf("stored tab-a emulation disappeared: %+v", call.Args)
+	}
+	if _, hasB := ems["tab-b"]; hasB {
+		t.Errorf("tab-b inherited tab-a emulation: %+v", call.Args)
+	}
+	selectTab(t, env, sid, "tab-a")
+	if res := env.callTool("page_evaluate", map[string]any{"browser_session_id": sid, "expression": "5"}); res.IsError {
+		t.Fatalf("page_evaluate back on tab-a: %+v", res.StructuredContent)
+	}
+	call, _ = env.ego.last("page_evaluate")
+	if _, ok := emulationMap(call.Args["emulations"])["tab-a"]; !ok {
+		t.Errorf("tab-a emulation was not restored after switching back: %+v", call.Args)
+	}
+}
+
+func TestEmulationFollowsActualTargetAcrossDefaultAndExplicitSelect(t *testing.T) {
+	t.Run("default_set_then_explicit_select_same_target_clear_and_handoff", func(t *testing.T) {
+		env := newTestEnv(t)
+		enableAllAdvanced(env)
+		env.ego.setHandler(emulationHandler(nil))
+		sid := env.createSession()
+		if sess, err := env.st.GetSession(sid); err != nil || sess.SelectedTab != "" {
+			t.Fatalf("new session selected tab = %q err=%v, want default", sess.SelectedTab, err)
+		}
+		setViewportEmulation(t, env, sid)
+		// Replay before explicit selection: the default tab resolved to actual target T1.
+		if res := env.callTool("page_evaluate", map[string]any{"browser_session_id": sid, "expression": "1"}); res.IsError {
+			t.Fatalf("page_evaluate default: %+v", res.StructuredContent)
+		}
+		call, _ := env.ego.last("page_evaluate")
+		if _, ok := emulationMap(call.Args["emulations"])["T1"]; !ok {
+			t.Fatalf("default tab emulation not keyed by actual target T1: %+v", call.Args["emulations"])
+		}
+		// Explicitly select the same physical tab: identity must not change.
+		selectTab(t, env, sid, "T1")
+		if res := env.callTool("page_evaluate", map[string]any{"browser_session_id": sid, "expression": "2"}); res.IsError {
+			t.Fatalf("page_evaluate after explicit select: %+v", res.StructuredContent)
+		}
+		call, _ = env.ego.last("page_evaluate")
+		if _, ok := emulationMap(call.Args["emulations"])["T1"]; !ok || call.Args["selected_tab"] != "T1" {
+			t.Fatalf("emulation lost after explicit select of same target: %+v", call.Args)
+		}
+
+		// Handoff on the same target must still clear it.
+		before := len(cdpCalls(env))
+		if res := env.callTool("handoff", map[string]any{"browser_session_id": sid, "reason": "user"}); res.IsError {
+			t.Fatalf("handoff: %+v", res.StructuredContent)
+		}
+		if len(cdpCalls(env)) != before+1 {
+			t.Fatalf("handoff cdp calls = %d, want %d", len(cdpCalls(env)), before+1)
+		}
+		last := cdpCalls(env)[len(cdpCalls(env))-1]
+		targets, _ := last.Args["emulation_targets"].(map[string]bool)
+		if skip, _ := last.Args["handoff_clear"].(bool); !skip || !targets["T1"] {
+			t.Errorf("handoff clear did not target actual id T1: %+v", last.Args)
+		}
+	})
+
+	t.Run("clear_after_default_set_and_explicit_select", func(t *testing.T) {
+		env := newTestEnv(t)
+		enableAllAdvanced(env)
+		env.ego.setHandler(emulationHandler(nil))
+		sid := env.createSession()
+		setViewportEmulation(t, env, sid)
+		selectTab(t, env, sid, "T1")
+		if res := env.callTool("cdp_command", map[string]any{
+			"browser_session_id": sid,
+			"method":             policy.CDPMethodClearDeviceMetrics,
+			"params":             map[string]any{},
+		}); res.IsError {
+			t.Fatalf("clear device metrics: %+v", res.StructuredContent)
+		}
+		if res := env.callTool("page_evaluate", map[string]any{"browser_session_id": sid, "expression": "3"}); res.IsError {
+			t.Fatalf("page_evaluate after clear: %+v", res.StructuredContent)
+		}
+		call, _ := env.ego.last("page_evaluate")
+		if len(emulationMap(call.Args["emulations"])) != 0 {
+			t.Errorf("emulation remained after explicit clear on same target: %+v", call.Args)
+		}
+	})
+
+	t.Run("switch_to_other_tab_and_back", func(t *testing.T) {
+		env := newTestEnv(t)
+		enableAllAdvanced(env)
+		env.ego.setHandler(emulationHandler(nil))
+		sid := env.createSession()
+		setViewportEmulation(t, env, sid)
+		// Switch away: target T2 must not inherit T1's emulation.
+		selectTab(t, env, sid, "T2")
+		if res := env.callTool("page_evaluate", map[string]any{"browser_session_id": sid, "expression": "4"}); res.IsError {
+			t.Fatalf("page_evaluate on T2: %+v", res.StructuredContent)
+		}
+		call, _ := env.ego.last("page_evaluate")
+		ems := emulationMap(call.Args["emulations"])
+		if _, ok := ems["T1"]; !ok {
+			t.Errorf("T1 emulation lost after switching to T2: %+v", ems)
+		}
+		if _, ok := ems["T2"]; ok {
+			t.Errorf("T2 inherited T1 emulation: %+v", ems)
+		}
+		// Clearing while on T2 must not drop T1's stored emulation.
+		if res := env.callTool("cdp_command", map[string]any{
+			"browser_session_id": sid,
+			"method":             policy.CDPMethodClearDeviceMetrics,
+			"params":             map[string]any{},
+		}); res.IsError {
+			t.Fatalf("clear on T2: %+v", res.StructuredContent)
+		}
+		// Handoff while on T2 must not attempt to clear T1.
+		before := len(cdpCalls(env))
+		if res := env.callTool("handoff", map[string]any{"browser_session_id": sid, "reason": "user"}); res.IsError {
+			t.Fatalf("handoff on T2: %+v", res.StructuredContent)
+		}
+		if len(cdpCalls(env)) != before {
+			t.Errorf("handoff on non-emulated T2 sent clear cdp call")
+		}
+
+		// Separately, switch back to T1 restores its emulation and handoff clears it.
+		env2 := newTestEnv(t)
+		enableAllAdvanced(env2)
+		env2.ego.setHandler(emulationHandler(nil))
+		sid2 := env2.createSession()
+		setViewportEmulation(t, env2, sid2)
+		selectTab(t, env2, sid2, "T2")
+		selectTab(t, env2, sid2, "T1")
+		if res := env2.callTool("page_evaluate", map[string]any{"browser_session_id": sid2, "expression": "5"}); res.IsError {
+			t.Fatalf("page_evaluate back on T1: %+v", res.StructuredContent)
+		}
+		call, _ = env2.ego.last("page_evaluate")
+		if _, ok := emulationMap(call.Args["emulations"])["T1"]; !ok {
+			t.Errorf("T1 emulation not restored after switching back: %+v", call.Args)
+		}
+		before2 := len(cdpCalls(env2))
+		if res := env2.callTool("handoff", map[string]any{"browser_session_id": sid2, "reason": "user"}); res.IsError {
+			t.Fatalf("handoff on T1: %+v", res.StructuredContent)
+		}
+		if len(cdpCalls(env2)) != before2+1 {
+			t.Errorf("handoff on restored T1 did not clear emulation")
+		}
+	})
+}
+
+func TestHandoffSkipsEmulationClearWhenNotSetBySession(t *testing.T) {
+	env := newTestEnv(t)
+	enableAllAdvanced(env)
+	sid := env.createSession()
+	if res := env.callTool("handoff", map[string]any{"browser_session_id": sid}); res.IsError {
+		t.Fatalf("handoff: %+v", res.StructuredContent)
+	}
+	if n := len(cdpCalls(env)); n != 0 {
+		t.Errorf("handoff sent %d cdp calls without session emulation, want 0", n)
+	}
+}
+
+func TestHandoffClearsEmulationSetOnCurrentTab(t *testing.T) {
+	env := newTestEnv(t)
+	enableAllAdvanced(env)
+	env.ego.setHandler(emulationHandler(nil))
+	sid := env.createSession()
+	setViewportEmulation(t, env, sid)
+	before := len(cdpCalls(env))
+
+	if res := env.callTool("handoff", map[string]any{"browser_session_id": sid}); res.IsError {
+		t.Fatalf("handoff: %+v", res.StructuredContent)
+	}
+	calls := cdpCalls(env)
+	if len(calls) != before+1 {
+		t.Fatalf("handoff cdp calls = %d, want %d", len(calls), before+1)
+	}
+	env.ego.mu.Lock()
+	tail := env.ego.calls[len(env.ego.calls)-2:]
+	env.ego.mu.Unlock()
+	if len(tail) != 2 || tail[0].Op != "cdp" || tail[1].Op != "handoff" {
+		t.Errorf("handoff sequence = %+v, want cdp clear before handoff", tail)
+	}
+	rawSteps, _ := json.Marshal(calls[len(calls)-1].Args["steps"])
+	var gotSteps []map[string]any
+	_ = json.Unmarshal(rawSteps, &gotSteps)
+	if len(gotSteps) != 1 || gotSteps[0]["method"] != policy.CDPMethodClearDeviceMetrics {
+		t.Errorf("handoff clear steps = %s", string(rawSteps))
+	}
+	sess, err := env.st.GetSession(sid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sess.State != "waiting_user" {
+		t.Errorf("session state = %q, want waiting_user", sess.State)
+	}
+	// Repeated handoff in waiting_user is idempotent and must not call cdp again.
+	if res := env.callTool("handoff", map[string]any{"browser_session_id": sid}); res.IsError {
+		t.Fatalf("idempotent handoff: %+v", res.StructuredContent)
+	}
+	if len(cdpCalls(env)) != len(calls) {
+		t.Errorf("idempotent handoff sent extra cdp calls")
+	}
+}
+
+func TestHandoffOnlyClearsCurrentTabEmulation(t *testing.T) {
+	env := newTestEnv(t)
+	enableAllAdvanced(env)
+	env.ego.setHandler(emulationHandler(nil))
+	sid := env.createSession()
+	selectTab(t, env, sid, "tab-a")
+	setViewportEmulation(t, env, sid)
+	selectTab(t, env, sid, "tab-b")
+	before := len(cdpCalls(env))
+	if res := env.callTool("handoff", map[string]any{"browser_session_id": sid}); res.IsError {
+		t.Fatalf("handoff: %+v", res.StructuredContent)
+	}
+	if len(cdpCalls(env)) != before {
+		t.Errorf("handoff cleared emulation while current tab was not the emulated tab")
+	}
+
+	// Switching back to the emulated tab makes it current again: handoff clears it.
+	env2 := newTestEnv(t)
+	enableAllAdvanced(env2)
+	env2.ego.setHandler(emulationHandler(nil))
+	sid2 := env2.createSession()
+	selectTab(t, env2, sid2, "tab-a")
+	setViewportEmulation(t, env2, sid2)
+	selectTab(t, env2, sid2, "tab-b")
+	selectTab(t, env2, sid2, "tab-a")
+	before2 := len(cdpCalls(env2))
+	if res := env2.callTool("handoff", map[string]any{"browser_session_id": sid2}); res.IsError {
+		t.Fatalf("handoff after switching back: %+v", res.StructuredContent)
+	}
+	if len(cdpCalls(env2)) != before2+1 {
+		t.Errorf("handoff after switching back to tab-a did not clear emulation")
+	}
+}
+
+func TestHandoffSkipsClearAfterExplicitClearOrTabClose(t *testing.T) {
+	env := newTestEnv(t)
+	enableAllAdvanced(env)
+	env.ego.setHandler(emulationHandler(nil))
+	sid := env.createSession()
+	setViewportEmulation(t, env, sid)
+	if res := env.callTool("cdp_command", map[string]any{
+		"browser_session_id": sid,
+		"method":             policy.CDPMethodClearDeviceMetrics,
+		"params":             map[string]any{},
+	}); res.IsError {
+		t.Fatalf("clear device metrics: %+v", res.StructuredContent)
+	}
+	before := len(cdpCalls(env))
+	if res := env.callTool("handoff", map[string]any{"browser_session_id": sid}); res.IsError {
+		t.Fatalf("handoff: %+v", res.StructuredContent)
+	}
+	if len(cdpCalls(env)) != before {
+		t.Errorf("handoff sent clear after explicit clear")
+	}
+
+	env2 := newTestEnv(t)
+	enableAllAdvanced(env2)
+	env2.ego.setHandler(emulationHandler(nil))
+	sid2 := env2.createSession()
+	selectTab(t, env2, sid2, "tab-a")
+	setViewportEmulation(t, env2, sid2)
+	if res := env2.callTool("tab_close", map[string]any{"browser_session_id": sid2, "tab_id": "tab-a"}); res.IsError {
+		t.Fatalf("tab_close: %+v", res.StructuredContent)
+	}
+	before2 := len(cdpCalls(env2))
+	if res := env2.callTool("handoff", map[string]any{"browser_session_id": sid2}); res.IsError {
+		t.Fatalf("handoff after tab close: %+v", res.StructuredContent)
+	}
+	if len(cdpCalls(env2)) != before2 {
+		t.Errorf("handoff sent clear after emulated tab was closed")
+	}
+}
+
+func TestHandoffContinuesWhenEmulationClearFails(t *testing.T) {
+	env := newTestEnv(t)
+	enableAllAdvanced(env)
+	env.ego.setHandler(emulationHandler(nil))
+	sid := env.createSession()
+	setViewportEmulation(t, env, sid)
+	before := len(cdpCalls(env))
+	env.ego.setHandler(emulationHandler(&ego.OpError{Code: "upstream_error", Message: "clear failed"}))
+
+	res := env.callTool("handoff", map[string]any{"browser_session_id": sid})
+	if res.IsError {
+		t.Fatalf("handoff must continue when clear fails: %+v", res.StructuredContent)
+	}
+	if len(cdpCalls(env)) != before+1 {
+		t.Errorf("handoff should attempt clear exactly once, got %d cdp calls", len(cdpCalls(env))-before)
+	}
+	if env.ego.count("handoff") != 1 {
+		t.Errorf("handoff op count = %d, want 1", env.ego.count("handoff"))
+	}
+	sess, err := env.st.GetSession(sid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sess.State != "waiting_user" {
+		t.Errorf("session state = %q, want waiting_user", sess.State)
+	}
+	if res.StructuredContent["state"] != "waiting_user" {
+		t.Errorf("handoff result = %+v", res.StructuredContent)
+	}
+
+	// After handoff the old emulation must not be resurrected on resume.
+	env.ego.setHandler(emulationHandler(nil))
+	rr := env.callTool("resume_request", map[string]any{"browser_session_id": sid, "reason": "continue"})
+	aid, _ := rr.StructuredContent["approval_id"].(string)
+	if aid == "" {
+		t.Fatalf("resume_request: %+v", rr.StructuredContent)
+	}
+	if _, _, terr := env.mgr.DecideApproval(context.Background(), aid, true); terr != nil {
+		t.Fatalf("approve: %v", terr)
+	}
+	if res := env.callTool("snapshot", map[string]any{"browser_session_id": sid}); res.IsError {
+		t.Fatalf("snapshot after resume: %+v", res.StructuredContent)
+	}
+	call, ok := env.ego.last("snapshot")
+	if !ok {
+		t.Fatal("snapshot op not called")
+	}
+	if len(emulationMap(call.Args["emulations"])) != 0 {
+		t.Errorf("emulation reapplied after failed handoff clear: %+v", call.Args)
 	}
 }
 

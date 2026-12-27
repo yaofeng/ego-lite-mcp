@@ -6,7 +6,7 @@ dir and ephemeral loopback port), then drives the real MCP entry:
   IPC profiles.list / keys.create -> MCP 2026-07-28 stateless tools/list ->
   session_create -> navigate -> snapshot -> click/fill -> real screenshot
   (PNG content verified via screenshots.get) -> advanced permissions enabled
-  (tools/list 22) -> page_evaluate, cdp_command, file_upload (setInputFiles via
+  (tools/list 23) -> page_evaluate, cdp_command (incl. viewport emulation), file_upload (setInputFiles via
   loopback testpage file input), file_download (waitForEvent+saveAs) ->
   handoff -> blocked navigation -> resume_request -> IPC
   approvals.decide(approve) -> snapshot_required -> fresh snapshot -> click ->
@@ -221,7 +221,7 @@ def main():
         client = MCPClient(url, token)
         _, listing = client.rpc("tools/list", {})
         names = [t["name"] for t in listing["result"]["tools"]]
-        assert len(names) == 18, f"default tools/list = {len(names)}"
+        assert len(names) == 19, f"default tools/list = {len(names)}"
         assert "page_evaluate" not in names
         ok("mcp.2026.tools/list", f"{len(names)} core tools, 0 advanced")
 
@@ -272,7 +272,7 @@ def main():
         adv_names = [t["name"] for t in listing["result"]["tools"]]
         for adv in ("page_evaluate", "cdp_command", "file_upload", "file_download"):
             assert adv in adv_names, f"missing advanced tool {adv}: {adv_names}"
-        assert len(adv_names) == 22, f"advanced tools/list = {len(adv_names)}"
+        assert len(adv_names) == 23, f"advanced tools/list = {len(adv_names)}"
         ok("mcp.advanced.tools/list", f"{len(adv_names)} tools (4 advanced)")
 
         # 3a. page_evaluate (string expression, real runtime accepts no 2nd arg).
@@ -281,7 +281,7 @@ def main():
         if not is_fake:
             assert res["structuredContent"].get("result") == 3, res["structuredContent"]
 
-        # 3b. cdp_command (whitelisted Browser.getVersion).
+        # 3b. cdp_command (whitelisted Browser.getVersion + viewport emulation).
         res = client.tool("cdp_command", {"browser_session_id": sid, "method": "Browser.getVersion", "params": {}})
         assert not res.get("isError"), res
         if not is_fake:
@@ -289,6 +289,40 @@ def main():
             cdp_steps = rc.get("steps") or []
             last_step = cdp_steps[-1] if cdp_steps else rc
             assert last_step.get("product"), res["structuredContent"]
+
+        def eval_viewport():
+            ev = client.tool("page_evaluate", {
+                "browser_session_id": sid,
+                "expression": "JSON.stringify({w:window.innerWidth,h:window.innerHeight,dpr:window.devicePixelRatio})",
+                "await_promise": True,
+            })
+            assert not ev.get("isError"), ev
+            value = ev["structuredContent"].get("result")
+            return json.loads(value) if isinstance(value, str) else value
+
+        baseline_vp = eval_viewport() if not is_fake else None
+        res = client.tool("cdp_command", {
+            "browser_session_id": sid,
+            "method": "Emulation.setDeviceMetricsOverride",
+            "params": {"width": 390, "height": 844, "deviceScaleFactor": 2, "mobile": True},
+        })
+        assert not res.get("isError"), res
+        if not is_fake:
+            vp = eval_viewport()
+            assert vp["w"] == 390 and vp["h"] == 844 and abs(vp["dpr"] - 2) < 0.01, f"emulation not applied: {vp} baseline={baseline_vp}"
+        # Invalid params are rejected before reaching the runtime.
+        res = client.tool("cdp_command", {
+            "browser_session_id": sid,
+            "method": "Emulation.setDeviceMetricsOverride",
+            "params": {"width": 0, "height": 844, "deviceScaleFactor": 2, "mobile": True},
+        })
+        assert res.get("isError") and res["structuredContent"]["error_code"] == "cdp_params_invalid", res
+        res = client.tool("cdp_command", {"browser_session_id": sid, "method": "Emulation.clearDeviceMetricsOverride", "params": {}})
+        assert not res.get("isError"), res
+        if not is_fake:
+            restored = eval_viewport()
+            assert restored == baseline_vp, f"emulation not cleared: {restored} baseline={baseline_vp}"
+        ok("mcp.advanced.cdp_emulation", f"baseline={baseline_vp}")
 
         # 3c. file_upload via loopback testpage file input.
         upload_dir = os.path.join(data_dir, "uploads")
@@ -321,6 +355,16 @@ def main():
         ok("mcp.advanced.four_tools", f"eval+cdp+upload({sc['name']},{sc['size_bytes']}B)+download({dl_name},{len(dl_bytes)}B)")
 
         # 4. handoff -> blocked -> resume_request -> user approval -> takeover.
+        # Set viewport emulation again so handoff's best-effort clear is exercised.
+        res = client.tool("cdp_command", {
+            "browser_session_id": sid,
+            "method": "Emulation.setDeviceMetricsOverride",
+            "params": {"width": 412, "height": 915, "deviceScaleFactor": 1.5, "mobile": True},
+        })
+        assert not res.get("isError"), res
+        if not is_fake:
+            vp = eval_viewport()
+            assert vp["w"] == 412 and vp["h"] == 915 and abs(vp["dpr"] - 1.5) < 0.01, f"emulation not applied before handoff: {vp}"
         res = client.tool("handoff", {"browser_session_id": sid, "reason": "e2e handoff"})
         assert not res.get("isError") and res["structuredContent"]["state"] == "waiting_user", res
         res = client.tool("navigate", {"browser_session_id": sid, "url": "http://127.0.0.1:%d/page2.html" % testpage_port})
@@ -346,6 +390,11 @@ def main():
         snap2 = res["structuredContent"]["snapshot_id"]
         res = client.tool("click", {"browser_session_id": sid, "selector": "#start-btn", "snapshot_id": snap2})
         assert not res.get("isError"), res
+        if not is_fake:
+            after_handoff = eval_viewport()
+            assert after_handoff["w"] != 412 and after_handoff["h"] != 915 and abs(after_handoff["dpr"] - 1.5) > 0.01, \
+                f"emulation still active after handoff: {after_handoff}"
+            assert after_handoff == baseline_vp, f"viewport not restored after handoff: {after_handoff} baseline={baseline_vp}"
         ok("mcp.resume+fresh_snapshot+click")
 
         # 5. session_close (clears session_cache screenshot), then audit check.
@@ -367,7 +416,7 @@ def main():
         assert status == 202, status
         _, listing = legacy.rpc("tools/list", {}, version="2025-06-18", session_id=legacy_sid)
         legacy_names = [t["name"] for t in listing["result"]["tools"]]
-        assert len(legacy_names) == 22, len(legacy_names)
+        assert len(legacy_names) == 23, len(legacy_names)
         req = urllib.request.Request(url, headers={"Authorization": "Bearer " + token,
                                                    "MCP-Protocol-Version": "2025-06-18",
                                                    "Mcp-Session-Id": legacy_sid}, method="DELETE")
@@ -417,8 +466,14 @@ def main():
         assert "redacted" in fill_row["params_redacted"].lower() or "chars" in fill_row["params_redacted"], fill_row["params_redacted"]
         eval_row = first_ok("page_evaluate")
         assert "sha256" in eval_row["params_redacted"].lower() and "1+2" not in eval_row["params_redacted"], eval_row["params_redacted"]
-        cdp_row = first_ok("cdp_command")
-        assert "Browser.getVersion" in cdp_row["params_redacted"], cdp_row["params_redacted"]
+        cdp_ok_rows = [r for r in by_tool["cdp_command"] if r.get("result_status") == "success"]
+        cdp_row = next((r for r in cdp_ok_rows if "Browser.getVersion" in r["params_redacted"]), None)
+        assert cdp_row, cdp_ok_rows
+        em_rows = [r for r in cdp_ok_rows if "Emulation.setDeviceMetricsOverride" in r["params_redacted"]]
+        assert em_rows, cdp_ok_rows
+        for r in em_rows:
+            assert '"params":' not in r["params_redacted"] and '"width":390' not in r["params_redacted"], r["params_redacted"]
+            assert '"deviceScaleFactor"' in r["params_redacted"], r["params_redacted"]
         up_row = first_ok("file_upload")
         assert "upload-sample.txt" in up_row["params_redacted"] and data_dir not in up_row["params_redacted"], up_row["params_redacted"]
         assert data_dir not in up_row.get("result_summary", ""), up_row.get("result_summary")

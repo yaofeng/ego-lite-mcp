@@ -71,6 +71,13 @@ type Manager struct {
 	callsMu sync.Mutex
 	active  map[string]map[*callToken]struct{}
 
+	// emulation tracks, per session, the device-metrics override this session
+	// set on each runtime-resolved target id. ego-browser resets CDP overrides
+	// when a nodejs round ends, so the adapter re-applies the stored metrics at
+	// the start of each later runtime round whose actual target matches.
+	emulationMu sync.Mutex
+	emulation   map[string]map[string]policy.DeviceMetrics
+
 	// OnSessionClosed is an optional hook (e.g. clear screenshot cache).
 	OnSessionClosed func(sessionID string)
 }
@@ -126,6 +133,7 @@ func NewManager(opts Options) *Manager {
 		onEvent:     opts.OnEvent,
 		locks:       map[string]*ctxLock{},
 		active:      map[string]map[*callToken]struct{}{},
+		emulation:   map[string]map[string]policy.DeviceMetrics{},
 	}
 }
 
@@ -499,6 +507,7 @@ func (m *Manager) RevokeKeySessions(ctx context.Context, keyID string) {
 		return
 	}
 	for _, s := range sessions {
+		m.forgetEmulation(s.ID)
 		switch s.State {
 		case StateClosed, StateRevoked:
 			continue

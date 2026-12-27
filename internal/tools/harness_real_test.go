@@ -435,6 +435,22 @@ func TestGeneratedScriptsAgainstSanitizedRuntimeSamples(t *testing.T) {
 				t.Errorf("Runtime.getHeapUsage result = %+v", r)
 			}
 		}},
+		{policy.CDPMethodSetDeviceMetrics, map[string]any{"width": 390, "height": 844, "deviceScaleFactor": 3, "mobile": true}, func(r map[string]any, log harnessLog, t *testing.T) {
+			c := lastByAPI(t, log, "page.cdp")
+			params, _ := c["params"].(map[string]any)
+			if c["method"] != policy.CDPMethodSetDeviceMetrics ||
+				params["width"] != float64(390) || params["height"] != float64(844) ||
+				params["deviceScaleFactor"] != float64(3) || params["mobile"] != true {
+				t.Errorf("set device metrics page.cdp call = %+v", c)
+			}
+		}},
+		{policy.CDPMethodClearDeviceMetrics, map[string]any{}, func(r map[string]any, log harnessLog, t *testing.T) {
+			c := lastByAPI(t, log, "page.cdp")
+			params, _ := c["params"].(map[string]any)
+			if c["method"] != policy.CDPMethodClearDeviceMetrics || len(params) != 0 {
+				t.Errorf("clear device metrics page.cdp call = %+v", c)
+			}
+		}},
 	}
 	for _, tc := range cdpCases {
 		t.Run("cdp_"+tc.method, func(t *testing.T) {
@@ -800,6 +816,250 @@ func TestGeneratedScriptsMultiTabSwitchReadWriteAndTargetClose(t *testing.T) {
 		}
 		if tabs := h.tabs(t, sid); len(tabs) != 1 {
 			t.Errorf("tabs mutated by invalid close: %+v", tabs)
+		}
+	})
+}
+
+func harnessEmulationByLabel(t *testing.T, h *harnessCtl, label string) any {
+	t.Helper()
+	b, err := os.ReadFile(h.stateFile)
+	if err != nil {
+		t.Fatalf("read harness state: %v", err)
+	}
+	var st struct {
+		Spaces map[string]map[string]any `json:"spaces"`
+	}
+	if err := json.Unmarshal(b, &st); err != nil {
+		t.Fatalf("parse harness state: %v", err)
+	}
+	for _, sp := range st.Spaces {
+		tabs, _ := sp["tabs"].([]any)
+		for _, raw := range tabs {
+			tm, _ := raw.(map[string]any)
+			if tm != nil && tm["label"] == label {
+				return tm["emulation"]
+			}
+		}
+	}
+	t.Fatalf("tab %q not found in harness state", label)
+	return nil
+}
+
+func harnessIndex(log harnessLog, api string, match func(map[string]any) bool) int {
+	for i, c := range log.Calls {
+		if c["api"] == api && (match == nil || match(c)) {
+			return i
+		}
+	}
+	return -1
+}
+
+func harnessCdpLog(t *testing.T, h *harnessCtl) []map[string]any {
+	t.Helper()
+	b, err := os.ReadFile(h.stateFile)
+	if err != nil {
+		t.Fatalf("read harness state: %v", err)
+	}
+	var st struct {
+		CdpLog []map[string]any `json:"cdpLog"`
+	}
+	if err := json.Unmarshal(b, &st); err != nil {
+		t.Fatalf("parse harness state: %v", err)
+	}
+	return st.CdpLog
+}
+
+func TestGeneratedScriptsEmulationHandoffAndTabScope(t *testing.T) {
+	t.Run("handoff_clears_emulation_set_on_current_tab", func(t *testing.T) {
+		h := newHarnessEnv(t, "")
+		sid := h.callOK(t, "session_create", nil)["session_id"].(string)
+		h.callOK(t, "cdp_command", map[string]any{
+			"browser_session_id": sid,
+			"method":             policy.CDPMethodSetDeviceMetrics,
+			"params":             map[string]any{"width": 390, "height": 844, "deviceScaleFactor": 3, "mobile": true},
+		})
+		if em := harnessEmulationByLabel(t, h, "p1"); em == nil {
+			t.Fatalf("set did not reach the runtime: emulation state is nil")
+		}
+		h.callOK(t, "handoff", map[string]any{"browser_session_id": sid, "reason": "user"})
+		cdpLog := harnessCdpLog(t, h)
+		if len(cdpLog) < 2 {
+			t.Fatalf("expected set and handoff clear cdp calls, got %+v", cdpLog)
+		}
+		last := cdpLog[len(cdpLog)-1]
+		if last["method"] != policy.CDPMethodClearDeviceMetrics || last["tab"] != "p1" {
+			t.Errorf("last cdp call before handoff = %+v, want clear on p1", last)
+		}
+		if em := harnessEmulationByLabel(t, h, "p1"); em != nil {
+			t.Errorf("handoff did not clear emulation on the current tab: %+v", em)
+		}
+	})
+
+	t.Run("handoff_skips_clear_when_current_tab_was_not_emulated", func(t *testing.T) {
+		h := newHarnessEnv(t, "")
+		sid := h.callOK(t, "session_create", nil)["session_id"].(string)
+		h.callOK(t, "cdp_command", map[string]any{
+			"browser_session_id": sid,
+			"method":             policy.CDPMethodSetDeviceMetrics,
+			"params":             map[string]any{"width": 390, "height": 844, "deviceScaleFactor": 3, "mobile": true},
+		})
+		h.callOK(t, "tab_new", map[string]any{"browser_session_id": sid, "url": "http://127.0.0.1:18080/tab2.html?title=TAB2"})
+		h.callOK(t, "handoff", map[string]any{"browser_session_id": sid, "reason": "user"})
+		for _, c := range harnessCdpLog(t, h) {
+			if c["method"] == policy.CDPMethodClearDeviceMetrics {
+				t.Errorf("handoff cleared emulation on a non-current tab: %+v", c)
+			}
+		}
+		if handoffIdx := harnessIndex(h.readLog(t), "task.handOff", nil); handoffIdx < 0 {
+			t.Errorf("handoff did not call task.handOff: %+v", h.readLog(t).Calls)
+		}
+	})
+
+	t.Run("reapplies_across_rounds_and_respects_tab_scope", func(t *testing.T) {
+		h := newHarnessEnv(t, "")
+		sid := h.callOK(t, "session_create", nil)["session_id"].(string)
+		h.callOK(t, "cdp_command", map[string]any{
+			"browser_session_id": sid,
+			"method":             policy.CDPMethodSetDeviceMetrics,
+			"params":             map[string]any{"width": 390, "height": 844, "deviceScaleFactor": 3, "mobile": true},
+		})
+		// Each ego-browser invocation resets Emulation overrides. The next
+		// snapshot round must re-apply the stored metrics before reading state.
+		h.callOK(t, "snapshot", map[string]any{"browser_session_id": sid})
+		log := h.readLog(t)
+		setIdx := harnessIndex(log, "page.cdp", func(c map[string]any) bool {
+			return c["method"] == policy.CDPMethodSetDeviceMetrics
+		})
+		snapIdx := harnessIndex(log, "page.snapshot", nil)
+		if setIdx < 0 || snapIdx < 0 || setIdx > snapIdx {
+			t.Fatalf("snapshot round missing re-applied emulation (set=%d snapshot=%d): %+v", setIdx, snapIdx, log.Calls)
+		}
+		params, _ := log.Calls[setIdx]["params"].(map[string]any)
+		if params["width"] != float64(390) || params["height"] != float64(844) ||
+			params["deviceScaleFactor"] != float64(3) || params["mobile"] != true {
+			t.Errorf("re-applied emulation params = %+v", params)
+		}
+
+		// A read-only cdp query also runs under the active emulation.
+		h.callOK(t, "cdp_command", map[string]any{"browser_session_id": sid, "method": "Page.getLayoutMetrics", "params": map[string]any{}})
+		log = h.readLog(t)
+		setIdx = harnessIndex(log, "page.cdp", func(c map[string]any) bool {
+			return c["method"] == policy.CDPMethodSetDeviceMetrics
+		})
+		queryIdx := harnessIndex(log, "page.cdp", func(c map[string]any) bool {
+			return c["method"] == "Page.getLayoutMetrics"
+		})
+		if setIdx < 0 || queryIdx < 0 || setIdx > queryIdx {
+			t.Errorf("read-only cdp did not run under emulation (set=%d query=%d): %+v", setIdx, queryIdx, log.Calls)
+		}
+
+		// Explicit clear drops the stored override; later rounds do not re-apply.
+		h.callOK(t, "cdp_command", map[string]any{"browser_session_id": sid, "method": policy.CDPMethodClearDeviceMetrics, "params": map[string]any{}})
+		log = h.readLog(t)
+		if setIdx = harnessIndex(log, "page.cdp", func(c map[string]any) bool {
+			return c["method"] == policy.CDPMethodSetDeviceMetrics
+		}); setIdx >= 0 {
+			t.Errorf("clear round unexpectedly re-applied emulation: %+v", log.Calls)
+		}
+		if em := harnessEmulationByLabel(t, h, "p1"); em != nil {
+			t.Errorf("explicit clear left emulation active: %+v", em)
+		}
+		h.callOK(t, "snapshot", map[string]any{"browser_session_id": sid})
+		if cdpCalls := callsByAPI(h.readLog(t), "page.cdp"); len(cdpCalls) != 0 {
+			t.Errorf("snapshot after clear still applied emulation: %+v", cdpCalls)
+		}
+
+		// Emulation is re-applied only on the tab where it was set.
+		h.callOK(t, "tab_select", map[string]any{"browser_session_id": sid, "tab_id": "T1"})
+		h.callOK(t, "cdp_command", map[string]any{
+			"browser_session_id": sid,
+			"method":             policy.CDPMethodSetDeviceMetrics,
+			"params":             map[string]any{"width": 412, "height": 915, "deviceScaleFactor": 1.5, "mobile": true},
+		})
+		h.callOK(t, "tab_new", map[string]any{"browser_session_id": sid, "url": "http://127.0.0.1:18080/tab2.html?title=TAB2"})
+		h.callOK(t, "snapshot", map[string]any{"browser_session_id": sid})
+		if cdpCalls := callsByAPI(h.readLog(t), "page.cdp"); len(cdpCalls) != 0 {
+			t.Errorf("snapshot on non-emulated tab applied emulation: %+v", cdpCalls)
+		}
+		h.callOK(t, "tab_select", map[string]any{"browser_session_id": sid, "tab_id": "T1"})
+		h.callOK(t, "snapshot", map[string]any{"browser_session_id": sid})
+		log = h.readLog(t)
+		setIdx = harnessIndex(log, "page.cdp", func(c map[string]any) bool {
+			return c["method"] == policy.CDPMethodSetDeviceMetrics
+		})
+		snapIdx = harnessIndex(log, "page.snapshot", nil)
+		if setIdx < 0 || snapIdx < 0 || setIdx > snapIdx {
+			t.Errorf("switching back to emulated tab did not re-apply before snapshot (set=%d snapshot=%d): %+v", setIdx, snapIdx, log.Calls)
+		}
+	})
+
+	t.Run("default_tab_emulation_follows_actual_target", func(t *testing.T) {
+		h := newHarnessEnv(t, "")
+		sid := h.callOK(t, "session_create", nil)["session_id"].(string)
+		// Set on the default tab (SelectedTab == ""), then explicitly select the
+		// same physical tab (T1): replay, clear and handoff must follow target T1.
+		h.callOK(t, "cdp_command", map[string]any{
+			"browser_session_id": sid,
+			"method":             policy.CDPMethodSetDeviceMetrics,
+			"params":             map[string]any{"width": 390, "height": 844, "deviceScaleFactor": 3, "mobile": true},
+		})
+		h.callOK(t, "tab_select", map[string]any{"browser_session_id": sid, "tab_id": "T1"})
+		h.callOK(t, "snapshot", map[string]any{"browser_session_id": sid})
+		log := h.readLog(t)
+		setIdx := harnessIndex(log, "page.cdp", func(c map[string]any) bool {
+			return c["method"] == policy.CDPMethodSetDeviceMetrics && c["tab"] == "p1"
+		})
+		snapIdx := harnessIndex(log, "page.snapshot", nil)
+		if setIdx < 0 || snapIdx < 0 || setIdx > snapIdx {
+			t.Fatalf("replay after default set + explicit select missing (set=%d snapshot=%d): %+v", setIdx, snapIdx, log.Calls)
+		}
+
+		// Switch to another tab: T1's emulation must not be applied to T2.
+		h.callOK(t, "tab_new", map[string]any{"browser_session_id": sid, "url": "http://127.0.0.1:18080/tab2.html?title=TAB2"})
+		h.callOK(t, "snapshot", map[string]any{"browser_session_id": sid})
+		if cdpCalls := callsByAPI(h.readLog(t), "page.cdp"); len(cdpCalls) != 0 {
+			t.Errorf("other tab inherited default-tab emulation: %+v", cdpCalls)
+		}
+
+		// Switching back to T1 restores its emulation.
+		h.callOK(t, "tab_select", map[string]any{"browser_session_id": sid, "tab_id": "T1"})
+		h.callOK(t, "snapshot", map[string]any{"browser_session_id": sid})
+		log = h.readLog(t)
+		setIdx = harnessIndex(log, "page.cdp", func(c map[string]any) bool {
+			return c["method"] == policy.CDPMethodSetDeviceMetrics && c["tab"] == "p1"
+		})
+		snapIdx = harnessIndex(log, "page.snapshot", nil)
+		if setIdx < 0 || snapIdx < 0 || setIdx > snapIdx {
+			t.Errorf("switching back to T1 did not re-apply default-tab emulation: %+v", log.Calls)
+		}
+
+		// Handoff while T1 is current clears it.
+		h.callOK(t, "handoff", map[string]any{"browser_session_id": sid, "reason": "user"})
+		cdpLog := harnessCdpLog(t, h)
+		if len(cdpLog) == 0 || cdpLog[len(cdpLog)-1]["method"] != policy.CDPMethodClearDeviceMetrics || cdpLog[len(cdpLog)-1]["tab"] != "p1" {
+			t.Errorf("handoff after explicit select did not clear T1: %+v", cdpLog)
+		}
+
+		// Explicit clear on the same target after default set + select must stop replay.
+		h2 := newHarnessEnv(t, "")
+		sid2 := h2.callOK(t, "session_create", nil)["session_id"].(string)
+		h2.callOK(t, "cdp_command", map[string]any{
+			"browser_session_id": sid2,
+			"method":             policy.CDPMethodSetDeviceMetrics,
+			"params":             map[string]any{"width": 390, "height": 844, "deviceScaleFactor": 3, "mobile": true},
+		})
+		h2.callOK(t, "tab_select", map[string]any{"browser_session_id": sid2, "tab_id": "T1"})
+		h2.callOK(t, "snapshot", map[string]any{"browser_session_id": sid2})
+		if cdpCalls := callsByAPI(h2.readLog(t), "page.cdp"); len(cdpCalls) == 0 || cdpCalls[0]["method"] != policy.CDPMethodSetDeviceMetrics {
+			t.Errorf("snapshot after default set + select did not replay: %+v", cdpCalls)
+		}
+		h2.callOK(t, "cdp_command", map[string]any{"browser_session_id": sid2, "method": policy.CDPMethodClearDeviceMetrics, "params": map[string]any{}})
+		if em := harnessEmulationByLabel(t, h2, "p1"); em != nil {
+			t.Errorf("explicit clear after default set + select left emulation active: %+v", em)
+		}
+		h2.callOK(t, "snapshot", map[string]any{"browser_session_id": sid2})
+		if cdpCalls := callsByAPI(h2.readLog(t), "page.cdp"); len(cdpCalls) != 0 {
+			t.Errorf("snapshot after explicit clear still replayed emulation: %+v", cdpCalls)
 		}
 	})
 }

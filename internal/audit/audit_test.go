@@ -66,6 +66,17 @@ func TestRedactParamsByTool(t *testing.T) {
 			t.Errorf("cdp redaction unexpected: %s", out)
 		}
 	})
+	t.Run("cdp_emulation_only_method_and_keys", func(t *testing.T) {
+		out := RedactParams("cdp_command", json.RawMessage(`{"browser_session_id":"s1","method":"Emulation.setDeviceMetricsOverride","params":{"width":390,"height":844,"deviceScaleFactor":2,"mobile":true}}`))
+		for _, leaked := range []string{"390", "844", `"mobile":true`, `"params":`} {
+			if strings.Contains(out, leaked) {
+				t.Errorf("emulation param value %q leaked: %s", leaked, out)
+			}
+		}
+		if !strings.Contains(out, `"method":"Emulation.setDeviceMetricsOverride"`) || !strings.Contains(out, `"param_keys":["deviceScaleFactor","height","mobile","width"]`) {
+			t.Errorf("emulation redaction unexpected: %s", out)
+		}
+	})
 	t.Run("file_upload_only_basename", func(t *testing.T) {
 		out := RedactParams("file_upload", json.RawMessage(`{"browser_session_id":"s1","local_path":"/secret/dir/private.pdf","selector":"#f"}`))
 		if strings.Contains(out, "/secret/dir") {
