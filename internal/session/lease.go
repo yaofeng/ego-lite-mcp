@@ -120,9 +120,9 @@ func (l *Lease) RunOp(ctx context.Context, op string, args map[string]any, timeo
 	if _, ok := args["selected_tab"]; !ok && l.Session.SelectedTab != "" {
 		args["selected_tab"] = l.Session.SelectedTab
 	}
-	if _, ok := args["emulation"]; !ok && l.emulationAppliesToOp(op, args) {
-		if metrics, active := l.currentEmulation(); active {
-			args["emulation"] = metrics
+	if _, ok := args["emulations"]; !ok && l.emulationAppliesToOp(op, args) {
+		if ems := l.emulationSnapshot(); len(ems) > 0 {
+			args["emulations"] = ems
 		}
 	}
 	opCtx, cancel := l.opContext(ctx)
@@ -171,11 +171,16 @@ func (l *Lease) emulationAppliesToOp(op string, args map[string]any) bool {
 }
 
 // MarkEmulationActive records that this session applied a device-metrics
-// override on its currently selected tab ("" denotes the runtime's active
-// default tab when no explicit tab has been selected).
-func (l *Lease) MarkEmulationActive(metrics policy.DeviceMetrics) {
+// override on the runtime target identified by targetID. The runtime resolves
+// the actual target regardless of whether it was the default active tab or an
+// explicitly selected tab. When a test/runtime response omits target_id, fall
+// back to the session's explicit selected tab (possibly "" for the default).
+func (l *Lease) MarkEmulationActive(targetID string, metrics policy.DeviceMetrics) {
 	if l == nil || l.m == nil || l.Session == nil {
 		return
+	}
+	if targetID == "" {
+		targetID = l.Session.SelectedTab
 	}
 	l.m.emulationMu.Lock()
 	defer l.m.emulationMu.Unlock()
@@ -184,14 +189,17 @@ func (l *Lease) MarkEmulationActive(metrics policy.DeviceMetrics) {
 		tabs = map[string]policy.DeviceMetrics{}
 		l.m.emulation[l.Session.ID] = tabs
 	}
-	tabs[l.Session.SelectedTab] = metrics
+	tabs[targetID] = metrics
 }
 
 // MarkEmulationCleared records that this session cleared a device-metrics
-// override on its currently selected tab.
-func (l *Lease) MarkEmulationCleared() {
+// override on the runtime target identified by targetID.
+func (l *Lease) MarkEmulationCleared(targetID string) {
 	if l == nil || l.m == nil || l.Session == nil {
 		return
+	}
+	if targetID == "" {
+		targetID = l.Session.SelectedTab
 	}
 	l.m.emulationMu.Lock()
 	defer l.m.emulationMu.Unlock()
@@ -199,27 +207,45 @@ func (l *Lease) MarkEmulationCleared() {
 	if tabs == nil {
 		return
 	}
-	delete(tabs, l.Session.SelectedTab)
+	delete(tabs, targetID)
 	if len(tabs) == 0 {
 		delete(l.m.emulation, l.Session.ID)
 	}
 }
 
-// EmulationActiveOnCurrentTab reports whether this session set device-metrics
-// emulation on its currently selected tab.
-func (l *Lease) EmulationActiveOnCurrentTab() bool {
-	_, ok := l.currentEmulation()
-	return ok
-}
-
-func (l *Lease) currentEmulation() (policy.DeviceMetrics, bool) {
+// emulationSnapshot returns a copy of the session's target-keyed emulation
+// overrides for injection into a runtime round.
+func (l *Lease) emulationSnapshot() map[string]policy.DeviceMetrics {
 	if l == nil || l.m == nil || l.Session == nil {
-		return policy.DeviceMetrics{}, false
+		return nil
 	}
 	l.m.emulationMu.Lock()
 	defer l.m.emulationMu.Unlock()
-	metrics, ok := l.m.emulation[l.Session.ID][l.Session.SelectedTab]
-	return metrics, ok
+	tabs := l.m.emulation[l.Session.ID]
+	if len(tabs) == 0 {
+		return nil
+	}
+	out := make(map[string]policy.DeviceMetrics, len(tabs))
+	for id, metrics := range tabs {
+		out[id] = metrics
+	}
+	return out
+}
+
+// EmulationActiveOnCurrentTab reports whether this session has any stored
+// device-metrics override that could apply to the current tab. With an
+// explicit selected tab the target id is checked directly; on the default tab
+// the runtime resolves the actual target per round.
+func (l *Lease) EmulationActiveOnCurrentTab() bool {
+	ems := l.emulationSnapshot()
+	if len(ems) == 0 {
+		return false
+	}
+	if sel := l.Session.SelectedTab; sel != "" {
+		_, ok := ems[sel]
+		return ok
+	}
+	return true
 }
 
 // NoteTabClosed removes emulation tracking for the closed tab (and for the
@@ -257,20 +283,63 @@ func (m *Manager) forgetEmulation(sessionID string) {
 	m.emulationMu.Unlock()
 }
 
-// clearEmulationBeforeHandoff best-effort clears device-metrics emulation on
-// the current tab when this session set it. Failures never block handoff. The
-// stored override is forgotten regardless of the clear result: once control is
-// handed to the user a later resume must not resurrect the old emulation.
-func (l *Lease) clearEmulationBeforeHandoff(ctx context.Context) {
-	if !l.EmulationActiveOnCurrentTab() {
+func (l *Lease) forgetAllEmulation() {
+	if l == nil || l.m == nil || l.Session == nil {
 		return
 	}
-	_, _ = l.RunOp(ctx, "cdp", map[string]any{
-		"steps":  []map[string]any{{"method": policy.CDPMethodClearDeviceMetrics, "params": map[string]any{}}},
-		"method": policy.CDPMethodClearDeviceMetrics,
-		"params": map[string]any{},
+	l.m.forgetEmulation(l.Session.ID)
+}
+
+// clearEmulationBeforeHandoff best-effort clears device-metrics emulation when
+// this session set it on the runtime target that is actually current. The
+// script only clears when the resolved target is in emulation_targets so a
+// default-tab setting is never applied to a different tab. Failures never
+// block handoff. Once control is handed to the user a later resume must not
+// resurrect emulation from the old session state.
+func (l *Lease) clearEmulationBeforeHandoff(ctx context.Context) {
+	ems := l.emulationSnapshot()
+	if len(ems) == 0 {
+		return
+	}
+	if sel := l.Session.SelectedTab; sel != "" {
+		if _, ok := ems[sel]; !ok {
+			return
+		}
+	}
+	targets := make(map[string]bool, len(ems))
+	for id := range ems {
+		targets[id] = true
+	}
+	res, terr := l.RunOp(ctx, "cdp", map[string]any{
+		"steps":             []map[string]any{{"method": policy.CDPMethodClearDeviceMetrics, "params": map[string]any{}}},
+		"method":            policy.CDPMethodClearDeviceMetrics,
+		"params":            map[string]any{},
+		"handoff_clear":     true,
+		"emulation_targets": targets,
 	}, l.m.egoTimeout)
-	l.MarkEmulationCleared()
+	if terr != nil {
+		l.forgetAllEmulation()
+		return
+	}
+	var out struct {
+		TargetID string `json:"target_id"`
+		Skipped  bool   `json:"skipped"`
+	}
+	if len(res.Data) > 0 {
+		_ = json.Unmarshal(res.Data, &out)
+	}
+	if out.Skipped {
+		return
+	}
+	target := out.TargetID
+	if target == "" {
+		target = l.Session.SelectedTab
+	}
+	if target != "" {
+		l.MarkEmulationCleared(target)
+	} else {
+		l.forgetAllEmulation()
+	}
 }
 
 // Handoff implements the handoff tool. Repeated calls in waiting_user are

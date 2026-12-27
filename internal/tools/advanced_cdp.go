@@ -64,13 +64,14 @@ func (r *Registry) toolCDPCommand(ctx context.Context, call Call, lease *session
 	if terr != nil {
 		return errorResult(terr)
 	}
+	targetID := cdpResultTargetID(res.Data)
 	switch cmd.Method {
 	case policy.CDPMethodSetDeviceMetrics:
 		if cmd.DeviceMetrics != nil {
-			lease.MarkEmulationActive(*cmd.DeviceMetrics)
+			lease.MarkEmulationActive(targetID, *cmd.DeviceMetrics)
 		}
 	case policy.CDPMethodClearDeviceMetrics:
-		lease.MarkEmulationCleared()
+		lease.MarkEmulationCleared(targetID)
 	}
 	if terr := lease.VerifyDomainsAfterAction(ctx); terr != nil {
 		return errorResult(terr)
@@ -83,6 +84,9 @@ func (r *Registry) toolCDPCommand(ctx context.Context, call Call, lease *session
 		if err := json.Unmarshal(res.Data, &result); err != nil {
 			return ErrorResult("upstream_protocol_error", "CDP result was not valid JSON")
 		}
+		if m, ok := result.(map[string]any); ok {
+			delete(m, "target_id")
+		}
 	} else {
 		result = map[string]any{}
 	}
@@ -92,4 +96,17 @@ func (r *Registry) toolCDPCommand(ctx context.Context, call Call, lease *session
 		"result":     result,
 		"size_bytes": len(res.Data),
 	})
+}
+
+func cdpResultTargetID(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var out struct {
+		TargetID string `json:"target_id"`
+	}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return ""
+	}
+	return out.TargetID
 }

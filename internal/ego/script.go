@@ -113,6 +113,23 @@ const scriptTemplate = `// Fixed EgoLite MCP adapter template. Arguments arrive 
       if (Array.isArray(pages) && idx >= 0 && pages[idx]) return pages[idx];
       return null;
     };
+    const tabTargetId = (tab) => {
+      if (!tab) return '';
+      for (const v of [tab.targetId, tab.id, tab.tabId, tab.label]) {
+        if (v !== undefined && v !== null && String(v) !== '') return String(v);
+      }
+      return '';
+    };
+    const pageTargetId = (page, fallback) => {
+      if (fallback) return fallback;
+      if (page) {
+        try {
+          const v = page.targetId;
+          if (v !== undefined && v !== null && String(v) !== '') return String(v);
+        } catch (e) {}
+      }
+      return '';
+    };
     const resolveCurrentPage = async (task, args) => {
       const tabs = await listTabs(task);
       const target = String((args && args.selected_tab) || '').trim();
@@ -129,19 +146,19 @@ const scriptTemplate = `// Fixed EgoLite MCP adapter template. Arguments arrive 
           e.code = 'tab_target_invalid';
           throw e;
         }
-        return p;
+        return { page: p, targetId: pageTargetId(p, tabTargetId(tab)) };
       }
       const active = tabs.find((t) => t && t.active);
       if (active) {
         try {
           const p = await pageFromTab(task, active, tabs);
-          if (p) return p;
+          if (p) return { page: p, targetId: pageTargetId(p, tabTargetId(active)) };
         } catch (e) {}
       }
       const pages = (task && typeof task.pages === 'function') ? await task.pages() : [];
-      if (Array.isArray(pages) && pages.length > 0) return pages[0];
-      if (task && task.page) return task.page;
-      return null;
+      if (Array.isArray(pages) && pages.length > 0) return { page: pages[0], targetId: pageTargetId(pages[0], '') };
+      if (task && task.page) return { page: task.page, targetId: pageTargetId(task.page, '') };
+      return { page: null, targetId: '' };
     };
     const pageUrl = async (page) => {
       if (!page) return '';
@@ -362,7 +379,8 @@ const scriptTemplate = `// Fixed EgoLite MCP adapter template. Arguments arrive 
             } else if (typeof task.newTab === 'function') {
               newPage = await task.newTab();
             } else {
-              newPage = await resolveCurrentPage(task, args);
+              const picked = await resolveCurrentPage(task, args);
+              newPage = picked ? picked.page : null;
             }
             if (!newPage) {
               const pages = (typeof task.pages === 'function') ? await task.pages() : [];
@@ -441,14 +459,20 @@ const scriptTemplate = `// Fixed EgoLite MCP adapter template. Arguments arrive 
             break;
           }
           default: {
-            const page = await resolveCurrentPage(task, args);
+            const current = await resolveCurrentPage(task, args);
+            const page = current ? current.page : null;
+            const targetId = (current && current.targetId) || '';
             if (!page) {
               const e = new Error('no active page in task space');
               e.code = 'upstream_error';
               throw e;
             }
-            if (args.emulation && typeof args.emulation === 'object' && !Array.isArray(args.emulation)) {
-              await page.cdp('Emulation.setDeviceMetricsOverride', args.emulation);
+            if (targetId && args.emulations && typeof args.emulations === 'object' && !Array.isArray(args.emulations) &&
+                Object.prototype.hasOwnProperty.call(args.emulations, targetId)) {
+              const em = args.emulations[targetId];
+              if (em && typeof em === 'object' && !Array.isArray(em)) {
+                await page.cdp('Emulation.setDeviceMetricsOverride', em);
+              }
             }
             switch (op) {
           case 'navigate':
@@ -522,6 +546,10 @@ const scriptTemplate = `// Fixed EgoLite MCP adapter template. Arguments arrive 
             data = await page.evaluate(args.expression);
             break;
           case 'cdp': {
+            if (args.handoff_clear && !(targetId && args.emulation_targets && Object.prototype.hasOwnProperty.call(args.emulation_targets, targetId))) {
+              data = { steps: [], target_id: targetId, skipped: true };
+              break;
+            }
             if (Array.isArray(args.steps)) {
               const results = [];
               for (const step of args.steps) {
@@ -559,7 +587,7 @@ const scriptTemplate = `// Fixed EgoLite MCP adapter template. Arguments arrive 
                 const out = await page.cdp(method, p);
                 results.push(Object.assign({ ok: true, method, selector: step.selector || null }, out || {}));
               }
-              data = { steps: results };
+              data = { steps: results, target_id: targetId };
             } else {
               const domains = Array.isArray(args.enable_domains) ? args.enable_domains : [];
               for (const d of domains) await enableCdpDomain(page, String(d));

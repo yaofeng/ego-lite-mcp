@@ -24,7 +24,7 @@
 
 ## 2. S2 / 追加规则落地
 
-- **CDP**：对外 11 个方法（9 个查询方法 + `Emulation.setDeviceMetricsOverride`/`Emulation.clearDeviceMetricsOverride`，`Network.getCookies` 已移除；PPY-69 方案 B 沿用 `cdp` 授权）；节点查询参数改为 `selector`（`nodeId` 被拒），在同一次 CLI 调用内按需启用 `DOM`/`CSS`/`Performance`（`CSS.enable` 前先 `DOM.enable`），并按选择器重新解析节点；不跨调用缓存 nodeId。视口模拟仅作用于设置时的当前标签页；真实 ego-browser 每轮结束会重置 CDP override，服务端按会话/标签页保存已校验参数并在后续页面操作前同一轮内重放，显式清除后停止重放；`handoff` 时仅当当前标签页由本会话设置过才 best-effort 清除，清除失败不阻断交接。`Runtime.evaluate` 等其他方法在到达运行时前被拒绝。
+- **CDP**：对外 11 个方法（9 个查询方法 + `Emulation.setDeviceMetricsOverride`/`Emulation.clearDeviceMetricsOverride`，`Network.getCookies` 已移除；PPY-69 方案 B 沿用 `cdp` 授权）；节点查询参数改为 `selector`（`nodeId` 被拒），在同一次 CLI 调用内按需启用 `DOM`/`CSS`/`Performance`（`CSS.enable` 前先 `DOM.enable`），并按选择器重新解析节点；不跨调用缓存 nodeId。视口模拟按运行时实际 target id 保存并仅作用于该 target（默认标签与显式选中同一物理标签共享 target id）；真实 ego-browser 每轮结束会重置 CDP override，服务端按会话/target 保存已校验参数并在后续页面操作前按实际当前 target 匹配重放（切换其他标签不重放/不清除，切回后恢复），显式清除后停止重放；`handoff` 时仅当当前实际 target 由本会话设置过才 best-effort 清除该 target，清除失败不阻断交接。`Runtime.evaluate` 等其他方法在到达运行时前被拒绝。
 - **文件上传**：先做绝对路径/UNC/设备路径/符号链接/普通文件/大小/根目录校验，再复制到 `<data_dir>/tmp/<request_id>/`（0600），把暂存路径交给运行时，调用结束删除暂存。
 - **文件下载**：运行时只写入每请求独立暂存目录；仅当调用成功、请求未取消且 Key 仍具 `file_download` 权限时，才原子重命名交付到 `<download_root>/<session_id>/<净化名>`；取消/超时/撤权不交付；迟到写入由定时清理移除；结果未知/撤权在结构化结果与审计摘要中如实标明（`request_canceled`、`underlying_transfer`、`delivered`）。
 - **批量与排队**：`batch_steps` 每一步执行前重新加载 Key 权限并校验 state/域名，撤权后当前步骤起立即被拒（`permission_denied`/`advanced_disabled`），后续步骤记 `skipped`；等待会话锁的调用在获得锁后重新鉴权，撤销/禁用会取消排队与在途调用。

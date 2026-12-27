@@ -72,9 +72,9 @@ type Manager struct {
 	active  map[string]map[*callToken]struct{}
 
 	// emulation tracks, per session, the device-metrics override this session
-	// set on each tab key. ego-browser resets CDP overrides when a nodejs round
-	// ends, so the adapter re-applies the stored metrics at the start of each
-	// later runtime round targeting that tab.
+	// set on each runtime-resolved target id. ego-browser resets CDP overrides
+	// when a nodejs round ends, so the adapter re-applies the stored metrics at
+	// the start of each later runtime round whose actual target matches.
 	emulationMu sync.Mutex
 	emulation   map[string]map[string]policy.DeviceMetrics
 

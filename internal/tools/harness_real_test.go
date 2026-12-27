@@ -992,6 +992,76 @@ func TestGeneratedScriptsEmulationHandoffAndTabScope(t *testing.T) {
 			t.Errorf("switching back to emulated tab did not re-apply before snapshot (set=%d snapshot=%d): %+v", setIdx, snapIdx, log.Calls)
 		}
 	})
+
+	t.Run("default_tab_emulation_follows_actual_target", func(t *testing.T) {
+		h := newHarnessEnv(t, "")
+		sid := h.callOK(t, "session_create", nil)["session_id"].(string)
+		// Set on the default tab (SelectedTab == ""), then explicitly select the
+		// same physical tab (T1): replay, clear and handoff must follow target T1.
+		h.callOK(t, "cdp_command", map[string]any{
+			"browser_session_id": sid,
+			"method":             policy.CDPMethodSetDeviceMetrics,
+			"params":             map[string]any{"width": 390, "height": 844, "deviceScaleFactor": 3, "mobile": true},
+		})
+		h.callOK(t, "tab_select", map[string]any{"browser_session_id": sid, "tab_id": "T1"})
+		h.callOK(t, "snapshot", map[string]any{"browser_session_id": sid})
+		log := h.readLog(t)
+		setIdx := harnessIndex(log, "page.cdp", func(c map[string]any) bool {
+			return c["method"] == policy.CDPMethodSetDeviceMetrics && c["tab"] == "p1"
+		})
+		snapIdx := harnessIndex(log, "page.snapshot", nil)
+		if setIdx < 0 || snapIdx < 0 || setIdx > snapIdx {
+			t.Fatalf("replay after default set + explicit select missing (set=%d snapshot=%d): %+v", setIdx, snapIdx, log.Calls)
+		}
+
+		// Switch to another tab: T1's emulation must not be applied to T2.
+		h.callOK(t, "tab_new", map[string]any{"browser_session_id": sid, "url": "http://127.0.0.1:18080/tab2.html?title=TAB2"})
+		h.callOK(t, "snapshot", map[string]any{"browser_session_id": sid})
+		if cdpCalls := callsByAPI(h.readLog(t), "page.cdp"); len(cdpCalls) != 0 {
+			t.Errorf("other tab inherited default-tab emulation: %+v", cdpCalls)
+		}
+
+		// Switching back to T1 restores its emulation.
+		h.callOK(t, "tab_select", map[string]any{"browser_session_id": sid, "tab_id": "T1"})
+		h.callOK(t, "snapshot", map[string]any{"browser_session_id": sid})
+		log = h.readLog(t)
+		setIdx = harnessIndex(log, "page.cdp", func(c map[string]any) bool {
+			return c["method"] == policy.CDPMethodSetDeviceMetrics && c["tab"] == "p1"
+		})
+		snapIdx = harnessIndex(log, "page.snapshot", nil)
+		if setIdx < 0 || snapIdx < 0 || setIdx > snapIdx {
+			t.Errorf("switching back to T1 did not re-apply default-tab emulation: %+v", log.Calls)
+		}
+
+		// Handoff while T1 is current clears it.
+		h.callOK(t, "handoff", map[string]any{"browser_session_id": sid, "reason": "user"})
+		cdpLog := harnessCdpLog(t, h)
+		if len(cdpLog) == 0 || cdpLog[len(cdpLog)-1]["method"] != policy.CDPMethodClearDeviceMetrics || cdpLog[len(cdpLog)-1]["tab"] != "p1" {
+			t.Errorf("handoff after explicit select did not clear T1: %+v", cdpLog)
+		}
+
+		// Explicit clear on the same target after default set + select must stop replay.
+		h2 := newHarnessEnv(t, "")
+		sid2 := h2.callOK(t, "session_create", nil)["session_id"].(string)
+		h2.callOK(t, "cdp_command", map[string]any{
+			"browser_session_id": sid2,
+			"method":             policy.CDPMethodSetDeviceMetrics,
+			"params":             map[string]any{"width": 390, "height": 844, "deviceScaleFactor": 3, "mobile": true},
+		})
+		h2.callOK(t, "tab_select", map[string]any{"browser_session_id": sid2, "tab_id": "T1"})
+		h2.callOK(t, "snapshot", map[string]any{"browser_session_id": sid2})
+		if cdpCalls := callsByAPI(h2.readLog(t), "page.cdp"); len(cdpCalls) == 0 || cdpCalls[0]["method"] != policy.CDPMethodSetDeviceMetrics {
+			t.Errorf("snapshot after default set + select did not replay: %+v", cdpCalls)
+		}
+		h2.callOK(t, "cdp_command", map[string]any{"browser_session_id": sid2, "method": policy.CDPMethodClearDeviceMetrics, "params": map[string]any{}})
+		if em := harnessEmulationByLabel(t, h2, "p1"); em != nil {
+			t.Errorf("explicit clear after default set + select left emulation active: %+v", em)
+		}
+		h2.callOK(t, "snapshot", map[string]any{"browser_session_id": sid2})
+		if cdpCalls := callsByAPI(h2.readLog(t), "page.cdp"); len(cdpCalls) != 0 {
+			t.Errorf("snapshot after explicit clear still replayed emulation: %+v", cdpCalls)
+		}
+	})
 }
 
 func TestProfileCreateOpAgainstSanitizedRuntimeSamples(t *testing.T) {
