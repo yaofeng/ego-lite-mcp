@@ -233,9 +233,12 @@ func (r *Registry) toolTabClose(ctx context.Context, call Call, lease *session.L
 	// called without an id, meaning the selected/active tab), clear the stored
 	// selection so subsequent page ops follow the runtime's remaining active
 	// tab. Closing a different tab keeps the selected target intact.
-	if a.TabID == "" || lease.Session.SelectedTab == "" ||
-		lease.Session.SelectedTab == closedID || lease.Session.SelectedTab == a.TabID ||
-		(td.Label != "" && lease.Session.SelectedTab == td.Label) {
+	prevSelected := lease.Session.SelectedTab
+	closingTrackedCurrent := a.TabID == "" || prevSelected == closedID || prevSelected == a.TabID ||
+		(td.Label != "" && prevSelected == td.Label)
+	lease.NoteTabClosed(prevSelected, closedID, a.TabID, td.Label, closingTrackedCurrent)
+	if a.TabID == "" || prevSelected == "" || prevSelected == closedID || prevSelected == a.TabID ||
+		(td.Label != "" && prevSelected == td.Label) {
 		lease.Session.SelectedTab = ""
 	}
 	lease.InvalidateSnapshot()

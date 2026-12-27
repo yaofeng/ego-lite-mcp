@@ -120,6 +120,11 @@ func (l *Lease) RunOp(ctx context.Context, op string, args map[string]any, timeo
 	if _, ok := args["selected_tab"]; !ok && l.Session.SelectedTab != "" {
 		args["selected_tab"] = l.Session.SelectedTab
 	}
+	if _, ok := args["emulation"]; !ok && l.emulationAppliesToOp(op, args) {
+		if metrics, active := l.currentEmulation(); active {
+			args["emulation"] = metrics
+		}
+	}
 	opCtx, cancel := l.opContext(ctx)
 	defer cancel()
 	res, opErr := l.m.ego.RunOp(opCtx, op, args, timeout, nil)
@@ -133,6 +138,141 @@ func (l *Lease) RunOp(ctx context.Context, op string, args map[string]any, timeo
 	return res, nil
 }
 
+// pageOps resolve or act on the session's current page and therefore need the
+// stored device-metrics override re-applied inside the runtime round.
+var pageOps = map[string]bool{
+	"navigate":      true,
+	"page_info":     true,
+	"snapshot":      true,
+	"click":         true,
+	"fill":          true,
+	"wait_for":      true,
+	"extract":       true,
+	"screenshot":    true,
+	"page_evaluate": true,
+	"cdp":           true,
+	"upload":        true,
+	"download":      true,
+}
+
+func (l *Lease) emulationAppliesToOp(op string, args map[string]any) bool {
+	if !pageOps[op] {
+		return false
+	}
+	if op == "cdp" {
+		// The explicit set/clear commands themselves establish the round's
+		// final override; re-applying the previous metrics first is pointless
+		// and could turn a clear command into two CDP calls.
+		if method, _ := args["method"].(string); method == policy.CDPMethodSetDeviceMetrics || method == policy.CDPMethodClearDeviceMetrics {
+			return false
+		}
+	}
+	return true
+}
+
+// MarkEmulationActive records that this session applied a device-metrics
+// override on its currently selected tab ("" denotes the runtime's active
+// default tab when no explicit tab has been selected).
+func (l *Lease) MarkEmulationActive(metrics policy.DeviceMetrics) {
+	if l == nil || l.m == nil || l.Session == nil {
+		return
+	}
+	l.m.emulationMu.Lock()
+	defer l.m.emulationMu.Unlock()
+	tabs := l.m.emulation[l.Session.ID]
+	if tabs == nil {
+		tabs = map[string]policy.DeviceMetrics{}
+		l.m.emulation[l.Session.ID] = tabs
+	}
+	tabs[l.Session.SelectedTab] = metrics
+}
+
+// MarkEmulationCleared records that this session cleared a device-metrics
+// override on its currently selected tab.
+func (l *Lease) MarkEmulationCleared() {
+	if l == nil || l.m == nil || l.Session == nil {
+		return
+	}
+	l.m.emulationMu.Lock()
+	defer l.m.emulationMu.Unlock()
+	tabs := l.m.emulation[l.Session.ID]
+	if tabs == nil {
+		return
+	}
+	delete(tabs, l.Session.SelectedTab)
+	if len(tabs) == 0 {
+		delete(l.m.emulation, l.Session.ID)
+	}
+}
+
+// EmulationActiveOnCurrentTab reports whether this session set device-metrics
+// emulation on its currently selected tab.
+func (l *Lease) EmulationActiveOnCurrentTab() bool {
+	_, ok := l.currentEmulation()
+	return ok
+}
+
+func (l *Lease) currentEmulation() (policy.DeviceMetrics, bool) {
+	if l == nil || l.m == nil || l.Session == nil {
+		return policy.DeviceMetrics{}, false
+	}
+	l.m.emulationMu.Lock()
+	defer l.m.emulationMu.Unlock()
+	metrics, ok := l.m.emulation[l.Session.ID][l.Session.SelectedTab]
+	return metrics, ok
+}
+
+// NoteTabClosed removes emulation tracking for the closed tab (and for the
+// previously selected/default tab when it was the one closed).
+func (l *Lease) NoteTabClosed(prevSelected, closedID, requestedID, label string, closingCurrent bool) {
+	if l == nil || l.m == nil || l.Session == nil {
+		return
+	}
+	l.m.emulationMu.Lock()
+	defer l.m.emulationMu.Unlock()
+	tabs := l.m.emulation[l.Session.ID]
+	if len(tabs) == 0 {
+		return
+	}
+	for key := range tabs {
+		switch {
+		case key != "" && key == closedID:
+			delete(tabs, key)
+		case requestedID != "" && key == requestedID:
+			delete(tabs, key)
+		case label != "" && key == label:
+			delete(tabs, key)
+		case closingCurrent && key == prevSelected:
+			delete(tabs, key)
+		}
+	}
+	if len(tabs) == 0 {
+		delete(l.m.emulation, l.Session.ID)
+	}
+}
+
+func (m *Manager) forgetEmulation(sessionID string) {
+	m.emulationMu.Lock()
+	delete(m.emulation, sessionID)
+	m.emulationMu.Unlock()
+}
+
+// clearEmulationBeforeHandoff best-effort clears device-metrics emulation on
+// the current tab when this session set it. Failures never block handoff. The
+// stored override is forgotten regardless of the clear result: once control is
+// handed to the user a later resume must not resurrect the old emulation.
+func (l *Lease) clearEmulationBeforeHandoff(ctx context.Context) {
+	if !l.EmulationActiveOnCurrentTab() {
+		return
+	}
+	_, _ = l.RunOp(ctx, "cdp", map[string]any{
+		"steps":  []map[string]any{{"method": policy.CDPMethodClearDeviceMetrics, "params": map[string]any{}}},
+		"method": policy.CDPMethodClearDeviceMetrics,
+		"params": map[string]any{},
+	}, l.m.egoTimeout)
+	l.MarkEmulationCleared()
+}
+
 // Handoff implements the handoff tool. Repeated calls in waiting_user are
 // idempotent.
 func (l *Lease) Handoff(ctx context.Context, reason string) *policy.ToolError {
@@ -144,6 +284,9 @@ func (l *Lease) Handoff(ctx context.Context, reason string) *policy.ToolError {
 	default:
 		return policy.ToolErr("session_not_active", "handoff requires an active session")
 	}
+	// Restore the viewport for the user when this session set emulation on the
+	// current tab. Best effort: clear errors are ignored and handoff continues.
+	l.clearEmulationBeforeHandoff(ctx)
 	opCtx, cancel := l.opContext(ctx)
 	defer cancel()
 	res, opErr := l.m.ego.RunOp(opCtx, "handoff", map[string]any{
@@ -211,6 +354,7 @@ func (l *Lease) Close(ctx context.Context) *policy.ToolError {
 		l.Session.SnapshotID = ""
 		l.Session.ClosedAt = &now
 		l.Session.UpdatedAt = now
+		l.m.forgetEmulation(l.Session.ID)
 		return nil
 	case StateActive, StateDomainBlocked:
 		opCtx, cancel := l.opContext(ctx)
@@ -237,6 +381,7 @@ func (l *Lease) Close(ctx context.Context) *policy.ToolError {
 	l.Session.SnapshotID = ""
 	l.Session.ClosedAt = &now
 	l.Session.UpdatedAt = now
+	l.m.forgetEmulation(l.Session.ID)
 	return nil
 }
 

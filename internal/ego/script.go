@@ -447,6 +447,9 @@ const scriptTemplate = `// Fixed EgoLite MCP adapter template. Arguments arrive 
               e.code = 'upstream_error';
               throw e;
             }
+            if (args.emulation && typeof args.emulation === 'object' && !Array.isArray(args.emulation)) {
+              await page.cdp('Emulation.setDeviceMetricsOverride', args.emulation);
+            }
             switch (op) {
           case 'navigate':
             await page.goto(args.url);
@@ -549,6 +552,9 @@ const scriptTemplate = `// Fixed EgoLite MCP adapter template. Arguments arrive 
                   if (typeof step.depth === 'number') p.depth = step.depth;
                 } else if (typeof step.depth === 'number') {
                   p.depth = step.depth;
+                }
+                if (step.params && typeof step.params === 'object' && !Array.isArray(step.params)) {
+                  for (const k of Object.keys(step.params)) p[k] = step.params[k];
                 }
                 const out = await page.cdp(method, p);
                 results.push(Object.assign({ ok: true, method, selector: step.selector || null }, out || {}));

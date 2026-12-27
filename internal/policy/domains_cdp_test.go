@@ -91,7 +91,8 @@ func TestCDPWhitelist(t *testing.T) {
 	methods := CDPWhitelistMethods()
 	want := []string{
 		"Browser.getVersion", "CSS.getComputedStyleForNode", "DOM.describeNode",
-		"DOM.getBoxModel", "DOM.getDocument", "Page.getLayoutMetrics",
+		"DOM.getBoxModel", "DOM.getDocument", "Emulation.clearDeviceMetricsOverride",
+		"Emulation.setDeviceMetricsOverride", "Page.getLayoutMetrics",
 		"Page.getNavigationHistory", "Performance.getMetrics", "Runtime.getHeapUsage",
 	}
 	if strings.Join(methods, ",") != strings.Join(want, ",") {
@@ -116,6 +117,12 @@ func TestCDPWhitelist(t *testing.T) {
 		{"CSS.getComputedStyleForNode", `{"selector":"#first"}`},
 		{"Performance.getMetrics", `{}`},
 		{"Runtime.getHeapUsage", `{}`},
+		{"Emulation.setDeviceMetricsOverride", `{"width":390,"height":844,"deviceScaleFactor":3,"mobile":true}`},
+		{"Emulation.setDeviceMetricsOverride", `{"width":1280,"height":720,"deviceScaleFactor":1,"mobile":false}`},
+		{"Emulation.setDeviceMetricsOverride", `{"width":1,"height":4096,"deviceScaleFactor":0.5,"mobile":true}`},
+		{"Emulation.setDeviceMetricsOverride", `{"width":4096,"height":1,"deviceScaleFactor":4,"mobile":false}`},
+		{"Emulation.clearDeviceMetricsOverride", `{}`},
+		{"Emulation.clearDeviceMetricsOverride", ``},
 	}
 	for _, tc := range valid {
 		if _, err := ValidateCDP(tc.method, []byte(tc.params)); err != nil {
@@ -128,7 +135,10 @@ func TestCDPWhitelist(t *testing.T) {
 		"Page.captureScreenshot", "Network.getAllCookies", "Network.getCookies",
 		"Network.setCookie", "Network.deleteCookies", "Network.clearBrowserCookies",
 		"Fetch.enable", "Target.getTargets", "Target.createTarget", "Browser.close",
-		"Debugger.enable", "Input.dispatchMouseEvent", "Emulation.setDeviceMetricsOverride",
+		"Debugger.enable", "Input.dispatchMouseEvent", "Emulation.setTouchEmulationEnabled",
+		"Emulation.setUserAgentOverride", "Emulation.setEmulatedMedia", "Emulation.resetPageScaleFactor",
+		"emulation.setDeviceMetricsOverride", "Emulation.setDeviceMetricsOverride ",
+		"Emulation.clearDeviceMetricsOverride\n",
 		"Storage.getCookies", "DOM.setAttributeValue", "DOM.removeNode", "CSS.setStyleTexts",
 		"dom.describeNode", " Dom.describeNode", "Dom.describeNode", "DOM.describeNode ",
 		"DOM.describeNode\n", "",
@@ -158,6 +168,33 @@ func TestCDPWhitelist(t *testing.T) {
 		{"CSS.getComputedStyleForNode", `{}`},
 		{"CSS.getComputedStyleForNode", `{"selector":"#a","extra":true}`},
 		{"Runtime.getHeapUsage", `{"x":1}`},
+		{"Emulation.setDeviceMetricsOverride", `{}`},
+		{"Emulation.setDeviceMetricsOverride", `{"width":390,"height":844,"deviceScaleFactor":3}`},
+		{"Emulation.setDeviceMetricsOverride", `{"height":844,"deviceScaleFactor":3,"mobile":true}`},
+		{"Emulation.setDeviceMetricsOverride", `{"width":390,"deviceScaleFactor":3,"mobile":true}`},
+		{"Emulation.setDeviceMetricsOverride", `{"width":390,"height":844,"mobile":true}`},
+		{"Emulation.setDeviceMetricsOverride", `{"width":0,"height":844,"deviceScaleFactor":3,"mobile":true}`},
+		{"Emulation.setDeviceMetricsOverride", `{"width":-1,"height":844,"deviceScaleFactor":3,"mobile":true}`},
+		{"Emulation.setDeviceMetricsOverride", `{"width":4097,"height":844,"deviceScaleFactor":3,"mobile":true}`},
+		{"Emulation.setDeviceMetricsOverride", `{"width":390.5,"height":844,"deviceScaleFactor":3,"mobile":true}`},
+		{"Emulation.setDeviceMetricsOverride", `{"width":"390","height":844,"deviceScaleFactor":3,"mobile":true}`},
+		{"Emulation.setDeviceMetricsOverride", `{"width":390,"height":0,"deviceScaleFactor":3,"mobile":true}`},
+		{"Emulation.setDeviceMetricsOverride", `{"width":390,"height":-1,"deviceScaleFactor":3,"mobile":true}`},
+		{"Emulation.setDeviceMetricsOverride", `{"width":390,"height":4097,"deviceScaleFactor":3,"mobile":true}`},
+		{"Emulation.setDeviceMetricsOverride", `{"width":390,"height":844,"deviceScaleFactor":0,"mobile":true}`},
+		{"Emulation.setDeviceMetricsOverride", `{"width":390,"height":844,"deviceScaleFactor":-1,"mobile":true}`},
+		{"Emulation.setDeviceMetricsOverride", `{"width":390,"height":844,"deviceScaleFactor":4.1,"mobile":true}`},
+		{"Emulation.setDeviceMetricsOverride", `{"width":390,"height":844,"deviceScaleFactor":"3","mobile":true}`},
+		{"Emulation.setDeviceMetricsOverride", `{"width":390,"height":844,"deviceScaleFactor":3,"mobile":"true"}`},
+		{"Emulation.setDeviceMetricsOverride", `{"width":390,"height":844,"deviceScaleFactor":3,"mobile":1}`},
+		{"Emulation.setDeviceMetricsOverride", `{"width":390,"height":844,"deviceScaleFactor":3,"mobile":true,"screenWidth":390}`},
+		{"Emulation.setDeviceMetricsOverride", `{"width":390,"height":844,"deviceScaleFactor":3,"mobile":true,"screenOrientation":{"type":"portraitPrimary","angle":0}}`},
+		{"Emulation.setDeviceMetricsOverride", `{"width":390,"height":844,"deviceScaleFactor":3,"mobile":true,"viewport":{"x":0,"y":0,"width":390,"height":844,"scale":1}}`},
+		{"Emulation.setDeviceMetricsOverride", `{"width":390,"height":844,"deviceScaleFactor":3,"mobile":true,"selector":"#a"}`},
+		{"Emulation.setDeviceMetricsOverride", `[]`},
+		{"Emulation.clearDeviceMetricsOverride", `{"foo":1}`},
+		{"Emulation.clearDeviceMetricsOverride", `{"width":390}`},
+		{"Emulation.clearDeviceMetricsOverride", `[]`},
 	}
 	for _, tc := range invalidParams {
 		if _, err := ValidateCDP(tc.method, []byte(tc.params)); err == nil || err.Code != "cdp_params_invalid" {

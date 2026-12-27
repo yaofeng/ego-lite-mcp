@@ -16,6 +16,9 @@
 //   - CDP requires DOM/CSS/Performance enable first; DOM.querySelector is not
 //     available, DOM.getDocument returns a node tree that must be traversed
 //   - page.screenshot() returns a PNG file path string
+//   - Emulation device-metrics overrides are CDP-session scoped: they take
+//     effect within the round and are reset when the round ends (each CLI
+//     invocation starts with no override), matching real ego-browser 0.6.5.x
 //   - download uses waitForEvent('download') + saveAs(path)
 //   - each tab has independent page URL/title/click/fill state; closing one
 //     tab leaves other tabs intact
@@ -51,6 +54,11 @@ if (!state.profiles || !Array.isArray(state.profiles) || state.profiles.length =
 if (!state.nextProfileId) state.nextProfileId = 1;
 if (!state.spaces) state.spaces = {};
 if (!state.nextSpaceId) state.nextSpaceId = 101;
+// A new nodejs round opens a fresh CDP session: real ego-browser drops any
+// Emulation override from the previous round, so start each invocation clean.
+for (const sp of Object.values(state.spaces)) {
+  for (const t of ((sp && sp.tabs) || [])) t.emulation = null;
+}
 
 const calls = [];
 function rec(api, extra) {
@@ -256,6 +264,8 @@ function makePage(space, tab) {
     },
     cdp: async (method, params) => {
       rec('page.cdp', { tab: tab.label, method, params: params === undefined ? null : params });
+      if (!Array.isArray(state.cdpLog)) state.cdpLog = [];
+      state.cdpLog.push({ tab: tab.label, method, params: params === undefined ? null : params });
       if (!method || typeof method !== 'string') throw new Error('cdp method must be a non-empty string');
       if (method === 'DOM.enable') { enabled.add('DOM'); return {}; }
       if (method === 'CSS.enable') {
@@ -292,6 +302,18 @@ function makePage(space, tab) {
       if (method === 'Page.getLayoutMetrics') return { cssLayoutViewport: { clientWidth: 800, clientHeight: 600 }, cssContentSize: { width: 800, height: 1200 } };
       if (method === 'Page.getNavigationHistory') return { currentIndex: 0, entries: [{ id: 1, url: tab.url || 'about:blank', title: tab.title || '' }] };
       if (method === 'Runtime.getHeapUsage') return { usedSize: 1024, totalSize: 4096 };
+      if (method === 'Emulation.setDeviceMetricsOverride') {
+        const p = params || {};
+        if (!Number.isInteger(p.width) || !Number.isInteger(p.height) || typeof p.deviceScaleFactor !== 'number' || typeof p.mobile !== 'boolean') {
+          throw new Error('Invalid parameters');
+        }
+        tab.emulation = { width: p.width, height: p.height, deviceScaleFactor: p.deviceScaleFactor, mobile: p.mobile };
+        return {};
+      }
+      if (method === 'Emulation.clearDeviceMetricsOverride') {
+        tab.emulation = null;
+        return {};
+      }
       throw new Error("'" + method + "' wasn't found");
     }
   };

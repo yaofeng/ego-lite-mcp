@@ -24,7 +24,7 @@ EgoLite MCP 是一个面向 **Harness（自动化测试 Agent / 编码 Agent）*
 ## 核心能力与边界
 
 - **真实浏览器 E2E 测试**：Harness 通过 MCP 工具在 ego-lite 浏览器中完成会话创建、导航、快照、点击、填写、等待、文本/链接/表格提取、截图、多标签管理、批量步骤；页面运行在真实浏览器环境，可复用本机 ego-lite Profile 的登录态。
-- **可选高级能力**：按 API Key 显式授权后，可使用页面脚本求值（`page_evaluate`）、9 个白名单 CDP 查询（`cdp_command`）、受限文件上传（`file_upload`）与下载（`file_download`）。
+- **可选高级能力**：按 API Key 显式授权后，可使用页面脚本求值（`page_evaluate`）、白名单 CDP 查询与设备视口模拟（`cdp_command`，11 个白名单方法）、受限文件上传（`file_upload`）与下载（`file_download`）。
 - **内置安全治理**：API Key → 运行时 Profile → Task Space 会话隔离；Key 级 scopes 与高级能力开关；`allowed_domains` 域名白名单；脱敏审计与保留期；全局暂停；人工接管审批。
 - **内网穿透**：桌面端可配置并启停内嵌官方 frps（`fatedier/frp v0.72.1`，默认关闭）；MCP 工具 `frp_access_info` 返回已生效的接入地址、允许端口范围、认证/TLS 参数与可直接使用的 frpc TOML 配置（明文 Token 需 Key 具备 `frp_credentials` 高级能力）。Harness 可据此在测试环境启动 frpc，按需把内网服务端口暴露给 ego-lite 浏览器访问。
 - **桌面端管理**：配置监听、创建/轮换/撤销 Key、管理 frps 与接入地址、查看实时请求记录/截图/会话、显式审批用户接管恢复。
@@ -160,7 +160,7 @@ codex mcp list --json
 - **核心 scope（5 个）**：`session`、`read`、`action`、`batch`、`handoff`（默认新 Key 全开）。
 - **高级能力（5 个，默认关闭，开启需 `advanced_ack=true`）**：
   - `page_script` → `page_evaluate`：执行页面表达式/脚本，10 秒超时，结果 >256 KiB 返回 `result_too_large`；审计仅存表达式哈希/长度与结果哈希/字节数。
-  - `cdp` → `cdp_command`：仅允许 9 个白名单 CDP 方法，参数 ≤16 KiB、结果 ≤256 KiB。
+  - `cdp` → `cdp_command`：仅允许 11 个白名单 CDP 方法（9 个查询方法 + `Emulation.setDeviceMetricsOverride`/`Emulation.clearDeviceMetricsOverride` 设备视口模拟），参数 ≤16 KiB、结果 ≤256 KiB；交接（`handoff`）时若当前标签页由本会话设置了视口模拟会先 best-effort 清除，清除失败不影响交接。
   - `file_upload` → `file_upload`：仅允许 `upload_roots` 内的普通文件，每次调用复制为独立暂存副本（0600）并在调用后清理。
   - `file_download` → `file_download`：只交付到 `download_root/<session_id>/`，每次请求独立暂存；成功、未取消且交付前权限仍有效才原子交付。
   - `frp_credentials`：不解锁新工具，只决定核心读工具 `frp_access_info` 是否返回明文接入 Token 与完整 `config_toml`。
@@ -265,11 +265,11 @@ codex mcp list --json
 | 工具 | 高级能力 | 主要参数 | 说明 / 限制 |
 | --- | --- | --- | --- |
 | `page_evaluate` | `page_script` | `browser_session_id`, `expression`, 可选 `await_promise` | 执行单一字符串表达式；10 秒超时；结果 >256 KiB 返回 `result_too_large`；审计仅存哈希与字节数 |
-| `cdp_command` | `cdp` | `browser_session_id`, `method`, 可选 `params` | 仅 9 个白名单方法；`params` 仅允许方法声明字段（`selector` 1..512 字符、`depth` 0..10；其他字段如 `pierce`/`nodeId` 会被拒绝），参数 ≤16 KiB，结果 ≤256 KiB |
+| `cdp_command` | `cdp` | `browser_session_id`, `method`, 可选 `params` | 仅 11 个白名单方法；`params` 仅允许方法声明字段（`selector` 1..512 字符、`depth` 0..10；`Emulation.setDeviceMetricsOverride` 仅 `width`/`height` 1..4096、`deviceScaleFactor` (0,4]、`mobile`；`Emulation.clearDeviceMetricsOverride` 仅 `{}`；其他字段如 `pierce`/`nodeId` 会被拒绝），参数 ≤16 KiB，结果 ≤256 KiB |
 | `file_upload` | `file_upload` | `browser_session_id`, `local_path`, `selector` 或 `ref`（需 `snapshot_id`） | `local_path` 必须位于 `upload_roots` 内的普通文件；暂存副本 0600，调用后清理；受 `max_upload_bytes` 限制 |
 | `file_download` | `file_download` | `browser_session_id`, `url` 或 `selector` 或 `ref`（需 `snapshot_id`）；可选 `timeout_ms`（0..120000） | 触发下载并交付到 `download_root/<session_id>/`；受单文件/会话配额限制；失败/取消返回 `delivered=false` |
 
-**CDP 白名单（9 个方法）**：`Browser.getVersion`、`Page.getLayoutMetrics`、`Page.getNavigationHistory`、`DOM.getDocument`（可带 `depth`）、`DOM.describeNode`（`selector` 必填，可带 `depth`）、`DOM.getBoxModel`（`selector`）、`CSS.getComputedStyleForNode`（`selector`）、`Performance.getMetrics`、`Runtime.getHeapUsage`。其他方法（含大小写/空白变体、`DOM.querySelector`、`Network.*` 等）返回 `cdp_command_not_allowed`。
+**CDP 白名单（11 个方法）**：`Browser.getVersion`、`Page.getLayoutMetrics`、`Page.getNavigationHistory`、`DOM.getDocument`（可带 `depth`）、`DOM.describeNode`（`selector` 必填，可带 `depth`）、`DOM.getBoxModel`（`selector`）、`CSS.getComputedStyleForNode`（`selector`）、`Performance.getMetrics`、`Runtime.getHeapUsage`、`Emulation.setDeviceMetricsOverride`（必填 `width`/`height` 整数 1..4096、`deviceScaleFactor` (0,4]、`mobile` 布尔，禁止额外字段）、`Emulation.clearDeviceMetricsOverride`（仅 `{}`）。视口模拟仅作用于设置时的当前标签页；由于 ego-browser 每轮结束会重置 CDP override，服务端会在后续针对该标签页的页面操作前自动重放已设置的视口参数，直到显式清除或交接/关闭。`handoff` 时若当前标签页由本会话启用了模拟会 best-effort 清除（失败不阻断交接）；切换标签页前建议调用方自行清除。其他方法（含大小写/空白变体、`DOM.querySelector`、`Network.*` 等）返回 `cdp_command_not_allowed`。
 
 ### 常见错误码
 
