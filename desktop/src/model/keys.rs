@@ -45,7 +45,7 @@ pub const ADVANCED_CAPS: [AdvancedCapInfo; 5] = [
         cap: AdvancedCap::CDP,
         key: "cdp",
         title: "浏览器调试 CDP",
-        risk: "允许调用白名单内的浏览器调试协议方法，可读取页面结构与运行状态，并可模拟当前标签页的设备视口（修改宽高、像素比与移动端模式）。",
+        risk: "允许调用白名单内的浏览器调试协议方法，可读取页面结构与运行状态；可修改当前标签页的 User-Agent、请求头/Client Hints、触摸能力，并模拟设备视口、屏幕尺寸与方向。",
     },
     AdvancedCapInfo {
         cap: AdvancedCap::FileUpload,

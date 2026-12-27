@@ -273,6 +273,18 @@ const scriptTemplate = `// Fixed EgoLite MCP adapter template. Arguments arrive 
       else if (domain === 'CSS') { await page.cdp('DOM.enable', {}); await page.cdp('CSS.enable', {}); }
       else if (domain === 'Performance') await page.cdp('Performance.enable', {});
     };
+    const applyEmulationProfile = async (page, profile) => {
+      if (!profile || typeof profile !== 'object' || Array.isArray(profile)) return;
+      if (profile.user_agent && typeof profile.user_agent === 'object' && !Array.isArray(profile.user_agent)) {
+        await page.cdp('Network.setUserAgentOverride', profile.user_agent);
+      }
+      if (profile.touch && typeof profile.touch === 'object' && !Array.isArray(profile.touch)) {
+        await page.cdp('Emulation.setTouchEmulationEnabled', profile.touch);
+      }
+      if (profile.metrics && typeof profile.metrics === 'object' && !Array.isArray(profile.metrics)) {
+        await page.cdp('Emulation.setDeviceMetricsOverride', profile.metrics);
+      }
+    };
     const op = __EGOMCP_OP;
     const args = __EGOMCP_ARGS || {};
     let data = null;
@@ -469,10 +481,7 @@ const scriptTemplate = `// Fixed EgoLite MCP adapter template. Arguments arrive 
             }
             if (targetId && args.emulations && typeof args.emulations === 'object' && !Array.isArray(args.emulations) &&
                 Object.prototype.hasOwnProperty.call(args.emulations, targetId)) {
-              const em = args.emulations[targetId];
-              if (em && typeof em === 'object' && !Array.isArray(em)) {
-                await page.cdp('Emulation.setDeviceMetricsOverride', em);
-              }
+              await applyEmulationProfile(page, args.emulations[targetId]);
             }
             switch (op) {
           case 'navigate':
@@ -546,8 +555,27 @@ const scriptTemplate = `// Fixed EgoLite MCP adapter template. Arguments arrive 
             data = await page.evaluate(args.expression);
             break;
           case 'cdp': {
-            if (args.handoff_clear && !(targetId && args.emulation_targets && Object.prototype.hasOwnProperty.call(args.emulation_targets, targetId))) {
-              data = { steps: [], target_id: targetId, skipped: true };
+            if (args.handoff_clear) {
+              const profiles = args.emulation_profiles;
+              if (!(targetId && profiles && typeof profiles === 'object' && !Array.isArray(profiles) &&
+                  Object.prototype.hasOwnProperty.call(profiles, targetId))) {
+                data = { steps: [], target_id: targetId, skipped: true };
+                break;
+              }
+              const profile = profiles[targetId] || {};
+              const cleared = [];
+              const clearOne = async (method, params) => {
+                try {
+                  await page.cdp(method, params);
+                  cleared.push({ ok: true, method });
+                } catch (e) {
+                  cleared.push({ ok: false, method, error: { code: (e && e.code) || 'upstream_error', message: String((e && e.message) || e) } });
+                }
+              };
+              if (profile.user_agent) await clearOne('Network.setUserAgentOverride', { userAgent: '' });
+              if (profile.touch) await clearOne('Emulation.setTouchEmulationEnabled', { enabled: false });
+              if (profile.metrics) await clearOne('Emulation.clearDeviceMetricsOverride', {});
+              data = { steps: cleared, target_id: targetId, skipped: false };
               break;
             }
             if (Array.isArray(args.steps)) {

@@ -139,7 +139,7 @@ func denyDecision(code string) string {
 		"session_handed_off", "domain_not_allowed", "snapshot_required", "stale_snapshot_ref",
 		"key_revoked", "key_disabled", "session_revoked", "approval_expired",
 		"approval_already_decided", "not_waiting_user", "session_not_active", "session_closed",
-		"session_interrupted", "session_limit_reached", "cdp_command_not_allowed", "invalid_params",
+		"session_interrupted", "session_limit_reached", "cdp_command_not_allowed", "cdp_params_invalid", "invalid_params",
 		"invalid_profile", "invalid_scope", "invalid_domain", "file_outside_allowed_dir",
 		"file_not_found", "file_not_regular", "file_too_large", "file_roots_not_configured",
 		"file_root_unavailable", "file_download_limit_exceeded":
