@@ -820,7 +820,7 @@ func TestGeneratedScriptsMultiTabSwitchReadWriteAndTargetClose(t *testing.T) {
 	})
 }
 
-func harnessEmulationByLabel(t *testing.T, h *harnessCtl, label string) any {
+func harnessTabField(t *testing.T, h *harnessCtl, label, field string) any {
 	t.Helper()
 	b, err := os.ReadFile(h.stateFile)
 	if err != nil {
@@ -837,12 +837,17 @@ func harnessEmulationByLabel(t *testing.T, h *harnessCtl, label string) any {
 		for _, raw := range tabs {
 			tm, _ := raw.(map[string]any)
 			if tm != nil && tm["label"] == label {
-				return tm["emulation"]
+				return tm[field]
 			}
 		}
 	}
 	t.Fatalf("tab %q not found in harness state", label)
 	return nil
+}
+
+func harnessEmulationByLabel(t *testing.T, h *harnessCtl, label string) any {
+	t.Helper()
+	return harnessTabField(t, h, label, "emulation")
 }
 
 func harnessIndex(log harnessLog, api string, match func(map[string]any) bool) int {
@@ -867,6 +872,19 @@ func harnessCdpLog(t *testing.T, h *harnessCtl) []map[string]any {
 		t.Fatalf("parse harness state: %v", err)
 	}
 	return st.CdpLog
+}
+
+func cdpLogMethodsForTab(entries []map[string]any, tab string) []string {
+	var out []string
+	for _, c := range entries {
+		if tab != "" && c["tab"] != tab {
+			continue
+		}
+		if m, _ := c["method"].(string); m != "" {
+			out = append(out, m)
+		}
+	}
+	return out
 }
 
 func TestGeneratedScriptsEmulationHandoffAndTabScope(t *testing.T) {
@@ -1062,6 +1080,266 @@ func TestGeneratedScriptsEmulationHandoffAndTabScope(t *testing.T) {
 			t.Errorf("snapshot after explicit clear still replayed emulation: %+v", cdpCalls)
 		}
 	})
+}
+
+func mobileHarnessParams(full bool) map[string]any {
+	p := map[string]any{
+		"userAgent":      "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) Mobile/15E148",
+		"acceptLanguage": "zh-CN,zh",
+		"platform":       "iPhone",
+	}
+	if full {
+		p["userAgentMetadata"] = map[string]any{
+			"brands":          []any{map[string]any{"brand": "Chromium", "version": "158"}},
+			"fullVersionList": []any{map[string]any{"brand": "Chromium", "version": "158.0.0.0"}},
+			"platform":        "iOS",
+			"platformVersion": "18.0",
+			"architecture":    "arm",
+			"model":           "iPhone",
+			"mobile":          true,
+			"bitness":         "64",
+			"wow64":           false,
+			"formFactors":     []any{"Mobile"},
+		}
+	}
+	return p
+}
+
+func cdpMethodsInLog(log harnessLog, tab string) []string {
+	var out []string
+	for _, c := range callsByAPI(log, "page.cdp") {
+		if tab != "" && c["tab"] != tab {
+			continue
+		}
+		if m, _ := c["method"].(string); m != "" {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+func TestGeneratedScriptsMobileEmulationComponents(t *testing.T) {
+	t.Run("replay_order_new_tab_scope_clear_and_handoff", func(t *testing.T) {
+		h := newHarnessEnv(t, "")
+		sid := h.callOK(t, "session_create", nil)["session_id"].(string)
+		h.callOK(t, "cdp_command", map[string]any{
+			"browser_session_id": sid,
+			"method":             policy.CDPMethodSetUserAgent,
+			"params":             mobileHarnessParams(true),
+		})
+		h.callOK(t, "cdp_command", map[string]any{
+			"browser_session_id": sid,
+			"method":             policy.CDPMethodSetTouch,
+			"params":             map[string]any{"enabled": true, "maxTouchPoints": 5},
+		})
+		h.callOK(t, "cdp_command", map[string]any{
+			"browser_session_id": sid,
+			"method":             policy.CDPMethodSetDeviceMetrics,
+			"params": map[string]any{
+				"width": 390, "height": 844, "deviceScaleFactor": 3, "mobile": true,
+				"screenWidth": 390, "screenHeight": 844,
+				"screenOrientation": map[string]any{"type": "portraitPrimary", "angle": 0},
+			},
+		})
+
+		// Next round replays UA -> touch -> metrics before the page op.
+		h.callOK(t, "snapshot", map[string]any{"browser_session_id": sid})
+		log := h.readLog(t)
+		got := cdpMethodsInLog(log, "p1")
+		want := []string{policy.CDPMethodSetUserAgent, policy.CDPMethodSetTouch, policy.CDPMethodSetDeviceMetrics}
+		if strings.Join(got, ",") != strings.Join(want, ",") {
+			t.Fatalf("replay order on p1 = %v, want %v", got, want)
+		}
+		cdpCalls := callsByAPI(log, "page.cdp")
+		if cdpCalls[0]["params"] == nil {
+			t.Fatalf("user agent replay params missing: %+v", cdpCalls[0])
+		}
+		uaParams, _ := cdpCalls[0]["params"].(map[string]any)
+		if uaParams["userAgent"] == "" || uaParams["acceptLanguage"] != "zh-CN,zh" || uaParams["userAgentMetadata"] == nil {
+			t.Errorf("replayed UA params = %+v", uaParams)
+		}
+		touchParams, _ := cdpCalls[1]["params"].(map[string]any)
+		if touchParams["enabled"] != true || touchParams["maxTouchPoints"] != float64(5) {
+			t.Errorf("replayed touch params = %+v", touchParams)
+		}
+		metricsParams, _ := cdpCalls[2]["params"].(map[string]any)
+		ori, _ := metricsParams["screenOrientation"].(map[string]any)
+		if metricsParams["width"] != float64(390) || metricsParams["height"] != float64(844) ||
+			metricsParams["screenWidth"] != float64(390) || metricsParams["screenHeight"] != float64(844) ||
+			ori == nil || ori["type"] != "portraitPrimary" || ori["angle"] != float64(0) {
+			t.Errorf("replayed metrics params = %+v", metricsParams)
+		}
+
+		// A new tab starts from defaults; nothing is replayed on it.
+		h.callOK(t, "tab_new", map[string]any{"browser_session_id": sid, "url": "http://127.0.0.1:18080/tab2.html?title=TAB2"})
+		h.callOK(t, "snapshot", map[string]any{"browser_session_id": sid})
+		if got := cdpMethodsInLog(h.readLog(t), "p2"); len(got) != 0 {
+			t.Errorf("new tab inherited emulation: %v", got)
+		}
+
+		// Switching back to T1 restores all components.
+		h.callOK(t, "tab_select", map[string]any{"browser_session_id": sid, "tab_id": "T1"})
+		h.callOK(t, "snapshot", map[string]any{"browser_session_id": sid})
+		if got := cdpMethodsInLog(h.readLog(t), "p1"); strings.Join(got, ",") != strings.Join(want, ",") {
+			t.Errorf("replay after switching back = %v, want %v", got, want)
+		}
+
+		// Handoff clears all components on the current target in order. The
+		// handoff tool performs its clear in a separate runtime round before the
+		// task.handOff round, so inspect the accumulated per-round cdpLog delta.
+		beforeHandoff := len(harnessCdpLog(t, h))
+		h.callOK(t, "handoff", map[string]any{"browser_session_id": sid, "reason": "user"})
+		handoffCdp := harnessCdpLog(t, h)[beforeHandoff:]
+		gotClear := cdpLogMethodsForTab(handoffCdp, "p1")
+		wantClear := []string{policy.CDPMethodSetUserAgent, policy.CDPMethodSetTouch, policy.CDPMethodClearDeviceMetrics}
+		if strings.Join(gotClear, ",") != strings.Join(wantClear, ",") {
+			t.Fatalf("handoff clear order = %v, want %v; entries=%+v", gotClear, wantClear, handoffCdp)
+		}
+		clearUAParams, _ := handoffCdp[0]["params"].(map[string]any)
+		clearTouchParams, _ := handoffCdp[1]["params"].(map[string]any)
+		if clearUAParams["userAgent"] != "" || clearTouchParams["enabled"] != false {
+			t.Errorf("handoff clear params unexpected: %+v / %+v", clearUAParams, clearTouchParams)
+		}
+		if harnessTabField(t, h, "p1", "userAgent") != nil || harnessTabField(t, h, "p1", "touch") != nil || harnessTabField(t, h, "p1", "emulation") != nil {
+			t.Errorf("handoff did not clear runtime state on p1")
+		}
+	})
+
+	t.Run("ua_only_and_independent_component_clear", func(t *testing.T) {
+		h := newHarnessEnv(t, "")
+		sid := h.callOK(t, "session_create", nil)["session_id"].(string)
+		h.callOK(t, "cdp_command", map[string]any{
+			"browser_session_id": sid,
+			"method":             policy.CDPMethodSetUserAgent,
+			"params":             map[string]any{"userAgent": "SimpleMobileUA"},
+		})
+		h.callOK(t, "snapshot", map[string]any{"browser_session_id": sid})
+		log := h.readLog(t)
+		calls := callsByAPI(log, "page.cdp")
+		if len(calls) != 1 || calls[0]["method"] != policy.CDPMethodSetUserAgent {
+			t.Fatalf("UA-only replay calls = %+v", calls)
+		}
+		params, _ := calls[0]["params"].(map[string]any)
+		if params["userAgent"] != "SimpleMobileUA" || params["userAgentMetadata"] != nil {
+			t.Errorf("UA-only replay params = %+v", params)
+		}
+
+		// Add touch and metrics, then reset only UA: remaining two replay.
+		h.callOK(t, "cdp_command", map[string]any{"browser_session_id": sid, "method": policy.CDPMethodSetTouch, "params": map[string]any{"enabled": true, "maxTouchPoints": 3}})
+		h.callOK(t, "cdp_command", map[string]any{"browser_session_id": sid, "method": policy.CDPMethodSetDeviceMetrics, "params": map[string]any{"width": 390, "height": 844, "deviceScaleFactor": 3, "mobile": true}})
+		h.callOK(t, "cdp_command", map[string]any{"browser_session_id": sid, "method": policy.CDPMethodSetUserAgent, "params": map[string]any{"userAgent": ""}})
+		h.callOK(t, "snapshot", map[string]any{"browser_session_id": sid})
+		got := cdpMethodsInLog(h.readLog(t), "p1")
+		want := []string{policy.CDPMethodSetTouch, policy.CDPMethodSetDeviceMetrics}
+		if strings.Join(got, ",") != strings.Join(want, ",") {
+			t.Errorf("replay after UA reset = %v, want %v", got, want)
+		}
+
+		// Clear metrics: touch remains. Disable touch: nothing remains.
+		h.callOK(t, "cdp_command", map[string]any{"browser_session_id": sid, "method": policy.CDPMethodClearDeviceMetrics, "params": map[string]any{}})
+		h.callOK(t, "snapshot", map[string]any{"browser_session_id": sid})
+		if got := cdpMethodsInLog(h.readLog(t), "p1"); strings.Join(got, ",") != policy.CDPMethodSetTouch {
+			t.Errorf("replay after metrics clear = %v, want touch only", got)
+		}
+		h.callOK(t, "cdp_command", map[string]any{"browser_session_id": sid, "method": policy.CDPMethodSetTouch, "params": map[string]any{"enabled": false}})
+		h.callOK(t, "snapshot", map[string]any{"browser_session_id": sid})
+		if got := cdpMethodsInLog(h.readLog(t), "p1"); len(got) != 0 {
+			t.Errorf("replay after all components cleared = %v, want none", got)
+		}
+	})
+
+	t.Run("per_tab_profiles_are_replayed_and_cleared_separately", func(t *testing.T) {
+		h := newHarnessEnv(t, "")
+		sid := h.callOK(t, "session_create", nil)["session_id"].(string)
+		h.callOK(t, "cdp_command", map[string]any{"browser_session_id": sid, "method": policy.CDPMethodSetUserAgent, "params": map[string]any{"userAgent": "UA-A"}})
+		h.callOK(t, "cdp_command", map[string]any{"browser_session_id": sid, "method": policy.CDPMethodSetDeviceMetrics, "params": map[string]any{"width": 390, "height": 844, "deviceScaleFactor": 3, "mobile": true}})
+		h.callOK(t, "tab_new", map[string]any{"browser_session_id": sid, "url": "http://127.0.0.1:18080/tab2.html?title=TAB2"})
+		h.callOK(t, "cdp_command", map[string]any{"browser_session_id": sid, "method": policy.CDPMethodSetUserAgent, "params": map[string]any{"userAgent": "UA-B"}})
+		h.callOK(t, "cdp_command", map[string]any{"browser_session_id": sid, "method": policy.CDPMethodSetDeviceMetrics, "params": map[string]any{"width": 844, "height": 390, "deviceScaleFactor": 2, "mobile": true, "screenOrientation": map[string]any{"type": "landscapePrimary", "angle": 90}}})
+
+		h.callOK(t, "snapshot", map[string]any{"browser_session_id": sid})
+		log := h.readLog(t)
+		if got := cdpMethodsInLog(log, "p2"); strings.Join(got, ",") != policy.CDPMethodSetUserAgent+","+policy.CDPMethodSetDeviceMetrics {
+			t.Errorf("p2 replay = %v", got)
+		}
+		calls := callsByAPI(log, "page.cdp")
+		if len(calls) != 2 || calls[0]["tab"] != "p2" {
+			t.Fatalf("p2 replay calls = %+v", calls)
+		}
+		uaB, _ := calls[0]["params"].(map[string]any)
+		metricsB, _ := calls[1]["params"].(map[string]any)
+		if uaB["userAgent"] != "UA-B" || metricsB["width"] != float64(844) || metricsB["height"] != float64(390) {
+			t.Errorf("p2 replay used wrong profile: UA=%+v metrics=%+v", uaB, metricsB)
+		}
+
+		h.callOK(t, "tab_select", map[string]any{"browser_session_id": sid, "tab_id": "T1"})
+		h.callOK(t, "snapshot", map[string]any{"browser_session_id": sid})
+		calls = callsByAPI(h.readLog(t), "page.cdp")
+		if len(calls) != 2 || calls[0]["tab"] != "p1" {
+			t.Fatalf("p1 replay calls = %+v", calls)
+		}
+		uaA, _ := calls[0]["params"].(map[string]any)
+		metricsA, _ := calls[1]["params"].(map[string]any)
+		if uaA["userAgent"] != "UA-A" || metricsA["width"] != float64(390) || metricsA["height"] != float64(844) {
+			t.Errorf("p1 replay used wrong profile: UA=%+v metrics=%+v", uaA, metricsA)
+		}
+
+		// Handoff on p1 clears only p1's profile; p2's record remains stored.
+		beforeHandoff := len(harnessCdpLog(t, h))
+		h.callOK(t, "handoff", map[string]any{"browser_session_id": sid, "reason": "user"})
+		handoffCdp := harnessCdpLog(t, h)[beforeHandoff:]
+		if len(handoffCdp) != 2 || handoffCdp[0]["tab"] != "p1" || handoffCdp[0]["method"] != policy.CDPMethodSetUserAgent || handoffCdp[1]["method"] != policy.CDPMethodClearDeviceMetrics {
+			t.Errorf("p1 handoff clear calls = %+v", handoffCdp)
+		}
+		if harnessTabField(t, h, "p1", "userAgent") != nil || harnessTabField(t, h, "p1", "emulation") != nil {
+			t.Errorf("p1 state not cleared by handoff")
+		}
+	})
+}
+
+func TestGeneratedScriptsHandoffContinuesAfterComponentFailure(t *testing.T) {
+	h := newHarnessEnv(t, "")
+	sid := h.callOK(t, "session_create", nil)["session_id"].(string)
+	h.callOK(t, "cdp_command", map[string]any{"browser_session_id": sid, "method": policy.CDPMethodSetUserAgent, "params": map[string]any{"userAgent": "UA"}})
+	h.callOK(t, "cdp_command", map[string]any{"browser_session_id": sid, "method": policy.CDPMethodSetTouch, "params": map[string]any{"enabled": true, "maxTouchPoints": 5}})
+	h.callOK(t, "cdp_command", map[string]any{"browser_session_id": sid, "method": policy.CDPMethodSetDeviceMetrics, "params": map[string]any{"width": 390, "height": 844, "deviceScaleFactor": 3, "mobile": true}})
+	// Make only the UA reset fail; touch and metrics clears must still run.
+	t.Setenv("HARNESS_FAIL_CDP_METHODS", policy.CDPMethodSetUserAgent)
+	beforeHandoff := len(harnessCdpLog(t, h))
+	res := h.call("handoff", map[string]any{"browser_session_id": sid, "reason": "user"})
+	if res.IsError {
+		t.Fatalf("handoff must continue after a component clear failure: %+v", res.StructuredContent)
+	}
+	handoffCdp := harnessCdpLog(t, h)[beforeHandoff:]
+	got := cdpLogMethodsForTab(handoffCdp, "p1")
+	want := []string{policy.CDPMethodSetUserAgent, policy.CDPMethodSetTouch, policy.CDPMethodClearDeviceMetrics}
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("clear attempts after UA failure = %v, want %v; entries=%+v", got, want, handoffCdp)
+	}
+	for _, call := range handoffCdp {
+		if call["tab"] != "p1" {
+			t.Errorf("handoff clear touched wrong tab: %+v", call)
+		}
+	}
+	if handoffIdx := harnessIndex(h.readLog(t), "task.handOff", nil); handoffIdx < 0 {
+		t.Errorf("handoff did not call task.handOff after partial clear failure")
+	}
+
+	// The target's replay record is discarded on partial failure: after resume,
+	// the snapshot round must not replay any component.
+	t.Setenv("HARNESS_FAIL_CDP_METHODS", "")
+	rr := h.call("resume_request", map[string]any{"browser_session_id": sid, "reason": "continue"})
+	aid, _ := rr.StructuredContent["approval_id"].(string)
+	if aid == "" {
+		t.Fatalf("resume_request: %+v", rr.StructuredContent)
+	}
+	if _, _, terr := h.env.mgr.DecideApproval(context.Background(), aid, true); terr != nil {
+		t.Fatalf("approve: %v", terr)
+	}
+	h.callOK(t, "snapshot", map[string]any{"browser_session_id": sid})
+	if got := cdpMethodsInLog(h.readLog(t), ""); len(got) != 0 {
+		t.Errorf("emulation replayed after partial handoff clear failure: %v", got)
+	}
 }
 
 func TestProfileCreateOpAgainstSanitizedRuntimeSamples(t *testing.T) {

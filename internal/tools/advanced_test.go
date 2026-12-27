@@ -138,8 +138,20 @@ func TestAdvancedCDP(t *testing.T) {
 		{"Runtime.getHeapUsage", map[string]any{}, []map[string]any{{"method": "Runtime.getHeapUsage"}}},
 		{policy.CDPMethodSetDeviceMetrics, map[string]any{"width": 390, "height": 844, "deviceScaleFactor": 3, "mobile": true},
 			[]map[string]any{{"method": policy.CDPMethodSetDeviceMetrics, "params": map[string]any{"width": float64(390), "height": float64(844), "deviceScaleFactor": float64(3), "mobile": true}}}},
+		{policy.CDPMethodSetDeviceMetrics, map[string]any{"width": 390, "height": 844, "deviceScaleFactor": 3, "mobile": true, "screenWidth": 390, "screenHeight": 844, "screenOrientation": map[string]any{"type": "portraitPrimary", "angle": 0}},
+			[]map[string]any{{"method": policy.CDPMethodSetDeviceMetrics, "params": map[string]any{"width": float64(390), "height": float64(844), "deviceScaleFactor": float64(3), "mobile": true, "screenWidth": float64(390), "screenHeight": float64(844), "screenOrientation": map[string]any{"type": "portraitPrimary", "angle": float64(0)}}}}},
 		{policy.CDPMethodClearDeviceMetrics, map[string]any{},
 			[]map[string]any{{"method": policy.CDPMethodClearDeviceMetrics, "params": map[string]any{}}}},
+		{policy.CDPMethodSetUserAgent, map[string]any{"userAgent": "MobileUA"},
+			[]map[string]any{{"method": policy.CDPMethodSetUserAgent, "params": map[string]any{"userAgent": "MobileUA"}}}},
+		{policy.CDPMethodSetUserAgent, map[string]any{"userAgent": ""},
+			[]map[string]any{{"method": policy.CDPMethodSetUserAgent, "params": map[string]any{"userAgent": ""}}}},
+		{policy.CDPMethodSetUserAgent, map[string]any{"userAgent": "MobileUA", "acceptLanguage": "zh-CN,zh", "platform": "iPhone", "userAgentMetadata": map[string]any{"brands": []any{map[string]any{"brand": "Chromium", "version": "158"}}, "platform": "iOS", "platformVersion": "18.0", "architecture": "arm", "model": "iPhone", "mobile": true, "formFactors": []any{"Mobile"}}},
+			[]map[string]any{{"method": policy.CDPMethodSetUserAgent, "params": map[string]any{"userAgent": "MobileUA", "acceptLanguage": "zh-CN,zh", "platform": "iPhone", "userAgentMetadata": map[string]any{"brands": []any{map[string]any{"brand": "Chromium", "version": "158"}}, "platform": "iOS", "platformVersion": "18.0", "architecture": "arm", "model": "iPhone", "mobile": true, "formFactors": []any{"Mobile"}}}}}},
+		{policy.CDPMethodSetTouch, map[string]any{"enabled": true, "maxTouchPoints": 5},
+			[]map[string]any{{"method": policy.CDPMethodSetTouch, "params": map[string]any{"enabled": true, "maxTouchPoints": float64(5)}}}},
+		{policy.CDPMethodSetTouch, map[string]any{"enabled": false},
+			[]map[string]any{{"method": policy.CDPMethodSetTouch, "params": map[string]any{"enabled": false}}}},
 	}
 	for _, tc := range cases {
 		res := env.callTool("cdp_command", map[string]any{"browser_session_id": sid, "method": tc.method, "params": tc.params})
@@ -158,13 +170,22 @@ func TestAdvancedCDP(t *testing.T) {
 	before := env.ego.count("cdp")
 	for _, bad := range []map[string]any{
 		{"browser_session_id": sid, "method": "Network.getCookies", "params": map[string]any{}},
+		{"browser_session_id": sid, "method": "Network.setExtraHTTPHeaders", "params": map[string]any{"headers": map[string]any{"X-Test": "1"}}},
 		{"browser_session_id": sid, "method": "Runtime.evaluate", "params": map[string]any{"expression": "1"}},
-		{"browser_session_id": sid, "method": "Emulation.setTouchEmulationEnabled", "params": map[string]any{}},
+		{"browser_session_id": sid, "method": "Emulation.setUserAgentOverride", "params": map[string]any{"userAgent": "x"}},
+		{"browser_session_id": sid, "method": "Emulation.setEmitTouchEventsForMouse", "params": map[string]any{"enabled": true, "configuration": "mobile"}},
+		{"browser_session_id": sid, "method": "Input.dispatchTouchEvent", "params": map[string]any{"type": "touchStart"}},
 		{"browser_session_id": sid, "method": "DOM.describeNode", "params": map[string]any{"nodeId": 1}},
 		{"browser_session_id": sid, "method": "dom.describeNode", "params": map[string]any{"selector": "#a"}},
 		{"browser_session_id": sid, "method": "DOM.describeNode", "params": map[string]any{"selector": "#a", "extra": 1}},
 		{"browser_session_id": sid, "method": policy.CDPMethodSetDeviceMetrics, "params": map[string]any{"width": 0, "height": 844, "deviceScaleFactor": 3, "mobile": true}},
+		{"browser_session_id": sid, "method": policy.CDPMethodSetDeviceMetrics, "params": map[string]any{"width": 390, "height": 844, "deviceScaleFactor": 3, "mobile": true, "screenWidth": 390}},
+		{"browser_session_id": sid, "method": policy.CDPMethodSetDeviceMetrics, "params": map[string]any{"width": 390, "height": 844, "deviceScaleFactor": 3, "mobile": true, "screenOrientation": map[string]any{"type": "landscapePrimary", "angle": 90}}},
 		{"browser_session_id": sid, "method": policy.CDPMethodClearDeviceMetrics, "params": map[string]any{"width": 390}},
+		{"browser_session_id": sid, "method": policy.CDPMethodSetUserAgent, "params": map[string]any{"userAgent": "MobileUA", "acceptLanguage": "zh-CN,zh;q=0.9"}},
+		{"browser_session_id": sid, "method": policy.CDPMethodSetUserAgent, "params": map[string]any{"userAgent": "MobileUA", "userAgentMetadata": map[string]any{"brands": []any{map[string]any{"brand": "Chromium", "version": "158"}}, "platform": "iOS", "platformVersion": "18", "architecture": "arm", "model": "iPhone", "mobile": true, "formFactors": []any{"Watch"}}}},
+		{"browser_session_id": sid, "method": policy.CDPMethodSetTouch, "params": map[string]any{"enabled": true}},
+		{"browser_session_id": sid, "method": policy.CDPMethodSetTouch, "params": map[string]any{"enabled": true, "maxTouchPoints": 11}},
 	} {
 		res := env.callTool("cdp_command", bad)
 		if !res.IsError {
@@ -212,8 +233,8 @@ func emulationHandler(cdpErr *ego.OpError) func(string, map[string]any) (ego.OpR
 				target = "T1"
 			}
 			if skip, _ := args["handoff_clear"].(bool); skip {
-				targets, _ := args["emulation_targets"].(map[string]bool)
-				if !targets[target] {
+				profiles, _ := args["emulation_profiles"].(map[string]policy.EmulationProfile)
+				if _, ok := profiles[target]; !ok {
 					data, _ := json.Marshal(map[string]any{"steps": []any{}, "target_id": target, "skipped": true})
 					return ego.OpResult{Data: data}, nil, true
 				}
@@ -254,20 +275,28 @@ func setViewportEmulation(t *testing.T, env *testEnv, sid string) {
 	}
 }
 
-func emulationMap(v any) map[string]policy.DeviceMetrics {
-	if m, ok := v.(map[string]policy.DeviceMetrics); ok {
+func emulationMap(v any) map[string]policy.EmulationProfile {
+	if m, ok := v.(map[string]policy.EmulationProfile); ok {
 		return m
 	}
 	if m, ok := v.(map[string]any); ok {
-		out := map[string]policy.DeviceMetrics{}
+		out := map[string]policy.EmulationProfile{}
 		for k, raw := range m {
-			if em, ok := raw.(policy.DeviceMetrics); ok {
+			if em, ok := raw.(policy.EmulationProfile); ok {
 				out[k] = em
 			}
 		}
 		return out
 	}
 	return nil
+}
+
+func profileMetrics(t *testing.T, p policy.EmulationProfile) policy.DeviceMetrics {
+	t.Helper()
+	if p.Metrics == nil {
+		t.Fatalf("profile has no metrics: %+v", p)
+	}
+	return *p.Metrics
 }
 
 func TestEmulationIsReappliedToSubsequentPageOps(t *testing.T) {
@@ -289,7 +318,9 @@ func TestEmulationIsReappliedToSubsequentPageOps(t *testing.T) {
 	}
 	ems := emulationMap(call.Args["emulations"])
 	em, ok := ems["T1"]
-	if !ok || em.Width != 390 || em.Height != 844 || em.DeviceScaleFactor != 3 || !em.Mobile {
+	if !ok {
+		t.Errorf("page_evaluate emulations args = %#v, want T1 profile", call.Args["emulations"])
+	} else if metrics := profileMetrics(t, em); metrics.Width != 390 || metrics.Height != 844 || metrics.DeviceScaleFactor != 3 || !metrics.Mobile {
 		t.Errorf("page_evaluate emulations args = %#v, want T1 390x844@3 mobile", call.Args["emulations"])
 	}
 
@@ -327,7 +358,7 @@ func TestEmulationIsReappliedToSubsequentPageOps(t *testing.T) {
 		t.Fatalf("page_evaluate on tab-a: %+v", res.StructuredContent)
 	}
 	call, _ = env.ego.last("page_evaluate")
-	if ems := emulationMap(call.Args["emulations"]); ems["tab-a"].Width != 390 || call.Args["selected_tab"] != "tab-a" {
+	if ems := emulationMap(call.Args["emulations"]); profileMetrics(t, ems["tab-a"]).Width != 390 || call.Args["selected_tab"] != "tab-a" {
 		t.Errorf("tab-a page_evaluate args = %+v", call.Args)
 	}
 	selectTab(t, env, sid, "tab-b")
@@ -389,8 +420,9 @@ func TestEmulationFollowsActualTargetAcrossDefaultAndExplicitSelect(t *testing.T
 			t.Fatalf("handoff cdp calls = %d, want %d", len(cdpCalls(env)), before+1)
 		}
 		last := cdpCalls(env)[len(cdpCalls(env))-1]
-		targets, _ := last.Args["emulation_targets"].(map[string]bool)
-		if skip, _ := last.Args["handoff_clear"].(bool); !skip || !targets["T1"] {
+		profiles, _ := last.Args["emulation_profiles"].(map[string]policy.EmulationProfile)
+		_, hasT1 := profiles["T1"]
+		if skip, _ := last.Args["handoff_clear"].(bool); !skip || !hasT1 {
 			t.Errorf("handoff clear did not target actual id T1: %+v", last.Args)
 		}
 	})
@@ -512,11 +544,12 @@ func TestHandoffClearsEmulationSetOnCurrentTab(t *testing.T) {
 	if len(tail) != 2 || tail[0].Op != "cdp" || tail[1].Op != "handoff" {
 		t.Errorf("handoff sequence = %+v, want cdp clear before handoff", tail)
 	}
-	rawSteps, _ := json.Marshal(calls[len(calls)-1].Args["steps"])
-	var gotSteps []map[string]any
-	_ = json.Unmarshal(rawSteps, &gotSteps)
-	if len(gotSteps) != 1 || gotSteps[0]["method"] != policy.CDPMethodClearDeviceMetrics {
-		t.Errorf("handoff clear steps = %s", string(rawSteps))
+	profiles, _ := calls[len(calls)-1].Args["emulation_profiles"].(map[string]policy.EmulationProfile)
+	if p, ok := profiles["T1"]; !ok || p.Metrics == nil {
+		t.Errorf("handoff clear profiles = %#v, want T1 metrics profile", calls[len(calls)-1].Args["emulation_profiles"])
+	}
+	if _, hasSteps := calls[len(calls)-1].Args["steps"]; hasSteps {
+		t.Errorf("handoff clear should use emulation_profiles, got steps: %+v", calls[len(calls)-1].Args)
 	}
 	sess, err := env.st.GetSession(sid)
 	if err != nil {
@@ -656,6 +689,306 @@ func TestHandoffContinuesWhenEmulationClearFails(t *testing.T) {
 	}
 	if len(emulationMap(call.Args["emulations"])) != 0 {
 		t.Errorf("emulation reapplied after failed handoff clear: %+v", call.Args)
+	}
+}
+
+func mobileCDPCall(t *testing.T, env *testEnv, sid, method string, params map[string]any) Result {
+	t.Helper()
+	return env.callTool("cdp_command", map[string]any{
+		"browser_session_id": sid,
+		"method":             method,
+		"params":             params,
+	})
+}
+
+func TestMobileEmulationReplayAndIndependentClear(t *testing.T) {
+	env := newTestEnv(t)
+	enableAllAdvanced(env)
+	env.ego.setHandler(emulationHandler(nil))
+	sid := env.createSession()
+
+	// UA-only call is accepted and stored without synthesising Client Hints.
+	if res := mobileCDPCall(t, env, sid, policy.CDPMethodSetUserAgent, map[string]any{"userAgent": "MobileUA"}); res.IsError {
+		t.Fatalf("UA-only set: %+v", res.StructuredContent)
+	}
+	if res := mobileCDPCall(t, env, sid, policy.CDPMethodSetTouch, map[string]any{"enabled": true, "maxTouchPoints": 5}); res.IsError {
+		t.Fatalf("set touch: %+v", res.StructuredContent)
+	}
+	call, _ := env.ego.last("cdp")
+	if _, ok := call.Args["emulations"]; ok {
+		t.Errorf("explicit set touch replayed previous emulation: %+v", call.Args)
+	}
+	fullMetadata := map[string]any{
+		"brands":          []any{map[string]any{"brand": "Chromium", "version": "158"}},
+		"fullVersionList": []any{map[string]any{"brand": "Chromium", "version": "158.0.0.0"}},
+		"platform":        "iOS",
+		"platformVersion": "18.0",
+		"architecture":    "arm",
+		"model":           "iPhone",
+		"mobile":          true,
+		"bitness":         "64",
+		"wow64":           false,
+		"formFactors":     []any{"Mobile"},
+	}
+	if res := mobileCDPCall(t, env, sid, policy.CDPMethodSetUserAgent, map[string]any{
+		"userAgent":         "MobileUA",
+		"acceptLanguage":    "zh-CN,zh",
+		"platform":          "iPhone",
+		"userAgentMetadata": fullMetadata,
+	}); res.IsError {
+		t.Fatalf("full UA set: %+v", res.StructuredContent)
+	}
+	if res := mobileCDPCall(t, env, sid, policy.CDPMethodSetDeviceMetrics, map[string]any{
+		"width": 390, "height": 844, "deviceScaleFactor": 3, "mobile": true,
+		"screenWidth": 390, "screenHeight": 844,
+		"screenOrientation": map[string]any{"type": "portraitPrimary", "angle": 0},
+	}); res.IsError {
+		t.Fatalf("set metrics: %+v", res.StructuredContent)
+	}
+	call, _ = env.ego.last("cdp")
+	if _, ok := call.Args["emulations"]; ok {
+		t.Errorf("explicit set metrics replayed previous emulation: %+v", call.Args)
+	}
+
+	// Every subsequent page op replays all stored components keyed by the
+	// runtime-resolved target id.
+	if res := env.callTool("page_evaluate", map[string]any{"browser_session_id": sid, "expression": "1"}); res.IsError {
+		t.Fatalf("page_evaluate: %+v", res.StructuredContent)
+	}
+	call, _ = env.ego.last("page_evaluate")
+	profile, ok := emulationMap(call.Args["emulations"])["T1"]
+	if !ok {
+		t.Fatalf("page_evaluate missing T1 profile: %+v", call.Args["emulations"])
+	}
+	if profile.UserAgent == nil || profile.UserAgent.UserAgent != "MobileUA" || profile.UserAgent.AcceptLanguage != "zh-CN,zh" ||
+		profile.UserAgent.Platform != "iPhone" || profile.UserAgent.UserAgentMetadata == nil ||
+		profile.UserAgent.UserAgentMetadata.Model != "iPhone" || !profile.UserAgent.UserAgentMetadata.Mobile {
+		t.Errorf("replayed user agent = %+v", profile.UserAgent)
+	}
+	if profile.Touch == nil || !profile.Touch.Enabled || profile.Touch.MaxTouchPoints != 5 {
+		t.Errorf("replayed touch = %+v", profile.Touch)
+	}
+	metrics := profileMetrics(t, profile)
+	if metrics.Width != 390 || metrics.Height != 844 || metrics.ScreenWidth != 390 || metrics.ScreenHeight != 844 ||
+		metrics.ScreenOrientation == nil || metrics.ScreenOrientation.Type != "portraitPrimary" || metrics.ScreenOrientation.Angle != 0 {
+		t.Errorf("replayed metrics = %+v", metrics)
+	}
+
+	// Read-only CDP queries run under the full mobile profile.
+	if res := mobileCDPCall(t, env, sid, "Page.getLayoutMetrics", map[string]any{}); res.IsError {
+		t.Fatalf("layout metrics query: %+v", res.StructuredContent)
+	}
+	call, _ = env.ego.last("cdp")
+	if p, ok := emulationMap(call.Args["emulations"])["T1"]; !ok || p.UserAgent == nil || p.Touch == nil || p.Metrics == nil {
+		t.Errorf("read-only cdp did not carry full profile: %+v", call.Args["emulations"])
+	}
+
+	// Clear metrics only: UA and touch remain, metrics stop replaying.
+	if res := mobileCDPCall(t, env, sid, policy.CDPMethodClearDeviceMetrics, map[string]any{}); res.IsError {
+		t.Fatalf("clear metrics: %+v", res.StructuredContent)
+	}
+	if res := env.callTool("page_evaluate", map[string]any{"browser_session_id": sid, "expression": "2"}); res.IsError {
+		t.Fatalf("page_evaluate after metrics clear: %+v", res.StructuredContent)
+	}
+	call, _ = env.ego.last("page_evaluate")
+	profile = emulationMap(call.Args["emulations"])["T1"]
+	if profile.UserAgent == nil || profile.Touch == nil || profile.Metrics != nil {
+		t.Errorf("after metrics clear profile = %+v", profile)
+	}
+
+	// Empty UA alone resets only UA; touch remains.
+	if res := mobileCDPCall(t, env, sid, policy.CDPMethodSetUserAgent, map[string]any{"userAgent": ""}); res.IsError {
+		t.Fatalf("reset UA: %+v", res.StructuredContent)
+	}
+	if res := env.callTool("page_evaluate", map[string]any{"browser_session_id": sid, "expression": "3"}); res.IsError {
+		t.Fatalf("page_evaluate after UA reset: %+v", res.StructuredContent)
+	}
+	call, _ = env.ego.last("page_evaluate")
+	profile = emulationMap(call.Args["emulations"])["T1"]
+	if profile.UserAgent != nil || profile.Touch == nil || profile.Metrics != nil {
+		t.Errorf("after UA reset profile = %+v", profile)
+	}
+
+	// Disabling touch clears the last component; no emulation is injected.
+	if res := mobileCDPCall(t, env, sid, policy.CDPMethodSetTouch, map[string]any{"enabled": false}); res.IsError {
+		t.Fatalf("disable touch: %+v", res.StructuredContent)
+	}
+	if res := env.callTool("page_evaluate", map[string]any{"browser_session_id": sid, "expression": "4"}); res.IsError {
+		t.Fatalf("page_evaluate after touch disable: %+v", res.StructuredContent)
+	}
+	call, _ = env.ego.last("page_evaluate")
+	if len(emulationMap(call.Args["emulations"])) != 0 {
+		t.Errorf("emulation injected after all components cleared: %+v", call.Args)
+	}
+
+	// Invalid params are rejected before the runtime and recorded as deny.
+	before := env.ego.count("cdp")
+	bad := mobileCDPCall(t, env, sid, policy.CDPMethodSetUserAgent, map[string]any{"userAgent": "MobileUA", "acceptLanguage": "zh-CN,zh;q=0.9"})
+	if !bad.IsError || errCode(bad) != "cdp_params_invalid" {
+		t.Errorf("bad acceptLanguage = %+v", bad.StructuredContent)
+	}
+	if bad.Decision != "deny" {
+		t.Errorf("cdp_params_invalid decision = %q, want deny", bad.Decision)
+	}
+	if env.ego.count("cdp") != before {
+		t.Errorf("rejected params reached runtime")
+	}
+}
+
+func TestMobileEmulationTargetScopedClearAndHandoff(t *testing.T) {
+	env := newTestEnv(t)
+	enableAllAdvanced(env)
+	env.ego.setHandler(emulationHandler(nil))
+	sid := env.createSession()
+
+	selectTab(t, env, sid, "tab-a")
+	if res := mobileCDPCall(t, env, sid, policy.CDPMethodSetUserAgent, map[string]any{"userAgent": "UA-A"}); res.IsError {
+		t.Fatalf("set UA A: %+v", res.StructuredContent)
+	}
+	if res := mobileCDPCall(t, env, sid, policy.CDPMethodSetTouch, map[string]any{"enabled": true, "maxTouchPoints": 5}); res.IsError {
+		t.Fatalf("set touch A: %+v", res.StructuredContent)
+	}
+	if res := mobileCDPCall(t, env, sid, policy.CDPMethodSetDeviceMetrics, map[string]any{"width": 390, "height": 844, "deviceScaleFactor": 3, "mobile": true}); res.IsError {
+		t.Fatalf("set metrics A: %+v", res.StructuredContent)
+	}
+	selectTab(t, env, sid, "tab-b")
+	if res := mobileCDPCall(t, env, sid, policy.CDPMethodSetUserAgent, map[string]any{"userAgent": "UA-B"}); res.IsError {
+		t.Fatalf("set UA B: %+v", res.StructuredContent)
+	}
+	if res := mobileCDPCall(t, env, sid, policy.CDPMethodSetDeviceMetrics, map[string]any{"width": 844, "height": 390, "deviceScaleFactor": 3, "mobile": true, "screenOrientation": map[string]any{"type": "landscapePrimary", "angle": 90}}); res.IsError {
+		t.Fatalf("set metrics B: %+v", res.StructuredContent)
+	}
+
+	// Each tab replays its own profile; switching does not cross-apply.
+	if res := env.callTool("page_evaluate", map[string]any{"browser_session_id": sid, "expression": "B"}); res.IsError {
+		t.Fatalf("page_evaluate B: %+v", res.StructuredContent)
+	}
+	call, _ := env.ego.last("page_evaluate")
+	ems := emulationMap(call.Args["emulations"])
+	if ems["tab-a"].UserAgent == nil || ems["tab-a"].UserAgent.UserAgent != "UA-A" ||
+		ems["tab-b"].UserAgent == nil || ems["tab-b"].UserAgent.UserAgent != "UA-B" {
+		t.Errorf("target profiles after T2 op = %+v", ems)
+	}
+	selectTab(t, env, sid, "tab-a")
+	if res := env.callTool("page_evaluate", map[string]any{"browser_session_id": sid, "expression": "A"}); res.IsError {
+		t.Fatalf("page_evaluate A: %+v", res.StructuredContent)
+	}
+	call, _ = env.ego.last("page_evaluate")
+	ems = emulationMap(call.Args["emulations"])
+	if p := ems["tab-a"]; p.Touch == nil || p.Touch.MaxTouchPoints != 5 || p.Metrics == nil || p.Metrics.Width != 390 {
+		t.Errorf("tab-a profile = %+v", p)
+	}
+
+	// Clearing UA on tab-a leaves touch/metrics and tab-b's profile intact.
+	if res := mobileCDPCall(t, env, sid, policy.CDPMethodSetUserAgent, map[string]any{"userAgent": ""}); res.IsError {
+		t.Fatalf("reset UA A: %+v", res.StructuredContent)
+	}
+	if res := env.callTool("page_evaluate", map[string]any{"browser_session_id": sid, "expression": "A2"}); res.IsError {
+		t.Fatalf("page_evaluate A2: %+v", res.StructuredContent)
+	}
+	call, _ = env.ego.last("page_evaluate")
+	ems = emulationMap(call.Args["emulations"])
+	if ems["tab-a"].UserAgent != nil || ems["tab-a"].Touch == nil || ems["tab-b"].UserAgent == nil || ems["tab-b"].UserAgent.UserAgent != "UA-B" {
+		t.Errorf("profiles after tab-a UA clear = %+v", ems)
+	}
+
+	// Handoff while tab-b is current clears only tab-b's record; tab-a is kept.
+	selectTab(t, env, sid, "tab-b")
+	before := len(cdpCalls(env))
+	if res := env.callTool("handoff", map[string]any{"browser_session_id": sid, "reason": "user"}); res.IsError {
+		t.Fatalf("handoff: %+v", res.StructuredContent)
+	}
+	if len(cdpCalls(env)) != before+1 {
+		t.Fatalf("handoff cdp calls = %d, want %d", len(cdpCalls(env)), before+1)
+	}
+	last := cdpCalls(env)[len(cdpCalls(env))-1]
+	profiles, _ := last.Args["emulation_profiles"].(map[string]policy.EmulationProfile)
+	if _, ok := profiles["tab-b"]; !ok {
+		t.Errorf("handoff profiles missing tab-b: %+v", profiles)
+	}
+	rr := env.callTool("resume_request", map[string]any{"browser_session_id": sid, "reason": "continue"})
+	if rr.IsError {
+		t.Fatalf("resume_request: %+v", rr.StructuredContent)
+	}
+	aid, _ := rr.StructuredContent["approval_id"].(string)
+	if _, _, terr := env.mgr.DecideApproval(context.Background(), aid, true); terr != nil {
+		t.Fatalf("approve: %v", terr)
+	}
+	if res := env.callTool("snapshot", map[string]any{"browser_session_id": sid}); res.IsError {
+		t.Fatalf("snapshot after resume: %+v", res.StructuredContent)
+	}
+	call, _ = env.ego.last("snapshot")
+	ems = emulationMap(call.Args["emulations"])
+	if _, ok := ems["tab-b"]; ok {
+		t.Errorf("tab-b record resurrected after handoff: %+v", ems)
+	}
+	if p, ok := ems["tab-a"]; !ok || p.Touch == nil || p.Metrics == nil {
+		t.Errorf("tab-a record lost during tab-b handoff: %+v", ems)
+	}
+}
+
+func TestHandoffPartialComponentClearFailureDiscardsTarget(t *testing.T) {
+	env := newTestEnv(t)
+	enableAllAdvanced(env)
+	env.ego.setHandler(func(op string, args map[string]any) (ego.OpResult, *ego.OpError, bool) {
+		switch op {
+		case "cdp":
+			if skip, _ := args["handoff_clear"].(bool); skip {
+				data, _ := json.Marshal(map[string]any{
+					"steps": []any{
+						map[string]any{"ok": false, "method": policy.CDPMethodSetUserAgent, "error": map[string]any{"code": "upstream_error", "message": "clear UA failed"}},
+						map[string]any{"ok": true, "method": policy.CDPMethodSetTouch},
+						map[string]any{"ok": true, "method": policy.CDPMethodClearDeviceMetrics},
+					},
+					"target_id": "T1",
+					"skipped":   false,
+				})
+				return ego.OpResult{Data: data}, nil, true
+			}
+			data, _ := json.Marshal(map[string]any{"steps": []any{map[string]any{"ok": true}}, "target_id": "T1"})
+			return ego.OpResult{Data: data}, nil, true
+		}
+		return ego.OpResult{}, nil, false
+	})
+	sid := env.createSession()
+	if res := mobileCDPCall(t, env, sid, policy.CDPMethodSetUserAgent, map[string]any{"userAgent": "MobileUA"}); res.IsError {
+		t.Fatalf("set UA: %+v", res.StructuredContent)
+	}
+	if res := mobileCDPCall(t, env, sid, policy.CDPMethodSetTouch, map[string]any{"enabled": true, "maxTouchPoints": 5}); res.IsError {
+		t.Fatalf("set touch: %+v", res.StructuredContent)
+	}
+	if res := mobileCDPCall(t, env, sid, policy.CDPMethodSetDeviceMetrics, map[string]any{"width": 390, "height": 844, "deviceScaleFactor": 3, "mobile": true}); res.IsError {
+		t.Fatalf("set metrics: %+v", res.StructuredContent)
+	}
+	before := len(cdpCalls(env))
+	res := env.callTool("handoff", map[string]any{"browser_session_id": sid, "reason": "user"})
+	if res.IsError {
+		t.Fatalf("handoff must continue on partial clear failure: %+v", res.StructuredContent)
+	}
+	if len(cdpCalls(env)) != before+1 {
+		t.Fatalf("handoff cdp calls = %d, want %d", len(cdpCalls(env)), before+1)
+	}
+	last := cdpCalls(env)[len(cdpCalls(env))-1]
+	profiles, _ := last.Args["emulation_profiles"].(map[string]policy.EmulationProfile)
+	p, ok := profiles["T1"]
+	if !ok || p.UserAgent == nil || p.Touch == nil || p.Metrics == nil {
+		t.Errorf("handoff profiles should contain all components: %+v", profiles)
+	}
+	if env.ego.count("handoff") != 1 {
+		t.Errorf("handoff op count = %d, want 1", env.ego.count("handoff"))
+	}
+	// Even partial failure discards the current target's replay record.
+	rr := env.callTool("resume_request", map[string]any{"browser_session_id": sid, "reason": "continue"})
+	aid, _ := rr.StructuredContent["approval_id"].(string)
+	if _, _, terr := env.mgr.DecideApproval(context.Background(), aid, true); terr != nil {
+		t.Fatalf("approve: %v", terr)
+	}
+	if res := env.callTool("snapshot", map[string]any{"browser_session_id": sid}); res.IsError {
+		t.Fatalf("snapshot after resume: %+v", res.StructuredContent)
+	}
+	call, _ := env.ego.last("snapshot")
+	if len(emulationMap(call.Args["emulations"])) != 0 {
+		t.Errorf("emulation resurrected after partial handoff clear: %+v", call.Args)
 	}
 }
 

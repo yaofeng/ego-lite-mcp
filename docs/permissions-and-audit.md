@@ -14,7 +14,7 @@
 - 五个核心 scope：`session`、`read`、`action`、`batch`、`handoff`（默认新 Key 全开）。
 - 五个高级能力开关默认全部关闭，创建/更新 Key 时开启任一项必须同时提供 `advanced_ack=true`（GUI 需勾选风险确认）；关闭高级能力无需 ack。变更后下一次 MCP 调用立即生效（已排队调用重新鉴权）。
   - `page_script` → `page_evaluate`：在页面上下文执行字符串表达式/脚本，读取或修改页面数据；审计只记录表达式 SHA-256 与长度、结果哈希与字节数。
-  - `cdp` → `cdp_command`：仅允许 11 个白名单 CDP 方法（9 个查询方法 + `Emulation.setDeviceMetricsOverride`/`Emulation.clearDeviceMetricsOverride` 设备视口模拟，见 `docs/tool-matrix.md`；沿用现有 `cdp` 授权，无独立开关）；参数字段按方法限制，结果上限 256 KiB。视口模拟按运行时解析的实际 target id 保存（默认标签与显式选中同一物理标签视为同一 target），仅影响设置时的标签页，不会套用到其他标签页；ego-browser 每轮结束后会重置 CDP override，服务端在后续页面操作前按实际当前 target 自动重放（切换其他标签不重放/不清除，切回后恢复重放），显式清除后停止重放；`handoff` 仅在当前实际 target 属于本会话设置过的目标时 best-effort 清除该 target 并清理记录，清除失败不阻断交接。
+  - `cdp` → `cdp_command`：仅允许 13 个白名单 CDP 方法（9 个查询方法 + 设备视口/屏幕方向、UA/Client Hints 与触摸模拟，见 `docs/tool-matrix.md`；沿用现有 `cdp` 授权，无独立开关；开启 CDP 的 Key 升级后即可使用新增方法并可修改当前标签页 UA、请求头/Client Hints、触摸能力与屏幕方向）；参数字段按方法严格限制，结果上限 256 KiB。UA、触摸和视口/屏幕三组模拟按运行时解析的实际 target id 分别保存（默认标签与显式选中同一物理标签视为同一 target），仅影响设置时的标签页，不会套用到其他标签页；ego-browser 每轮结束后会重置 CDP/Network override，服务端在后续页面操作前按实际当前 target 自动重放（切换其他标签不重放/不清除，切回后恢复重放），各组件可独立清除；`handoff` 仅在当前实际 target 属于本会话设置过的目标时对该 target 的已设置组件逐项 best-effort 清除（某项失败仍继续清理其余组件）并丢弃该 target 的重放记录，不阻断交接，其他标签记录保留。
   - `file_upload` → `file_upload`：仅允许上传配置的 `upload_roots` 内的普通文件；每次调用复制到独立暂存（0600），上传后清理。
   - `file_download` → `file_download`：仅写入 `download_root/<session_id>/`，每次请求独立暂存，只有运行时成功、未被取消且交付前复核仍具权限时才原子交付；失败/取消/迟到写入不交付。
   - `frp_credentials` → 解锁核心读工具 `frp_access_info` 的凭据字段：默认（无此能力）调用仅返回已生效接入地址/端口、认证方式、TLS 要求等生成 frpc 配置所需的公开参数，`auth.token`/`auth_token` 为 `null`、`config_toml` 中为 `auth.token = "<restricted>"`，并标记 `token_restricted=true`；具备该能力的 Key 额外获得明文 frps 接入 Token 与完整 `frpc.configs[].config_toml`。该能力与 MCP API Key 完全独立；授权变更在下一次调用（含已排队调用重新鉴权）立即生效，撤销后不再返回明文。
@@ -35,7 +35,7 @@
 **参数脱敏（`params_redacted`）**：
 - `fill`：`value` → `<redacted:N_chars>` + `value_len`（N 为 Unicode 字符数）。
 - `page_evaluate`：`expression` 删除，仅存 `expression_sha256`、`expression_len`。
-- `cdp_command`：仅存 `method`、`param_keys`、`params_bytes`（不存参数值）。
+- `cdp_command`：仅存 `method`、`param_keys`、`params_bytes`（不存参数值；UA、语言、平台、Client Hints、屏幕/方向等值均不写入审计）。
 - `file_upload`：仅存 `local_path_basename`、selector/ref/snapshot_id（不存绝对路径/内容）。
 - `file_download`/`navigate`：URL 去除 query/fragment 值，仅保留 `?<redacted:N_params>`/`#<redacted:N_chars>`。
 - `batch_steps`：顶层仅存 `step_count`、`stop_on_error` 与每步 `tool` + 该子工具脱敏后的 `args_redacted`（fill 值、page_evaluate 表达式等按子工具规则脱敏）。

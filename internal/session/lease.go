@@ -160,22 +160,21 @@ func (l *Lease) emulationAppliesToOp(op string, args map[string]any) bool {
 		return false
 	}
 	if op == "cdp" {
-		// The explicit set/clear commands themselves establish the round's
-		// final override; re-applying the previous metrics first is pointless
-		// and could turn a clear command into two CDP calls.
-		if method, _ := args["method"].(string); method == policy.CDPMethodSetDeviceMetrics || method == policy.CDPMethodClearDeviceMetrics {
+		// Handoff clear manages its own per-component cleanup. Explicit
+		// emulation set/clear commands establish the round's final components;
+		// pre-replaying the previous profile before a clear or replace is
+		// pointless and could make a clear into extra CDP calls.
+		if hc, _ := args["handoff_clear"].(bool); hc {
+			return false
+		}
+		if method, _ := args["method"].(string); policy.IsCDPEmulationMutation(method) {
 			return false
 		}
 	}
 	return true
 }
 
-// MarkEmulationActive records that this session applied a device-metrics
-// override on the runtime target identified by targetID. The runtime resolves
-// the actual target regardless of whether it was the default active tab or an
-// explicitly selected tab. When a test/runtime response omits target_id, fall
-// back to the session's explicit selected tab (possibly "" for the default).
-func (l *Lease) MarkEmulationActive(targetID string, metrics policy.DeviceMetrics) {
+func (l *Lease) updateEmulation(targetID string, update func(policy.EmulationProfile) policy.EmulationProfile) {
 	if l == nil || l.m == nil || l.Session == nil {
 		return
 	}
@@ -186,20 +185,87 @@ func (l *Lease) MarkEmulationActive(targetID string, metrics policy.DeviceMetric
 	defer l.m.emulationMu.Unlock()
 	tabs := l.m.emulation[l.Session.ID]
 	if tabs == nil {
-		tabs = map[string]policy.DeviceMetrics{}
+		tabs = map[string]policy.EmulationProfile{}
 		l.m.emulation[l.Session.ID] = tabs
 	}
-	tabs[targetID] = metrics
+	profile := update(tabs[targetID])
+	if profile.Empty() {
+		delete(tabs, targetID)
+		if len(tabs) == 0 {
+			delete(l.m.emulation, l.Session.ID)
+		}
+		return
+	}
+	tabs[targetID] = profile
 }
 
-// MarkEmulationCleared records that this session cleared a device-metrics
+// MarkUserAgentActive records that this session applied a user-agent override
+// on the runtime target identified by targetID.
+func (l *Lease) MarkUserAgentActive(targetID string, ua policy.UserAgentOverride) {
+	l.updateEmulation(targetID, func(p policy.EmulationProfile) policy.EmulationProfile {
+		cp := ua
+		p.UserAgent = &cp
+		return p
+	})
+}
+
+// MarkUserAgentCleared records that this session reset the user-agent override
+// on the runtime target identified by targetID.
+func (l *Lease) MarkUserAgentCleared(targetID string) {
+	l.updateEmulation(targetID, func(p policy.EmulationProfile) policy.EmulationProfile {
+		p.UserAgent = nil
+		return p
+	})
+}
+
+// MarkTouchActive records that this session enabled touch emulation on the
+// runtime target identified by targetID.
+func (l *Lease) MarkTouchActive(targetID string, touch policy.TouchEmulation) {
+	l.updateEmulation(targetID, func(p policy.EmulationProfile) policy.EmulationProfile {
+		cp := touch
+		p.Touch = &cp
+		return p
+	})
+}
+
+// MarkTouchCleared records that this session disabled touch emulation on the
+// runtime target identified by targetID.
+func (l *Lease) MarkTouchCleared(targetID string) {
+	l.updateEmulation(targetID, func(p policy.EmulationProfile) policy.EmulationProfile {
+		p.Touch = nil
+		return p
+	})
+}
+
+// MarkDeviceMetricsActive records that this session applied a device-metrics
 // override on the runtime target identified by targetID.
-func (l *Lease) MarkEmulationCleared(targetID string) {
+func (l *Lease) MarkDeviceMetricsActive(targetID string, metrics policy.DeviceMetrics) {
+	l.updateEmulation(targetID, func(p policy.EmulationProfile) policy.EmulationProfile {
+		cp := metrics
+		p.Metrics = &cp
+		return p
+	})
+}
+
+// MarkDeviceMetricsCleared records that this session cleared a device-metrics
+// override on the runtime target identified by targetID.
+func (l *Lease) MarkDeviceMetricsCleared(targetID string) {
+	l.updateEmulation(targetID, func(p policy.EmulationProfile) policy.EmulationProfile {
+		p.Metrics = nil
+		return p
+	})
+}
+
+func (l *Lease) removeEmulationTarget(targetID string) {
 	if l == nil || l.m == nil || l.Session == nil {
 		return
 	}
 	if targetID == "" {
 		targetID = l.Session.SelectedTab
+	}
+	if targetID == "" {
+		l.forgetAllEmulation()
+		return
 	}
 	l.m.emulationMu.Lock()
 	defer l.m.emulationMu.Unlock()
@@ -213,9 +279,37 @@ func (l *Lease) MarkEmulationCleared(targetID string) {
 	}
 }
 
+func cloneEmulationProfile(p policy.EmulationProfile) policy.EmulationProfile {
+	out := p
+	if p.UserAgent != nil {
+		ua := *p.UserAgent
+		if p.UserAgent.UserAgentMetadata != nil {
+			md := *p.UserAgent.UserAgentMetadata
+			md.Brands = append([]policy.UserAgentBrand(nil), p.UserAgent.UserAgentMetadata.Brands...)
+			md.FullVersionList = append([]policy.UserAgentBrand(nil), p.UserAgent.UserAgentMetadata.FullVersionList...)
+			md.FormFactors = append([]string(nil), p.UserAgent.UserAgentMetadata.FormFactors...)
+			ua.UserAgentMetadata = &md
+		}
+		out.UserAgent = &ua
+	}
+	if p.Touch != nil {
+		touch := *p.Touch
+		out.Touch = &touch
+	}
+	if p.Metrics != nil {
+		metrics := *p.Metrics
+		if p.Metrics.ScreenOrientation != nil {
+			orientation := *p.Metrics.ScreenOrientation
+			metrics.ScreenOrientation = &orientation
+		}
+		out.Metrics = &metrics
+	}
+	return out
+}
+
 // emulationSnapshot returns a copy of the session's target-keyed emulation
-// overrides for injection into a runtime round.
-func (l *Lease) emulationSnapshot() map[string]policy.DeviceMetrics {
+// profiles for injection into a runtime round.
+func (l *Lease) emulationSnapshot() map[string]policy.EmulationProfile {
 	if l == nil || l.m == nil || l.Session == nil {
 		return nil
 	}
@@ -225,17 +319,17 @@ func (l *Lease) emulationSnapshot() map[string]policy.DeviceMetrics {
 	if len(tabs) == 0 {
 		return nil
 	}
-	out := make(map[string]policy.DeviceMetrics, len(tabs))
-	for id, metrics := range tabs {
-		out[id] = metrics
+	out := make(map[string]policy.EmulationProfile, len(tabs))
+	for id, profile := range tabs {
+		out[id] = cloneEmulationProfile(profile)
 	}
 	return out
 }
 
 // EmulationActiveOnCurrentTab reports whether this session has any stored
-// device-metrics override that could apply to the current tab. With an
-// explicit selected tab the target id is checked directly; on the default tab
-// the runtime resolves the actual target per round.
+// emulation profile that could apply to the current tab. With an explicit
+// selected tab the target id is checked directly; on the default tab the
+// runtime resolves the actual target per round.
 func (l *Lease) EmulationActiveOnCurrentTab() bool {
 	ems := l.emulationSnapshot()
 	if len(ems) == 0 {
@@ -290,12 +384,14 @@ func (l *Lease) forgetAllEmulation() {
 	l.m.forgetEmulation(l.Session.ID)
 }
 
-// clearEmulationBeforeHandoff best-effort clears device-metrics emulation when
-// this session set it on the runtime target that is actually current. The
-// script only clears when the resolved target is in emulation_targets so a
-// default-tab setting is never applied to a different tab. Failures never
-// block handoff. Once control is handed to the user a later resume must not
-// resurrect emulation from the old session state.
+// clearEmulationBeforeHandoff best-effort clears every active emulation
+// component when this session set them on the runtime target that is actually
+// current. The script only clears when the resolved target is in
+// emulation_profiles so a default-tab setting is never applied to a different
+// tab. Each component is attempted even if another component fails; failures
+// never block handoff. The target's replay record is discarded either way so
+// a later resume cannot resurrect the old state; records for other targets
+// stay intact.
 func (l *Lease) clearEmulationBeforeHandoff(ctx context.Context) {
 	ems := l.emulationSnapshot()
 	if len(ems) == 0 {
@@ -306,16 +402,13 @@ func (l *Lease) clearEmulationBeforeHandoff(ctx context.Context) {
 			return
 		}
 	}
-	targets := make(map[string]bool, len(ems))
-	for id := range ems {
-		targets[id] = true
+	profiles := make(map[string]policy.EmulationProfile, len(ems))
+	for id, profile := range ems {
+		profiles[id] = profile
 	}
 	res, terr := l.RunOp(ctx, "cdp", map[string]any{
-		"steps":             []map[string]any{{"method": policy.CDPMethodClearDeviceMetrics, "params": map[string]any{}}},
-		"method":            policy.CDPMethodClearDeviceMetrics,
-		"params":            map[string]any{},
-		"handoff_clear":     true,
-		"emulation_targets": targets,
+		"emulation_profiles": profiles,
+		"handoff_clear":      true,
 	}, l.m.egoTimeout)
 	if terr != nil {
 		l.forgetAllEmulation()
@@ -336,7 +429,7 @@ func (l *Lease) clearEmulationBeforeHandoff(ctx context.Context) {
 		target = l.Session.SelectedTab
 	}
 	if target != "" {
-		l.MarkEmulationCleared(target)
+		l.removeEmulationTarget(target)
 	} else {
 		l.forgetAllEmulation()
 	}

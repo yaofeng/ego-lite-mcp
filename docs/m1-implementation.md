@@ -10,7 +10,7 @@
 | `internal/config` | `Settings`、默认值、R-NET 监听模式校验、数据目录解析 |
 | `internal/store` | SQLite `state.db`（modernc.org/sqlite，CGO 关闭）：迁移、`FinalizeRequest` 单次终态、`MarkInterrupted`、审计分页/统计、截图元数据 |
 | `internal/auth` | `egomcp_<12位id>_<43位secret>` 令牌、SHA-256 摘要、恒定时比较、Bearer 中间件（忽略 URL query token，401/403 映射） |
-| `internal/policy` | 23 工具目录与严格 JSON Schema（`additionalProperties:false`）、scopes/advanced 过滤（5 项高级能力，含 `frp_credentials`）、域名匹配（IDNA/通配）、11 项 CDP 白名单（选择器参数 + 设备视口模拟）、上传/下载路径纯规则 |
+| `internal/policy` | 23 工具目录与严格 JSON Schema（`additionalProperties:false`）、scopes/advanced 过滤（5 项高级能力，含 `frp_credentials`）、域名匹配（IDNA/通配）、13 项 CDP 白名单（选择器参数 + UA/Client Hints、触摸、设备视口/屏幕/方向模拟）、上传/下载路径纯规则 |
 | `internal/audit` | 参数/结果脱敏（fill 长度、page_evaluate hash+长度、URL query/fragment 计数、CDP 键、文件 basename、token 清除、8 KiB 上限）、保留期清理、截图三模式（session_cache 内存 32 MiB/单张 10 MiB、persistent、none） |
 | `internal/ego` | `ExecRunner`（进程组/Job Object、超时/取消/KillAll）、`RenderScript`（JSON 字面量转义 + 唯一 marker）、`ParseResult`、`Adapter`、`Doctor` |
 | `internal/session` | 会话状态机、按会话串行锁（可取消）、队列中调用重新鉴权、`handoff`/`requestResume`/`DecideApproval`、`Recover`、域名阻断、撤销/暂停取消在途与排队调用 |
@@ -24,7 +24,7 @@
 
 ## 2. S2 / 追加规则落地
 
-- **CDP**：对外 11 个方法（9 个查询方法 + `Emulation.setDeviceMetricsOverride`/`Emulation.clearDeviceMetricsOverride`，`Network.getCookies` 已移除；PPY-69 方案 B 沿用 `cdp` 授权）；节点查询参数改为 `selector`（`nodeId` 被拒），在同一次 CLI 调用内按需启用 `DOM`/`CSS`/`Performance`（`CSS.enable` 前先 `DOM.enable`），并按选择器重新解析节点；不跨调用缓存 nodeId。视口模拟按运行时实际 target id 保存并仅作用于该 target（默认标签与显式选中同一物理标签共享 target id）；真实 ego-browser 每轮结束会重置 CDP override，服务端按会话/target 保存已校验参数并在后续页面操作前按实际当前 target 匹配重放（切换其他标签不重放/不清除，切回后恢复），显式清除后停止重放；`handoff` 时仅当当前实际 target 由本会话设置过才 best-effort 清除该 target，清除失败不阻断交接。`Runtime.evaluate` 等其他方法在到达运行时前被拒绝。
+- **CDP**：对外 13 个方法（9 个查询方法 + `Emulation.setDeviceMetricsOverride`/`Emulation.clearDeviceMetricsOverride` + `Network.setUserAgentOverride`/`Emulation.setTouchEmulationEnabled`，`Network.getCookies` 已移除；PPY-69 方案 B 沿用 `cdp` 授权）；节点查询参数改为 `selector`（`nodeId` 被拒），在同一次 CLI 调用内按需启用 `DOM`/`CSS`/`Performance`（`CSS.enable` 前先 `DOM.enable`），并按选择器重新解析节点；不跨调用缓存 nodeId。UA/Client Hints、触摸和视口/屏幕三组模拟按运行时实际 target id 分别保存并仅作用于该 target（默认标签与显式选中同一物理标签共享 target id）；真实 ego-browser 每轮结束会重置 CDP/Network override，服务端按会话/target 保存已校验参数并在后续页面操作前按 UA → 触摸 → 视口顺序重放（切换其他标签不重放/不清除，切回后恢复），各组件可独立清除；`handoff` 时仅当当前实际 target 由本会话设置过才对该 target 的已设置组件逐项 best-effort 清除（某项失败仍继续其余组件），清除失败不阻断交接并丢弃该 target 记录。`Runtime.evaluate`、`Network.setExtraHTTPHeaders`、`Emulation.setEmitTouchEventsForMouse`、`Input.*` 等其他方法在到达运行时前被拒绝。
 - **文件上传**：先做绝对路径/UNC/设备路径/符号链接/普通文件/大小/根目录校验，再复制到 `<data_dir>/tmp/<request_id>/`（0600），把暂存路径交给运行时，调用结束删除暂存。
 - **文件下载**：运行时只写入每请求独立暂存目录；仅当调用成功、请求未取消且 Key 仍具 `file_download` 权限时，才原子重命名交付到 `<download_root>/<session_id>/<净化名>`；取消/超时/撤权不交付；迟到写入由定时清理移除；结果未知/撤权在结构化结果与审计摘要中如实标明（`request_canceled`、`underlying_transfer`、`delivered`）。
 - **批量与排队**：`batch_steps` 每一步执行前重新加载 Key 权限并校验 state/域名，撤权后当前步骤起立即被拒（`permission_denied`/`advanced_disabled`），后续步骤记 `skipped`；等待会话锁的调用在获得锁后重新鉴权，撤销/禁用会取消排队与在途调用。

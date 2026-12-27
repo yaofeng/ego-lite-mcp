@@ -11,11 +11,12 @@ import (
 
 // toolCDPCommand implements the gated cdp capability.
 //
-// External surface stays the eleven whitelisted methods (nine read-only CDP
-// queries plus Emulation set/clear device metrics). Internally the adapter
-// uses page.cdp(), enables DOM/CSS/Performance on demand inside the same CLI
-// call, and passes selector-based node queries so the runtime re-resolves the
-// node in that call (node ids are never reused across calls).
+// External surface is the fixed whitelist (nine read-only CDP queries plus the
+// controlled emulation methods for UI, touch, metrics, screen and orientation).
+// Internally the adapter uses page.cdp(), enables DOM/CSS/Performance on demand
+// inside the same CLI call, and passes selector-based node queries so the
+// runtime re-resolves the node in that call (node ids are never reused across
+// calls).
 func (r *Registry) toolCDPCommand(ctx context.Context, call Call, lease *session.Lease, raw json.RawMessage) Result {
 	var a struct {
 		Method string          `json:"method"`
@@ -68,10 +69,22 @@ func (r *Registry) toolCDPCommand(ctx context.Context, call Call, lease *session
 	switch cmd.Method {
 	case policy.CDPMethodSetDeviceMetrics:
 		if cmd.DeviceMetrics != nil {
-			lease.MarkEmulationActive(targetID, *cmd.DeviceMetrics)
+			lease.MarkDeviceMetricsActive(targetID, *cmd.DeviceMetrics)
 		}
 	case policy.CDPMethodClearDeviceMetrics:
-		lease.MarkEmulationCleared(targetID)
+		lease.MarkDeviceMetricsCleared(targetID)
+	case policy.CDPMethodSetUserAgent:
+		if cmd.UserAgent != nil && cmd.UserAgent.UserAgent != "" {
+			lease.MarkUserAgentActive(targetID, *cmd.UserAgent)
+		} else {
+			lease.MarkUserAgentCleared(targetID)
+		}
+	case policy.CDPMethodSetTouch:
+		if cmd.Touch != nil && cmd.Touch.Enabled {
+			lease.MarkTouchActive(targetID, *cmd.Touch)
+		} else {
+			lease.MarkTouchCleared(targetID)
+		}
 	}
 	if terr := lease.VerifyDomainsAfterAction(ctx); terr != nil {
 		return errorResult(terr)

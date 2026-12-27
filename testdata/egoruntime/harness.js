@@ -34,6 +34,7 @@ const workdir = process.env.HARNESS_WORKDIR || process.cwd();
 const pngPath = process.env.HARNESS_PNG || path.join(__dirname, 'sample.png');
 const downloadName = process.env.HARNESS_DOWNLOAD_NAME || 'sample.txt';
 const downloadContent = process.env.HARNESS_DOWNLOAD_CONTENT || 'sample download content\n';
+const failCdpMethods = new Set(String(process.env.HARNESS_FAIL_CDP_METHODS || '').split(',').map((v) => v.trim()).filter(Boolean));
 
 function defaultProfiles() {
   return [{ id: 'Default', name: 'Sanitized Display Name', isDefault: true }];
@@ -55,9 +56,14 @@ if (!state.nextProfileId) state.nextProfileId = 1;
 if (!state.spaces) state.spaces = {};
 if (!state.nextSpaceId) state.nextSpaceId = 101;
 // A new nodejs round opens a fresh CDP session: real ego-browser drops any
-// Emulation override from the previous round, so start each invocation clean.
+// Emulation/Network override from the previous round, so start each invocation
+// clean.
 for (const sp of Object.values(state.spaces)) {
-  for (const t of ((sp && sp.tabs) || [])) t.emulation = null;
+  for (const t of ((sp && sp.tabs) || [])) {
+    t.emulation = null;
+    t.userAgent = null;
+    t.touch = null;
+  }
 }
 
 const calls = [];
@@ -267,6 +273,11 @@ function makePage(space, tab) {
       if (!Array.isArray(state.cdpLog)) state.cdpLog = [];
       state.cdpLog.push({ tab: tab.label, method, params: params === undefined ? null : params });
       if (!method || typeof method !== 'string') throw new Error('cdp method must be a non-empty string');
+      if (failCdpMethods.has(method)) {
+        const e = new Error('injected CDP failure for ' + method);
+        e.code = 'upstream_error';
+        throw e;
+      }
       if (method === 'DOM.enable') { enabled.add('DOM'); return {}; }
       if (method === 'CSS.enable') {
         if (!enabled.has('DOM')) throw new Error('DOM agent needs to be enabled first.');
@@ -302,12 +313,45 @@ function makePage(space, tab) {
       if (method === 'Page.getLayoutMetrics') return { cssLayoutViewport: { clientWidth: 800, clientHeight: 600 }, cssContentSize: { width: 800, height: 1200 } };
       if (method === 'Page.getNavigationHistory') return { currentIndex: 0, entries: [{ id: 1, url: tab.url || 'about:blank', title: tab.title || '' }] };
       if (method === 'Runtime.getHeapUsage') return { usedSize: 1024, totalSize: 4096 };
+      if (method === 'Network.setUserAgentOverride') {
+        const p = params || {};
+        if (typeof p.userAgent !== 'string') throw new Error('Invalid parameters');
+        if (p.userAgent === '') {
+          tab.userAgent = null;
+        } else {
+          tab.userAgent = Object.assign({}, p);
+        }
+        return {};
+      }
+      if (method === 'Emulation.setTouchEmulationEnabled') {
+        const p = params || {};
+        if (typeof p.enabled !== 'boolean') throw new Error('Invalid parameters');
+        if (!p.enabled) {
+          tab.touch = null;
+        } else {
+          if (!Number.isInteger(p.maxTouchPoints) || p.maxTouchPoints < 1) throw new Error('Invalid parameters');
+          tab.touch = { enabled: true, maxTouchPoints: p.maxTouchPoints };
+        }
+        return {};
+      }
       if (method === 'Emulation.setDeviceMetricsOverride') {
         const p = params || {};
         if (!Number.isInteger(p.width) || !Number.isInteger(p.height) || typeof p.deviceScaleFactor !== 'number' || typeof p.mobile !== 'boolean') {
           throw new Error('Invalid parameters');
         }
-        tab.emulation = { width: p.width, height: p.height, deviceScaleFactor: p.deviceScaleFactor, mobile: p.mobile };
+        const stored = { width: p.width, height: p.height, deviceScaleFactor: p.deviceScaleFactor, mobile: p.mobile };
+        if (p.screenWidth !== undefined || p.screenHeight !== undefined) {
+          if (!Number.isInteger(p.screenWidth) || !Number.isInteger(p.screenHeight)) throw new Error('Invalid parameters');
+          stored.screenWidth = p.screenWidth;
+          stored.screenHeight = p.screenHeight;
+        }
+        if (p.screenOrientation !== undefined) {
+          if (!p.screenOrientation || typeof p.screenOrientation !== 'object' || typeof p.screenOrientation.type !== 'string' || !Number.isInteger(p.screenOrientation.angle)) {
+            throw new Error('Invalid parameters');
+          }
+          stored.screenOrientation = { type: p.screenOrientation.type, angle: p.screenOrientation.angle };
+        }
+        tab.emulation = stored;
         return {};
       }
       if (method === 'Emulation.clearDeviceMetricsOverride') {
