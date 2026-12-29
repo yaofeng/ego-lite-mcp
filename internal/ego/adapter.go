@@ -66,14 +66,14 @@ func (a *Adapter) RunOp(ctx context.Context, op string, args map[string]any, tim
 	if res.TimedOut {
 		return out, &OpError{Code: "upstream_timeout", Message: "ego-browser call timed out"}
 	}
-	parsed, perr := ParseResult(res.Stderr, marker)
+	parsed, perr := ParseOutput(res.Stdout, res.Stderr, marker)
 	if perr != nil {
 		if res.PauseDetected || parsed.PauseDetected {
 			out.PauseDetected = true
 			return out, nil
 		}
 		if res.ExitCode != 0 {
-			return out, &OpError{Code: "upstream_error", Message: fmt.Sprintf("ego-browser exited with code %d: %s", res.ExitCode, sanitizeOpMessage(lastLines(out.Stderr, 3)))}
+			return out, &OpError{Code: "upstream_error", Message: fmt.Sprintf("ego-browser exited with code %d: %s", res.ExitCode, sanitizeOpMessage(outputTail(res.Stdout, res.Stderr, 3)))}
 		}
 		if oe, ok := perr.(*OpError); ok {
 			return out, oe
@@ -145,4 +145,18 @@ func lastLines(s string, n int) string {
 		lines = lines[len(lines)-n:]
 	}
 	return strings.Join(lines, " | ")
+}
+
+// outputTail summarizes the last lines of both streams for exit-code errors.
+// ego-browser 0.6.6 moved script output (and some failures) to stdout, so
+// looking only at stderr can hide the actual diagnostic.
+func outputTail(stdout, stderr []byte, n int) string {
+	parts := make([]string, 0, 2)
+	if s := lastLines(string(stderr), n); s != "" {
+		parts = append(parts, "stderr: "+s)
+	}
+	if s := lastLines(string(stdout), n); s != "" {
+		parts = append(parts, "stdout: "+s)
+	}
+	return strings.Join(parts, " | ")
 }

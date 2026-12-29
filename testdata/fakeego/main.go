@@ -3,13 +3,15 @@
 //
 // It reads a generated script from stdin, extracts the
 // `const __EGOMCP_OP`, `const __EGOMCP_ARGS` and `const __EGOMCP_MARKER`
-// lines, and emits all output on stderr to mirror the real runtime (the real
-// `ego-browser nodejs` command writes script output and its trailing status
-// line to stderr and leaves stdout empty).
+// lines, and by default emits all output on stderr to mirror the 0.6.5 real
+// runtime (`ego-browser nodejs` wrote script output and its trailing status
+// line to stderr and left stdout empty). The `stdout_result` and
+// `pause_stdout` scenarios mirror ego-browser 0.6.6, where script console.log
+// output goes to stdout while the CLI's own notices stay on stderr.
 //
 // Behaviour is selected with environment variables:
 //
-//	FAKEEGO_SCENARIO   ok | exit1 | pause | result_error | hang | delayed_write | lingering_child | node_reuse | ownership_user (default ok)
+//	FAKEEGO_SCENARIO   ok | exit1 | pause | result_error | stdout_result | pause_stdout | hang | delayed_write | lingering_child | node_reuse | ownership_user (default ok)
 //	FAKEEGO_EXIT_CODE  override the process exit code
 //	FAKEEGO_LOG        append one JSON line per invocation to this file
 //	FAKEEGO_HANG_MS    hang duration (default 60000)
@@ -369,13 +371,17 @@ func fakeHandleDownload(rawArgs json.RawMessage) json.RawMessage {
 	return b
 }
 
-func emitResult(marker string, env resultEnvelope) {
+func emitResultTo(w io.Writer, marker string, env resultEnvelope) {
 	data, err := json.Marshal(env)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error: fakeego marshal result: %v\n", err)
 		return
 	}
-	fmt.Fprintf(os.Stderr, "%s%s\n", marker, data)
+	fmt.Fprintf(w, "%s%s\n", marker, data)
+}
+
+func emitResult(marker string, env resultEnvelope) {
+	emitResultTo(os.Stderr, marker, env)
 }
 
 func fakeegoVersion() string {
@@ -468,6 +474,11 @@ func main() {
 		emitResult(sc.Marker, resultEnvelope{OK: true, Op: sc.Op, Args: sc.Args, Data: data})
 	case "ownership_user":
 		emitResult(sc.Marker, resultEnvelope{OK: true, Op: sc.Op, Args: sc.Args, Ownership: "agentDelegatedToUser"})
+	case "stdout_result":
+		// ego-browser 0.6.6 routes script console.log to stdout. Keep a CLI
+		// notice on stderr so tests prove stderr noise does not hide it.
+		fmt.Fprintln(os.Stderr, "[ego-browser:notice] fakeego 0.6.6 stream layout")
+		emitResultTo(os.Stdout, sc.Marker, resultEnvelope{OK: true, Op: sc.Op, Args: sc.Args, Data: extractFakeData(sc.Args)})
 	case "exit1":
 		fmt.Fprintf(os.Stderr, "Error: fakeego simulated failure for op %q\n", sc.Op)
 		exitCode = 1
@@ -488,6 +499,8 @@ func main() {
 		exitCode = scenarioNodeReuse(sc)
 	case "pause":
 		fmt.Fprint(os.Stderr, fullPause)
+	case "pause_stdout":
+		fmt.Fprint(os.Stdout, fullPause)
 	case "hang":
 		child := grandchildCommand()
 		if err := child.Start(); err != nil {

@@ -1,15 +1,16 @@
 # fakeego — `ego-browser` 测试替身
 
 `fakeego` 模拟官方 `ego-browser nodejs` 的进程行为：从 stdin 读脚本，解析三行
-`const __EGOMCP_OP` / `const __EGOMCP_ARGS` / `const __EGOMCP_MARKER`，所有输出写
-**stderr**（stdout 保持为空），第一行输出 `[fakeego] pid=<pid>`，并带一行
-`[ego-browser:notice]`。结构化结果行格式为 `<marker>{json}`。
+`const __EGOMCP_OP` / `const __EGOMCP_ARGS` / `const __EGOMCP_MARKER`，默认所有输出写
+**stderr**（stdout 保持为空，模拟 ego-browser 0.6.5），第一行输出 `[fakeego] pid=<pid>`，并带一行
+`[ego-browser:notice]`。结构化结果行格式为 `<marker>{json}`。`stdout_result` / `pause_stdout`
+场景模拟 ego-browser 0.6.6：脚本输出写到 **stdout**，CLI 自身 notice 仍在 stderr。
 
 ## 环境变量
 
 | 变量 | 作用 |
 | --- | --- |
-| `FAKEEGO_SCENARIO` | `ok`（默认）、`exit1`、`result_error`、`pause`、`hang`、`delayed_write`、`lingering_child`、`node_reuse`、`ownership_user` |
+| `FAKEEGO_SCENARIO` | `ok`（默认）、`exit1`、`result_error`、`stdout_result`、`pause`、`pause_stdout`、`hang`、`delayed_write`、`lingering_child`、`node_reuse`、`ownership_user` |
 | `FAKEEGO_EXIT_CODE` | 覆盖进程退出码 |
 | `FAKEEGO_LOG` | 每次调用追加一行 JSON（ts、pid、op、args、scenario、script_bytes） |
 | `FAKEEGO_HANG_MS` | `hang` 持续时间（默认 60000） |
@@ -26,6 +27,8 @@
 ## 基础场景
 
 - `ok`：stderr 输出 notice + `<marker>{"ok":true,"op":...,"args":...}`，exit 0；`screenshot` 返回内置有效 PNG；`download` 按 `args.save_to` 写入 `FAKEGO_DOWNLOAD_CONTENT`（模拟运行时落盘暂存文件）。
+- `stdout_result`：exit 0，`<marker>{"ok":true,...}` 写到 stdout，stderr 保留 `[fakeego]` 与 `[ego-browser:notice]` 噪声（模拟 ego-browser 0.6.6 的流布局）；支持 `__fake_data`。
+- `pause_stdout`：exit 0，官方暂停原文写到 stdout，无 marker（模拟 0.6.6 下暂停文本出现在脚本输出通道）。
 - `exit1`：stderr 输出 `Error: ...`，exit 1，无 marker。
 - `result_error`：exit 0，marker 中 `{"ok":false,"error":{"code":"fake_error",...}}`。
 - `pause`：exit 0，stderr 输出官方暂停原文（`Control of this task space is with the user...`），**无 marker**（模拟退出码为 0 但被接管阻断）。

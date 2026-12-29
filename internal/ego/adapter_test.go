@@ -153,6 +153,68 @@ func fullPauseLike() string {
 	return PauseText + "\nThis is a hard stop, not an obstacle to route around — do not retry and do not take control back on your own."
 }
 
+// TestParseOutput covers ego-browser 0.6.6, which writes script console.log
+// output to stdout while keeping its own notices on stderr.
+func TestParseOutput(t *testing.T) {
+	marker := "__EGOMCP_RESULT__:mine"
+	t.Run("marker_in_stdout_with_stderr_notice", func(t *testing.T) {
+		stdout := "some script output\n" + marker + `{"ok":true,"data":{"profiles":[]}}` + "\n"
+		stderr := "[ego-browser:notice] update available\n"
+		res, err := ParseOutput([]byte(stdout), []byte(stderr), marker)
+		if err != nil {
+			t.Fatalf("ParseOutput: %v", err)
+		}
+		if !res.OK || res.PauseDetected || string(res.Data) != `{"profiles":[]}` {
+			t.Errorf("unexpected result: %+v data=%s", res, res.Data)
+		}
+	})
+	t.Run("marker_in_stderr_legacy_layout", func(t *testing.T) {
+		stdout := ""
+		stderr := marker + `{"ok":true,"data":{"x":2}}` + "\n"
+		res, err := ParseOutput([]byte(stdout), []byte(stderr), marker)
+		if err != nil || !res.OK || string(res.Data) != `{"x":2}` {
+			t.Fatalf("res=%+v err=%v", res, err)
+		}
+	})
+	t.Run("structured_error_on_stdout", func(t *testing.T) {
+		stdout := marker + `{"ok":false,"error":{"code":"fake_error","message":"boom"}}` + "\n"
+		res, err := ParseOutput([]byte(stdout), []byte("[ego-browser:notice] x\n"), marker)
+		if err != nil {
+			t.Fatalf("ParseOutput: %v", err)
+		}
+		if res.OK || res.Error == nil || res.Error.Code != "fake_error" {
+			t.Errorf("unexpected result: %+v", res)
+		}
+	})
+	t.Run("marker_wins_over_pause_text_in_other_stream", func(t *testing.T) {
+		stdout := marker + `{"ok":true,"data":{"x":3}}` + "\n"
+		stderr := fullPauseLike() + "\n"
+		res, err := ParseOutput([]byte(stdout), []byte(stderr), marker)
+		if err != nil {
+			t.Fatalf("ParseOutput: %v", err)
+		}
+		if res.PauseDetected || !res.OK || string(res.Data) != `{"x":3}` {
+			t.Errorf("marker must win over pause text: %+v", res)
+		}
+	})
+	t.Run("pause_text_on_stdout", func(t *testing.T) {
+		res, err := ParseOutput([]byte(fullPauseLike()+"\n"), []byte("[ego-browser:notice] x\n"), marker)
+		if err != nil {
+			t.Fatalf("ParseOutput: %v", err)
+		}
+		if !res.PauseDetected {
+			t.Errorf("PauseDetected = false, want true")
+		}
+	})
+	t.Run("no_marker_anywhere", func(t *testing.T) {
+		_, err := ParseOutput([]byte("stdout noise\n"), []byte("[ego-browser:notice] nothing\n"), marker)
+		oe, ok := err.(*OpError)
+		if !ok || oe.Code != "upstream_protocol_error" {
+			t.Errorf("err = %v, want upstream_protocol_error", err)
+		}
+	})
+}
+
 func TestAdapterRunOp(t *testing.T) {
 	bin := buildFakeEgo(t)
 	adapter := NewAdapter(NewExecRunner(bin))
@@ -201,6 +263,27 @@ func TestAdapterRunOp(t *testing.T) {
 		}
 		if !res.HandedOff() || res.Ownership != "agentDelegatedToUser" {
 			t.Errorf("expected ownership user handoff, got %+v", res)
+		}
+	})
+	t.Run("stdout_result_0606", func(t *testing.T) {
+		res, opErr := adapter.RunOp(ctx, "profiles", map[string]any{"__fake_data": map[string]any{"profiles": []any{map[string]any{"id": "p1", "name": "P1"}}}}, 30*time.Second, []string{"FAKEEGO_SCENARIO=stdout_result"})
+		if opErr != nil {
+			t.Fatalf("RunOp: %v", opErr)
+		}
+		if res.ExitCode != 0 || res.HandedOff() {
+			t.Errorf("unexpected result: %+v", res)
+		}
+		if string(res.Data) != `{"profiles":[{"id":"p1","name":"P1"}]}` {
+			t.Errorf("data = %s", res.Data)
+		}
+	})
+	t.Run("pause_handoff_on_stdout", func(t *testing.T) {
+		res, opErr := adapter.RunOp(ctx, "click", map[string]any{"selector": "#a"}, 30*time.Second, []string{"FAKEEGO_SCENARIO=pause_stdout"})
+		if opErr != nil {
+			t.Fatalf("pause should not be an adapter error: %v", opErr)
+		}
+		if !res.HandedOff() {
+			t.Errorf("HandedOff = false, result=%+v", res)
 		}
 	})
 	t.Run("missing_binary", func(t *testing.T) {

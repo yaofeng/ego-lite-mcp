@@ -91,6 +91,42 @@ func TestExecRunnerPauseDetectedEvenWithExitZero(t *testing.T) {
 	}
 }
 
+func TestExecRunnerCapturesStdoutResult(t *testing.T) {
+	bin := buildFakeEgo(t)
+	r := NewExecRunner(bin)
+	res, err := r.Run(context.Background(), probeScript, RunOptions{
+		Marker: "__EGOMCP_RESULT__:runner",
+		Env:    []string{"FAKEEGO_SCENARIO=stdout_result"},
+	})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if res.ExitCode != 0 || res.PauseDetected {
+		t.Errorf("unexpected result: %+v", res)
+	}
+	if !strings.Contains(string(res.Stdout), `__EGOMCP_RESULT__:runner{"ok":true,"op":"probe","args":{"k":"v"}}`) {
+		t.Errorf("stdout missing marker result: %q", res.Stdout)
+	}
+	if !strings.Contains(string(res.Stderr), "[ego-browser:notice]") {
+		t.Errorf("stderr missing notice: %q", res.Stderr)
+	}
+}
+
+func TestExecRunnerPauseDetectedOnStdout(t *testing.T) {
+	bin := buildFakeEgo(t)
+	r := NewExecRunner(bin)
+	res, err := r.Run(context.Background(), probeScript, RunOptions{Env: []string{"FAKEEGO_SCENARIO=pause_stdout"}})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if !res.PauseDetected {
+		t.Errorf("PauseDetected = false, want true; stdout=%q", res.Stdout)
+	}
+	if !strings.Contains(string(res.Stdout), PauseText) {
+		t.Errorf("stdout missing pause text: %q", res.Stdout)
+	}
+}
+
 func TestExecRunnerNonZeroExitReportedInResult(t *testing.T) {
 	bin := buildFakeEgo(t)
 	r := NewExecRunner(bin)

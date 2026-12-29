@@ -158,7 +158,7 @@ func (r *ExecRunner) Run(ctx context.Context, script string, opts RunOptions) (R
 	res.DurationMs = time.Since(start).Milliseconds()
 	res.Stdout = stdout.Bytes()
 	res.Stderr = stderr.Bytes()
-	res.PauseDetected = bytes.Contains(res.Stderr, []byte(PauseText))
+	res.PauseDetected = HasPauseText(res.Stdout) || HasPauseText(res.Stderr)
 
 	if waitErr == nil {
 		res.ExitCode = 0
