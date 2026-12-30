@@ -123,17 +123,56 @@ fn process_alive(pid: u32) -> bool {
     }
     #[cfg(windows)]
     {
-        let filter = format!("PID eq {pid}");
-        std::process::Command::new("tasklist")
-            .args(["/FI", &filter, "/NH"])
-            .output()
-            .map(|out| String::from_utf8_lossy(&out.stdout).contains(&pid.to_string()))
-            .unwrap_or(false)
+        windows_process_alive(pid)
     }
     #[cfg(not(any(unix, windows)))]
     {
         let _ = pid;
         false
+    }
+}
+
+/// Windows check for a live instance of *this* app.
+///
+/// A bare "PID exists" test misfires after a crash, blue screen or reboot:
+/// the stale lock keeps the old PID on disk and Windows later reuses that PID
+/// for an unrelated process, so every launch would exit as "already running".
+/// Verify the process image name instead. Querying the image directly also
+/// avoids spawning `tasklist`, which would flash a console window for the
+/// GUI-subsystem desktop build.
+#[cfg(windows)]
+fn windows_process_alive(pid: u32) -> bool {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use std::path::Path;
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    };
+
+    let Some(expected) = std::env::current_exe()
+        .ok()
+        .and_then(|path| path.file_name().map(|name| name.to_string_lossy().into_owned()))
+    else {
+        return false;
+    };
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return false;
+        }
+        let mut buffer = vec![0u16; 1024];
+        let mut length = buffer.len() as u32;
+        let ok = QueryFullProcessImageNameW(handle, 0, buffer.as_mut_ptr(), &mut length);
+        let _ = CloseHandle(handle);
+        if ok == 0 || length == 0 {
+            return false;
+        }
+        let image = OsString::from_wide(&buffer[..length as usize]);
+        Path::new(&image)
+            .file_name()
+            .map(|name| name.to_string_lossy().eq_ignore_ascii_case(&expected))
+            .unwrap_or(false)
     }
 }
 
@@ -188,5 +227,37 @@ mod tests {
         let guard = SingleInstance::acquire(&path).expect("corrupt lock reclaimed");
         drop(guard);
         assert!(!path.exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn own_process_is_reported_alive() {
+        assert!(process_alive(std::process::id()));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn unrelated_live_pid_does_not_block_lock_acquire() {
+        // PID reuse after a reboot/BSOD: the stale lock points at a live
+        // process whose image is not EgoLiteMCP.exe. That must not count as
+        // another running instance.
+        let mut child = std::process::Command::new("ping")
+            .args(["-n", "20", "127.0.0.1"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn helper process");
+        let path = temp_lock("unrelated-pid");
+        fs::write(&path, format!("{}\n", child.id())).unwrap();
+        let guard =
+            SingleInstance::acquire(&path).expect("unrelated PID must not block lock acquire");
+        assert_eq!(
+            fs::read_to_string(&path).unwrap().trim(),
+            std::process::id().to_string()
+        );
+        drop(guard);
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }
