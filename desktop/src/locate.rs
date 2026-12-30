@@ -86,35 +86,175 @@ fn platform_ego_candidates() -> Vec<PathBuf> {
 }
 
 #[cfg(target_os = "windows")]
-fn platform_ego_candidates() -> Vec<PathBuf> {
+fn windows_ego_candidates(
+    local: Option<&Path>,
+    program_files: Option<&Path>,
+    program_files_x86: Option<&Path>,
+    appdata: Option<&Path>,
+    home: Option<&Path>,
+) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let names = ["ego-browser.exe"];
-    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+    if let Some(local) = local {
         for app in ["ego-browser", "EgoLite", "Ego Lite"] {
             for n in names {
-                out.push(PathBuf::from(&local).join("Programs").join(app).join(n));
+                out.push(local.join("Programs").join(app).join(n));
             }
         }
-        out.push(PathBuf::from(&local).join("ego-browser").join("ego-browser.exe"));
+        out.push(local.join("ego-browser").join("ego-browser.exe"));
     }
-    for var in ["ProgramFiles", "ProgramFiles(x86)"] {
-        if let Ok(pf) = std::env::var(var) {
-            for app in ["ego-browser", "EgoLite", "Ego Lite"] {
-                for n in names {
-                    out.push(PathBuf::from(&pf).join(app).join(n));
-                }
+    for pf in [program_files, program_files_x86].into_iter().flatten() {
+        for app in ["ego-browser", "EgoLite", "Ego Lite"] {
+            for n in names {
+                out.push(pf.join(app).join(n));
             }
         }
+        // ego lite ships the CLI under its own application directory; Current
+        // is a junction to the active version.
+        out.push(
+            pf.join("Citro Labs")
+                .join("ego lite")
+                .join("Application")
+                .join("Current")
+                .join("ego-browser.exe"),
+        );
     }
-    if let Ok(appdata) = std::env::var("APPDATA") {
+    if let Some(appdata) = appdata {
         for n in names {
-            out.push(PathBuf::from(&appdata).join("npm").join(n));
+            out.push(appdata.join("npm").join(n));
         }
     }
-    if let Ok(home) = std::env::var("USERPROFILE") {
-        out.push(PathBuf::from(&home).join(".local/bin/ego-browser.exe"));
+    if let Some(home) = home {
+        out.push(ego_lite_active_cli(&home));
+        out.push(home.join(".local/bin/ego-browser.exe"));
     }
     out
+}
+
+#[cfg(target_os = "windows")]
+fn platform_ego_candidates() -> Vec<PathBuf> {
+    let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    let program_files = std::env::var_os("ProgramFiles").map(PathBuf::from);
+    let program_files_x86 = std::env::var_os("ProgramFiles(x86)").map(PathBuf::from);
+    let appdata = std::env::var_os("APPDATA").map(PathBuf::from);
+    let home = std::env::var_os("USERPROFILE").map(PathBuf::from);
+    windows_ego_candidates(
+        local.as_deref(),
+        program_files.as_deref(),
+        program_files_x86.as_deref(),
+        appdata.as_deref(),
+        home.as_deref(),
+    )
+}
+
+/// Stable CLI shim shipped by ego lite on Windows. It is a reparse-point
+/// directory that ego lite repoints to the active installed version, and it
+/// is what ego lite adds to the user PATH.
+#[cfg(target_os = "windows")]
+fn ego_lite_active_cli(home: &Path) -> PathBuf {
+    home.join(".local")
+        .join("share")
+        .join("ego")
+        .join("active_version_dir")
+        .join(exe_file_name("ego-browser"))
+}
+
+#[cfg(target_os = "windows")]
+mod windows_path {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::Foundation::{ERROR_MORE_DATA, ERROR_SUCCESS};
+    use windows_sys::Win32::System::Registry::{
+        RegGetValueW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_EXPAND_SZ,
+        RRF_RT_REG_SZ,
+    };
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    /// Read one `Path` value straight from the registry. `RegGetValueW`
+    /// expands REG_EXPAND_SZ (`%USERPROFILE%` etc.) when RRF_NOEXPAND is not
+    /// set, so the result can be split with `std::env::split_paths`.
+    fn read_registry_path(root: HKEY, subkey: &str) -> Option<String> {
+        let subkey_w = wide(subkey);
+        let value_w = wide("Path");
+        let flags = RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ;
+        let mut kind: u32 = 0;
+        let mut bytes: u32 = 0;
+        // First call asks for the required buffer size.
+        let status = unsafe {
+            RegGetValueW(
+                root,
+                subkey_w.as_ptr(),
+                value_w.as_ptr(),
+                flags,
+                &mut kind,
+                std::ptr::null_mut(),
+                &mut bytes,
+            )
+        };
+        if (status != ERROR_SUCCESS && status != ERROR_MORE_DATA) || bytes < 2 {
+            return None;
+        }
+        let mut buffer = vec![0u16; (bytes as usize + 1) / 2];
+        let mut bytes2 = (buffer.len() * 2) as u32;
+        let status = unsafe {
+            RegGetValueW(
+                root,
+                subkey_w.as_ptr(),
+                value_w.as_ptr(),
+                flags,
+                &mut kind,
+                buffer.as_mut_ptr().cast(),
+                &mut bytes2,
+            )
+        };
+        if status != ERROR_SUCCESS {
+            return None;
+        }
+        let text = OsString::from_wide(&buffer);
+        let text = text.to_string_lossy();
+        let text = text.trim_end_matches('\0').trim();
+        (!text.is_empty()).then(|| text.to_string())
+    }
+
+    /// The PATH a freshly started Explorer would hand to this app, even if
+    /// the process that launched it (installer, long-lived Explorer, old
+    /// terminal) still carries a stale environment.
+    pub fn inherited_path_env() -> Option<String> {
+        let mut parts = Vec::new();
+        if let Ok(inherited) = std::env::var("PATH") {
+            parts.push(inherited);
+        }
+        if let Some(user) = read_registry_path(HKEY_CURRENT_USER, "Environment") {
+            parts.push(user);
+        }
+        if let Some(machine) = read_registry_path(
+            HKEY_LOCAL_MACHINE,
+            r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
+        ) {
+            parts.push(machine);
+        }
+        if parts.is_empty() {
+            None
+        } else {
+            Some(parts.join(";"))
+        }
+    }
+}
+
+/// Process PATH, plus on Windows the registry PATH values so a stale
+/// inherited environment cannot hide a freshly installed ego-browser CLI.
+fn inherited_path_env() -> Option<String> {
+    #[cfg(target_os = "windows")]
+    {
+        windows_path::inherited_path_env()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        std::env::var("PATH").ok()
+    }
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -212,7 +352,7 @@ pub fn resolve_paths() -> Resolution {
     let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("ego-lite-mcp-desktop"));
     let env_bin = std::env::var("EGOMCP_BIN").ok();
     let env_ego = std::env::var("EGOMCP_EGO_BROWSER_PATH").ok();
-    let path_env = std::env::var("PATH").ok();
+    let path_env = inherited_path_env();
     resolve_for_exe(
         &exe,
         env_bin.as_deref(),
@@ -227,7 +367,7 @@ pub fn print_resolution() {
     let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("ego-lite-mcp-desktop"));
     let env_bin = std::env::var("EGOMCP_BIN").ok();
     let env_ego = std::env::var("EGOMCP_EGO_BROWSER_PATH").ok();
-    let path_env = std::env::var("PATH").ok();
+    let path_env = inherited_path_env();
     let r = resolve_for_exe(
         &exe,
         env_bin.as_deref(),
@@ -402,6 +542,33 @@ mod tests {
         assert_eq!(res.sidecar_source, "sibling");
         assert_eq!(res.ego_browser.as_deref(), Some(ego.as_path()));
         assert_eq!(res.ego_source, "sibling");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_ego_lite_candidates_resolve_active_version_dir_and_current_app() {
+        let base = tmp_dir("egolite");
+        let exe = base.join("EgoLiteMCP").join("EgoLiteMCP.exe");
+        touch(&exe);
+        let home = base.join("home");
+        let pf = base.join("pf");
+        let active = ego_lite_active_cli(&home);
+        touch(&active);
+        let candidates = windows_ego_candidates(None, Some(&pf), None, None, Some(&home));
+        assert!(candidates.contains(&active));
+        assert!(
+            candidates.contains(
+                &pf.join("Citro Labs")
+                    .join("ego lite")
+                    .join("Application")
+                    .join("Current")
+                    .join("ego-browser.exe")
+            )
+        );
+        let res = resolve_for_exe(&exe, None, None, Some(""), &candidates);
+        assert_eq!(res.ego_browser.as_deref(), Some(active.as_path()));
+        assert_eq!(res.ego_source, "extra");
         let _ = fs::remove_dir_all(&base);
     }
 
