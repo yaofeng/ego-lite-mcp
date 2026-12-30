@@ -2,9 +2,12 @@
 //!
 //! The desktop GUI spawns the sidecar with piped stdin/stdout and speaks
 //! NDJSON over those pipes. Stderr is inherited so sidecar logs stay visible
-//! in the terminal / unified log. When the GUI dies (even `SIGKILL`), the
-//! kernel closes the stdin pipe; the sidecar notices EOF and exits on its
-//! own, which is verified by the Go sidecar tests and the S1 retest script.
+//! in the terminal / unified log. On Windows the sidecar is created with
+//! `CREATE_NO_WINDOW`: the release GUI is a windows-subsystem executable, so
+//! spawning the console `egomcp.exe` would otherwise pop up a command-line
+//! window on every launch. When the GUI dies (even `SIGKILL`), the kernel
+//! closes the stdin pipe; the sidecar notices EOF and exits on its own, which
+//! is verified by the Go sidecar tests and the S1 retest script.
 
 use crate::ipc::{self, Event, Incoming, IpcError, Request, Response};
 use serde_json::Value;
@@ -54,6 +57,21 @@ impl SidecarConfig {
         self
     }
 }
+
+/// Hide the console window the Go sidecar would otherwise open on Windows.
+///
+/// `CREATE_NO_WINDOW` still gives the sidecar an (invisible) console, so any
+/// console children it launches — such as `ego-browser nodejs` — inherit that
+/// hidden console instead of popping up their own windows.
+#[cfg(windows)]
+fn hide_sidecar_console(command: &mut Command) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    command.creation_flags(CREATE_NO_WINDOW);
+}
+
+#[cfg(not(windows))]
+fn hide_sidecar_console(_command: &mut Command) {}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SidecarState {
@@ -107,6 +125,7 @@ impl Sidecar {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
+        hide_sidecar_console(&mut command);
         let mut child = command.spawn()?;
         let stdin = child.stdin.take().ok_or_else(|| {
             std::io::Error::new(std::io::ErrorKind::Other, "sidecar stdin was not piped")
